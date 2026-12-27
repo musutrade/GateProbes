@@ -6,6 +6,10 @@
       "flow": "rust-api.flow.toml",
       "recipe": "rust-api.packs.json"
     },
+    "rust-verified": {
+      "description": "Rust crate with fmt, Clippy, tests, and Lean 4 formal proofs via gateprobes-rust-lean",
+      "flow": "rust-verified.flow.toml"
+    },
     "angular-only": {
       "description": "Angular/npm project with lint, tests, and build",
       "flow": "angular-only.flow.toml",

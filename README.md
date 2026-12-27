@@ -15,6 +15,7 @@ protocol validation, budgets, thresholds, baselines and the final decision.
 | `plugins/rust-source-risk/` | Python-entry plugin with a Rust AST inventory: Rust source complexity, coverage and CRAP |
 | `plugins/rust-native-plugin/`, `plugins/rust-native-driver/` | External-toolchain native plugin: compiler-private MIR driver plus the unpackaged plugin builder (Linux acceptance) |
 | `plugins/postgres-service/` | Postgres isolation/health, recipes and migration; verified Core 0.5.0 pin |
+| `plugins/rust-lean-formal/` | Pure-Rust plugin (`gateprobes-rust-lean`): `cargo-hax` + Lean 4 formal verification and kernel axiom allowlist gate |
 | `plugins/registry.json` | Plugin registry: directory, language, platforms, entries and shared protocols |
 | `plugins/releases.json` | Independent plugin tag prefixes and package identities |
 | `protocol/collector-protocol.schema.json` | Generated copy of the Core host contract; Core is the editable source |

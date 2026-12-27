@@ -1,0 +1,11 @@
+{
+  "schema": "gateprobes-formal-plugin/v1",
+  "name": "rust-lean-formal",
+  "version": "0.1.0",
+  "executable": "gateprobes-rust-lean",
+  "authority": "formal-verification-facts-only",
+  "runtime": "pure-rust",
+  "platforms": [
+    "linux"
+  ]
+}

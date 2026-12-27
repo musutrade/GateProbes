@@ -64,6 +64,10 @@ def verify_generated(directory, catalog, entry, root):
     actual_flow = tomllib.loads((root / '.harness-gate/flow.toml').read_text())
     expected_flow['project']['name'] = actual_flow['project']['name']
     contains(actual_flow, expected_flow)
+    if 'recipe' not in entry or entry['recipe'] is None:
+        if (root / '.harness-gate/quality.toml').exists():
+            raise ValueError('flow-only preset unexpectedly generated quality.toml')
+        return
     actual_quality = tomllib.loads((root / '.harness-gate/quality.toml').read_text())
     expected_collectors, expected_policies = set(), set()
     for selection in json.loads((directory / entry['recipe']).read_text()):

@@ -58,6 +58,14 @@ class GeneratedPresetTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.verify()
 
+    def test_flow_only_preset_without_recipe_passes(self):
+        (self.config / "quality.toml").unlink()
+        accept.verify_generated(self.root, {"packs": {}}, {"flow": "seed.toml"}, self.root)
+
+    def test_flow_only_preset_rejects_unexpected_quality_file(self):
+        with self.assertRaises(ValueError):
+            accept.verify_generated(self.root, {"packs": {}}, {"flow": "seed.toml"}, self.root)
+
 
 if __name__ == "__main__":
     unittest.main()
