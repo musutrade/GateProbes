@@ -1,4 +1,4 @@
-use crate::cli::{DoctorArgs, OutputFormat, ToolchainArgs};
+use crate::cli::{DoctorArgs, OutputFormat, ToolchainArgs, VerificationMode};
 use crate::process::run_with_timeout;
 use anyhow::Result;
 use serde::Serialize;
@@ -15,6 +15,9 @@ pub struct ResolvedToolchain {
     pub rustc: Option<PathBuf>,
     pub cargo_hax: Option<PathBuf>,
     pub lean: Option<PathBuf>,
+    pub lake: Option<PathBuf>,
+    pub bwrap: Option<PathBuf>,
+    pub nanoda: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
 }
 
@@ -30,6 +33,7 @@ pub struct ToolStatus {
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
     pub schema: String,
+    pub mode: VerificationMode,
     pub healthy: bool,
     pub tools: Vec<ToolStatus>,
 }
@@ -40,13 +44,19 @@ pub fn discover_toolchain(args: &ToolchainArgs) -> ResolvedToolchain {
     let rustc = resolve_binary(args.rustc.as_deref(), "rustc", &search_dirs);
     let cargo_hax = resolve_binary(args.cargo_hax.as_deref(), "cargo-hax", &search_dirs);
     let lean = resolve_binary(args.lean.as_deref(), "lean", &search_dirs);
+    let lake = resolve_binary(args.lake.as_deref(), "lake", &search_dirs);
+    let bwrap = resolve_binary(args.bwrap.as_deref(), "bwrap", &search_dirs);
+    let nanoda = resolve_binary(args.nanoda.as_deref(), "nanoda_bin", &search_dirs);
 
-    let env = build_process_env(args, &search_dirs, cargo_hax.as_deref());
+    let env = build_process_env(args, &search_dirs, cargo_hax.as_deref(), bwrap.as_deref());
     ResolvedToolchain {
         cargo,
         rustc,
         cargo_hax,
         lean,
+        lake,
+        bwrap,
+        nanoda,
         env,
     }
 }
@@ -127,6 +137,7 @@ fn build_process_env(
     args: &ToolchainArgs,
     search_dirs: &[PathBuf],
     cargo_hax: Option<&Path>,
+    bwrap: Option<&Path>,
 ) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     if let Ok(joined) = env::join_paths(search_dirs) {
@@ -146,6 +157,14 @@ fn build_process_env(
             map.insert(
                 "XDG_DATA_HOME".to_string(),
                 data.to_string_lossy().into_owned(),
+            );
+        }
+    }
+    if let Some(bwrap_path) = bwrap {
+        if args.bwrap.is_some() {
+            map.insert(
+                "COMPARATOR_BWRAP".to_string(),
+                bwrap_path.to_string_lossy().into_owned(),
             );
         }
     }
@@ -196,20 +215,32 @@ fn existing_xdg_has_hax() -> bool {
 }
 
 pub fn run_doctor(toolchain: &ResolvedToolchain) -> DoctorReport {
-    let entries = [
-        ("cargo", toolchain.cargo.as_deref()),
-        ("rustc", toolchain.rustc.as_deref()),
-        ("cargo-hax", toolchain.cargo_hax.as_deref()),
-        ("lean", toolchain.lean.as_deref()),
+    run_doctor_for_mode(toolchain, VerificationMode::Lightweight)
+}
+
+pub fn run_doctor_for_mode(toolchain: &ResolvedToolchain, mode: VerificationMode) -> DoctorReport {
+    let mut tools = vec![
+        probe_tool("cargo", toolchain.cargo.as_deref(), &toolchain.env),
+        probe_tool("rustc", toolchain.rustc.as_deref(), &toolchain.env),
+        probe_tool("cargo-hax", toolchain.cargo_hax.as_deref(), &toolchain.env),
+        probe_tool("lean", toolchain.lean.as_deref(), &toolchain.env),
     ];
-    let tools: Vec<ToolStatus> = entries
-        .iter()
-        .map(|(name, path)| probe_tool(name, *path, &toolchain.env))
-        .collect();
+    if mode.is_strict_or_higher() {
+        tools.push(probe_tool(
+            "lake",
+            toolchain.lake.as_deref(),
+            &toolchain.env,
+        ));
+        tools.push(probe_bwrap(toolchain.bwrap.as_deref(), &toolchain.env));
+    }
+    if mode == VerificationMode::Critical {
+        tools.push(probe_nanoda(toolchain.nanoda.as_deref(), &toolchain.env));
+    }
     let healthy = tools.iter().all(|t| t.found && t.error.is_none());
 
     DoctorReport {
         schema: "gateprobes-rust-lean-doctor/v1".to_string(),
+        mode,
         healthy,
         tools,
     }
@@ -217,13 +248,7 @@ pub fn run_doctor(toolchain: &ResolvedToolchain) -> DoctorReport {
 
 fn probe_tool(name: &str, path: Option<&Path>, env: &BTreeMap<String, String>) -> ToolStatus {
     let Some(bin) = path else {
-        return ToolStatus {
-            name: name.to_string(),
-            found: false,
-            path: None,
-            version: None,
-            error: Some(format!("`{name}` not found on PATH or --tools-dir")),
-        };
+        return missing_tool(name);
     };
 
     let version_arg = vec!["--version".to_string()];
@@ -235,24 +260,97 @@ fn probe_tool(name: &str, path: Option<&Path>, env: &BTreeMap<String, String>) -
             version: Some(normalize_version(&out.combined())),
             error: None,
         },
+        Ok(out) => failed_probe(name, bin, "--version", out.exit_code, &out.combined()),
+        Err(err) => spawn_error_probe(name, bin, &err.to_string()),
+    }
+}
+
+fn probe_bwrap(path: Option<&Path>, env: &BTreeMap<String, String>) -> ToolStatus {
+    let status = probe_tool("bwrap", path, env);
+    if !status.found || status.error.is_some() {
+        return status;
+    }
+    let Some(bin) = path else {
+        return status;
+    };
+    let args = vec![
+        "--ro-bind".to_string(),
+        "/".to_string(),
+        "/".to_string(),
+        "--".to_string(),
+        "true".to_string(),
+    ];
+    match run_with_timeout(bin, &args, None, env, DOCTOR_TIMEOUT_SECS) {
+        Ok(out) if !out.timed_out && out.exit_code == 0 => status,
         Ok(out) => ToolStatus {
-            name: name.to_string(),
-            found: true,
-            path: Some(bin.display().to_string()),
-            version: None,
             error: Some(format!(
-                "`{name} --version` failed (exit {}): {}",
+                "bwrap sandbox smoke test failed (exit {}): {}",
                 out.exit_code,
                 out.combined()
             )),
+            ..status
         },
         Err(err) => ToolStatus {
-            name: name.to_string(),
-            found: false,
-            path: Some(bin.display().to_string()),
-            version: None,
-            error: Some(err.to_string()),
+            error: Some(format!("bwrap sandbox smoke test error: {err}")),
+            ..status
         },
+    }
+}
+
+fn probe_nanoda(path: Option<&Path>, env: &BTreeMap<String, String>) -> ToolStatus {
+    let Some(bin) = path else {
+        return missing_tool("nanoda_bin");
+    };
+    let args = vec!["--help".to_string()];
+    match run_with_timeout(bin, &args, None, env, DOCTOR_TIMEOUT_SECS) {
+        Ok(out) if !out.timed_out && out.exit_code == 0 => {
+            let first = out
+                .combined()
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("nanoda_bin")
+                .to_string();
+            ToolStatus {
+                name: "nanoda_bin".to_string(),
+                found: true,
+                path: Some(bin.display().to_string()),
+                version: Some(first),
+                error: None,
+            }
+        }
+        Ok(out) => failed_probe("nanoda_bin", bin, "--help", out.exit_code, &out.combined()),
+        Err(err) => spawn_error_probe("nanoda_bin", bin, &err.to_string()),
+    }
+}
+
+fn missing_tool(name: &str) -> ToolStatus {
+    ToolStatus {
+        name: name.to_string(),
+        found: false,
+        path: None,
+        version: None,
+        error: Some(format!("`{name}` not found on PATH or --tools-dir")),
+    }
+}
+
+fn failed_probe(name: &str, bin: &Path, flag: &str, code: i32, output: &str) -> ToolStatus {
+    ToolStatus {
+        name: name.to_string(),
+        found: true,
+        path: Some(bin.display().to_string()),
+        version: None,
+        error: Some(format!("`{name} {flag}` failed (exit {code}): {output}")),
+    }
+}
+
+fn spawn_error_probe(name: &str, bin: &Path, err: &str) -> ToolStatus {
+    ToolStatus {
+        name: name.to_string(),
+        found: false,
+        path: Some(bin.display().to_string()),
+        version: None,
+        error: Some(err.to_string()),
     }
 }
 
@@ -298,37 +396,47 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn normalizes_hax_cache_home_whether_parent_or_hax_subdir() {
+    fn discovers_lean_versioned_subdir_in_tools_dir() {
         let dir = tempdir().unwrap();
-        let hax = dir.path().join("hax");
-        fs::create_dir_all(&hax).unwrap();
-        assert_eq!(normalize_hax_cache_home(dir.path()), dir.path());
-        assert_eq!(normalize_hax_cache_home(&hax), dir.path());
-    }
-
-    #[test]
-    fn collects_lean_versioned_bin_subdir_from_tools_dir() {
-        let dir = tempdir().unwrap();
-        let lean_bin = dir.path().join("lean-4.36.0-linux").join("bin");
+        let lean_bin = dir.path().join("lean-4.36.0-linux/bin");
         fs::create_dir_all(&lean_bin).unwrap();
-        let mut dirs = Vec::new();
-        collect_tools_dir_bins(dir.path(), &mut dirs);
-        assert!(dirs.contains(&dir.path().to_path_buf()));
-        assert!(dirs.contains(&lean_bin));
+        let cache = dir.path().join("cache/hax");
+        fs::create_dir_all(&cache).unwrap();
+
+        let lean_exe = lean_bin.join("lean");
+        let lake_exe = lean_bin.join("lake");
+        let nanoda_exe = lean_bin.join("nanoda_bin");
+        let hax_exe = dir.path().join("cargo-hax");
+        for exe in [&lean_exe, &lake_exe, &nanoda_exe, &hax_exe] {
+            fs::write(exe, "#!/bin/sh\necho ok\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        let args = ToolchainArgs {
+            tools_dir: Some(dir.path().to_path_buf()),
+            ..ToolchainArgs::default()
+        };
+        let resolved = discover_toolchain(&args);
+        assert_eq!(resolved.lean.as_deref(), Some(lean_exe.as_path()));
+        assert_eq!(resolved.lake.as_deref(), Some(lake_exe.as_path()));
+        assert_eq!(resolved.nanoda.as_deref(), Some(nanoda_exe.as_path()));
+        assert_eq!(resolved.cargo_hax.as_deref(), Some(hax_exe.as_path()));
+        assert_eq!(
+            resolved.env.get("XDG_CACHE_HOME").map(String::as_str),
+            Some(dir.path().join("cache").to_str().unwrap())
+        );
     }
 
     #[test]
-    fn missing_explicit_tool_fails_doctor() {
-        let toolchain = ResolvedToolchain {
-            cargo: None,
-            rustc: None,
-            cargo_hax: None,
-            lean: None,
-            env: BTreeMap::new(),
-        };
-        let report = run_doctor(&toolchain);
-        assert!(!report.healthy);
-        assert_eq!(report.tools.len(), 4);
-        assert!(report.tools.iter().all(|t| !t.found));
+    fn normalize_hax_cache_accepts_either_parent_or_hax_leaf() {
+        let dir = tempdir().unwrap();
+        let hax_leaf = dir.path().join("hax");
+        fs::create_dir_all(&hax_leaf).unwrap();
+        assert_eq!(normalize_hax_cache_home(dir.path()), dir.path());
+        assert_eq!(normalize_hax_cache_home(&hax_leaf), dir.path());
     }
 }

@@ -146,7 +146,12 @@ fn render_starter_spec(crate_ns: &str) -> String {
 }
 
 fn render_formal_config() -> String {
-    r#"version = 1
+    r#"# Starter onboarding mode (`lightweight`) only.
+# For production enforcement, create a sorry-free `proofs/formal-contract.toml`
+# (`mode = "strict"` or `"critical"`) and replace `starter_identity` with real
+# theorems and function obligations.
+version = 1
+mode = "lightweight"
 
 [crate]
 manifest = "Cargo.toml"

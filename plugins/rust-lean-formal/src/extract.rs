@@ -34,6 +34,14 @@ pub struct IsolatedCrate {
 }
 
 #[derive(Debug)]
+pub struct HaxExtractOnly {
+    pub extract_output: CommandOutput,
+    pub crate_namespace: String,
+    pub extracted_lean: Option<String>,
+    pub assembly_error: Option<String>,
+}
+
+#[derive(Debug)]
 pub struct ExtractionResult {
     pub extract_output: CommandOutput,
     pub lean_output: Option<CommandOutput>,
@@ -242,21 +250,15 @@ fn should_skip_dir(name: &str, full_path: &Path) -> bool {
     name == "lean" && full_path.parent().and_then(|p| p.file_name()) == Some("proofs".as_ref())
 }
 
-pub fn run_extraction_and_lean(
+pub fn run_hax_extraction(
     isolated: &IsolatedCrate,
     cfg: &ResolvedVerifyConfig,
     toolchain: &ResolvedToolchain,
-    prelude_text: &str,
-    spec_texts: &[String],
-) -> Result<ExtractionResult> {
+) -> Result<HaxExtractOnly> {
     let cargo = toolchain
         .cargo
         .as_deref()
         .context("`cargo` executable not found")?;
-    let lean = toolchain
-        .lean
-        .as_deref()
-        .context("`lean` executable not found")?;
 
     let mut run_env = toolchain.env.clone();
     run_env.insert(
@@ -275,32 +277,77 @@ pub fn run_extraction_and_lean(
 
     let crate_ns = isolated.crate_name.replace('-', "_");
     if extract_output.timed_out || extract_output.exit_code != 0 {
-        return Ok(ExtractionResult {
+        return Ok(HaxExtractOnly {
             extract_output,
-            lean_output: None,
             crate_namespace: crate_ns,
             extracted_lean: None,
             assembly_error: None,
         });
     }
 
-    let extracted_body = match read_and_clean_extraction(&isolated.crate_dir, &crate_ns, cfg) {
-        Ok(body) => body,
-        Err(err) => {
-            return Ok(ExtractionResult {
-                extract_output,
-                lean_output: None,
-                crate_namespace: crate_ns,
-                extracted_lean: None,
-                assembly_error: Some(err.to_string()),
-            });
-        }
+    match read_and_clean_extraction(&isolated.crate_dir, &crate_ns, cfg) {
+        Ok(body) => Ok(HaxExtractOnly {
+            extract_output,
+            crate_namespace: crate_ns,
+            extracted_lean: Some(body),
+            assembly_error: None,
+        }),
+        Err(err) => Ok(HaxExtractOnly {
+            extract_output,
+            crate_namespace: crate_ns,
+            extracted_lean: None,
+            assembly_error: Some(err.to_string()),
+        }),
+    }
+}
+
+pub fn run_extraction_and_lean(
+    isolated: &IsolatedCrate,
+    cfg: &ResolvedVerifyConfig,
+    toolchain: &ResolvedToolchain,
+    prelude_text: &str,
+    helper_texts: &[String],
+    spec_texts: &[String],
+) -> Result<ExtractionResult> {
+    let lean = toolchain
+        .lean
+        .as_deref()
+        .context("`lean` executable not found")?;
+    let extracted = run_hax_extraction(isolated, cfg, toolchain)?;
+    let Some(extracted_body) = extracted.extracted_lean else {
+        return Ok(ExtractionResult {
+            extract_output: extracted.extract_output,
+            lean_output: None,
+            crate_namespace: extracted.crate_namespace,
+            extracted_lean: None,
+            assembly_error: extracted.assembly_error,
+        });
     };
 
-    let combined = assemble_verify_lean(prelude_text, &crate_ns, &extracted_body, spec_texts);
+    let helper_refs: Vec<&str> = helper_texts.iter().map(String::as_str).collect();
+    let model = assemble_model_lean(
+        prelude_text,
+        &extracted.crate_namespace,
+        &extracted_body,
+        &helper_refs,
+    );
+    let mut parts = vec![model.trim_end().to_string()];
+    for spec in spec_texts {
+        let trimmed = spec.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_string());
+        }
+    }
+    let combined = format!("{}\n", parts.join("\n\n"));
+
     let verify_file = isolated.crate_dir.join("Verify.lean");
     fs::write(&verify_file, &combined)?;
 
+    let mut run_env = toolchain.env.clone();
+    run_env.insert(
+        "CARGO_TARGET_DIR".to_string(),
+        isolated.target_dir.to_string_lossy().into_owned(),
+    );
     let lean_args = vec![verify_file.to_string_lossy().into_owned()];
     let lean_output = run_with_timeout(
         lean,
@@ -311,9 +358,9 @@ pub fn run_extraction_and_lean(
     )?;
 
     Ok(ExtractionResult {
-        extract_output,
+        extract_output: extracted.extract_output,
         lean_output: Some(lean_output),
-        crate_namespace: crate_ns,
+        crate_namespace: extracted.crate_namespace,
         extracted_lean: Some(extracted_body),
         assembly_error: None,
     })
@@ -384,8 +431,6 @@ fn find_extraction_dir(lean_root: &Path) -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
-/// Extract the body inside `namespace <crate_ns> ... end <crate_ns>`, stripping
-/// Aeneas boilerplate imports, `@[discriminant ...]` macros, and optional CoreModels trait impls.
 pub fn clean_extracted_module(
     source: &str,
     crate_ns: &str,
@@ -519,11 +564,13 @@ fn extract_def_name(header: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-pub fn assemble_verify_lean(
+/// Assemble the shared trusted `Model.lean` containing Prelude, extracted crate definitions,
+/// and any protected shared specification helper files.
+pub fn assemble_model_lean(
     prelude: &str,
     crate_ns: &str,
     extracted_body: &str,
-    specs: &[String],
+    helpers: &[&str],
 ) -> String {
     let mut parts = Vec::new();
     let trimmed_prelude = prelude.trim_end();
@@ -540,13 +587,31 @@ pub fn assemble_verify_lean(
         ));
     }
 
+    for helper in helpers {
+        let trimmed = helper.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_string());
+        }
+    }
+
+    format!("{}\n", parts.join("\n\n"))
+}
+
+pub fn assemble_verify_lean(
+    prelude: &str,
+    crate_ns: &str,
+    extracted_body: &str,
+    specs: &[String],
+) -> String {
+    let mut parts = vec![assemble_model_lean(prelude, crate_ns, extracted_body, &[])
+        .trim_end()
+        .to_string()];
     for spec in specs {
         let trimmed = spec.trim();
         if !trimmed.is_empty() {
             parts.push(trimmed.to_string());
         }
     }
-
     format!("{}\n", parts.join("\n\n"))
 }
 
