@@ -1,6 +1,6 @@
 use crate::contract::{
     current_unix_secs, validate_waiver_runtime, CoverageConfig, CoverageVisibility,
-    ResolvedContract, TheoremChallenge,
+    ResolvedContract,
 };
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -838,24 +838,25 @@ fn find_llbc_file(crate_dir: &Path, crate_ident: &str) -> Result<PathBuf> {
 pub struct CoverageEvalInput<'a> {
     pub contract: &'a ResolvedContract,
     pub baseline_contract: Option<&'a ResolvedContract>,
-    pub crate_ns: &'a str,
     pub syn_fns: &'a BTreeMap<String, SynFunctionInfo>,
     pub llbc_fns: &'a BTreeMap<String, LlbcFunctionInfo>,
     pub llbc_path: Option<&'a Path>,
     pub proved_theorems: &'a BTreeSet<String>,
+    pub elaborated_type_constants: &'a BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Cross-check `syn` functions, Charon `.llbc` functions & call graph, contract obligations/waivers,
-/// baseline-approved mappings, and semantic theorem verification outcomes.
+/// baseline-approved mappings, and Lean-elaborated theorem-type constants.
 ///
 /// Clearly distinguishes:
 /// - **contract registration**: function mapped in contract and present in both `syn` and `.llbc`;
-/// - **mapping grounding**: either `baseline_approved` (verbatim in host-pinned baseline) or
-///   evidenced by direct theorem-statement identifier reference / transitive `.llbc` call graph;
+/// - **structural grounding**: either `baseline_approved` (verbatim in host-pinned baseline) or
+///   evidenced by exact Lean-elaborated constant reference in `Challenge` theorem type / transitive
+///   `.llbc` call graph (never text tokenization, comments, strings, or local binder names);
 /// - **theorem verification**: mapped contract theorems accepted by `lake comparator` (+ `nanoda_bin`).
 ///
-/// New/unbaselined mappings without direct or transitive dependency evidence are NEVER auto-passed
-/// and are emitted in `pending_obligations` for independent arbitration.
+/// New/unbaselined mappings without exact elaborated-constant or LLBC call-graph linkage are NEVER
+/// auto-passed and are emitted in `pending_obligations` for independent arbitration.
 pub fn evaluate_obligation_coverage(input: &CoverageEvalInput<'_>) -> CoverageReport {
     let now = current_unix_secs();
     let all_names: BTreeSet<String> = input
@@ -863,12 +864,6 @@ pub fn evaluate_obligation_coverage(input: &CoverageEvalInput<'_>) -> CoverageRe
         .keys()
         .chain(input.llbc_fns.keys())
         .cloned()
-        .collect();
-    let theorem_index: BTreeMap<&str, &TheoremChallenge> = input
-        .contract
-        .theorems
-        .iter()
-        .map(|t| (t.name.as_str(), t))
         .collect();
 
     let mut summary = CoverageSummary {
@@ -888,7 +883,6 @@ pub fn evaluate_obligation_coverage(input: &CoverageEvalInput<'_>) -> CoverageRe
             syn_info,
             in_llbc,
             input,
-            &theorem_index,
             now,
             &mut summary,
             &mut pending,
@@ -908,7 +902,7 @@ pub fn evaluate_obligation_coverage(input: &CoverageEvalInput<'_>) -> CoverageRe
     CoverageReport {
         enabled: true,
         passed: pending.is_empty() && errors.is_empty(),
-        scope_note: "Obligation coverage tracks contract registration & theorem-dependency grounding; Lean/nanoda kernels verify declared theorem statements, not unstated business requirements.".to_string(),
+        scope_note: "Structural obligation coverage only: verifies contract registration and Lean-elaborated theorem-type / Charon LLBC call-graph linkage; Lean/nanoda kernels verify declared theorem statements, not unstated business semantics.".to_string(),
         llbc_path: input.llbc_path.map(|p| p.display().to_string()),
         summary,
         functions: records,
@@ -923,7 +917,6 @@ fn classify_function(
     syn_info: Option<&SynFunctionInfo>,
     in_llbc: bool,
     input: &CoverageEvalInput<'_>,
-    theorem_index: &BTreeMap<&str, &TheoremChallenge>,
     now: i64,
     summary: &mut CoverageSummary,
     pending: &mut Vec<PendingObligation>,
@@ -964,17 +957,7 @@ fn classify_function(
 
     if let Some(mapped) = input.contract.obligations.get(name) {
         return handle_mapped_fn(
-            name,
-            source,
-            file,
-            is_public,
-            cfg_attrs,
-            mapped,
-            input,
-            theorem_index,
-            summary,
-            pending,
-            errors,
+            name, source, file, is_public, cfg_attrs, mapped, input, summary, pending, errors,
         );
     }
 
@@ -1013,7 +996,6 @@ fn handle_mapped_fn(
     cfg_attrs: Vec<String>,
     mapped: &[String],
     input: &CoverageEvalInput<'_>,
-    theorem_index: &BTreeMap<&str, &TheoremChallenge>,
     summary: &mut CoverageSummary,
     pending: &mut Vec<PendingObligation>,
     errors: &mut Vec<String>,
@@ -1021,7 +1003,7 @@ fn handle_mapped_fn(
     summary.registered_mapped_functions += 1;
     let all_theorems_ok =
         !mapped.is_empty() && mapped.iter().all(|t| input.proved_theorems.contains(t));
-    let grounding = evaluate_mapping_grounding(name, mapped, input, theorem_index);
+    let grounding = evaluate_mapping_grounding(name, mapped, input);
 
     if !all_theorems_ok {
         pending.push(PendingObligation {
@@ -1048,7 +1030,7 @@ fn handle_mapped_fn(
     if grounding == "ungrounded_pending_arbitration" {
         summary.ungrounded_mappings += 1;
         let reason = format!(
-            "new/unbaselined mapping for `{name}` -> {mapped:?} has no direct theorem-statement reference or transitive Charon LLBC call-graph dependency; requires independent arbitration"
+            "new/unbaselined mapping for `{name}` -> {mapped:?} has no Lean-elaborated theorem-type constant reference or transitive Charon LLBC call-graph dependency; requires independent arbitration"
         );
         errors.push(reason.clone());
         pending.push(PendingObligation {
@@ -1090,7 +1072,6 @@ fn evaluate_mapping_grounding(
     func_path: &str,
     mapped_theorems: &[String],
     input: &CoverageEvalInput<'_>,
-    theorem_index: &BTreeMap<&str, &TheoremChallenge>,
 ) -> String {
     if is_baseline_approved_mapping(func_path, mapped_theorems, input.baseline_contract) {
         return "baseline_approved".to_string();
@@ -1098,12 +1079,12 @@ fn evaluate_mapping_grounding(
 
     let mut has_transitive = false;
     for thm_name in mapped_theorems {
-        let Some(thm) = theorem_index.get(thm_name.as_str()) else {
+        let Some(elaborated_consts) = input.elaborated_type_constants.get(thm_name.as_str()) else {
             continue;
         };
-        let referenced_fns = find_theorem_referenced_local_fns(thm, input.crate_ns, input.llbc_fns);
+        let referenced_fns = find_elaborated_local_fns(elaborated_consts, input.llbc_fns);
         if referenced_fns.contains(func_path) {
-            return "direct_theorem_reference".to_string();
+            return "direct_elaborated_type_reference".to_string();
         }
         if any_fn_reaches_target(&referenced_fns, func_path, input.llbc_fns) {
             has_transitive = true;
@@ -1135,44 +1116,18 @@ fn is_baseline_approved_mapping(
             .all(|t| base_set.contains(t.as_str()))
 }
 
-fn find_theorem_referenced_local_fns(
-    thm: &TheoremChallenge,
-    crate_ns: &str,
+fn find_elaborated_local_fns(
+    elaborated_consts: &BTreeSet<String>,
     llbc_fns: &BTreeMap<String, LlbcFunctionInfo>,
 ) -> BTreeSet<String> {
-    let tokens = extract_lean_identifier_tokens(&thm.statement);
-    let mut opened = thm.open_namespaces.clone();
-    if opened.is_empty() {
-        opened.push(crate_ns.to_string());
-    }
     let mut matched = BTreeSet::new();
     for fn_path in llbc_fns.keys() {
-        let candidates = lean_identifiers_for_rust_fn(fn_path, &opened);
-        if candidates.iter().any(|cand| tokens.contains(cand)) {
+        let lean_const = fn_path.replace("::", ".");
+        if elaborated_consts.contains(&lean_const) {
             matched.insert(fn_path.clone());
         }
     }
     matched
-}
-
-fn extract_lean_identifier_tokens(statement: &str) -> BTreeSet<String> {
-    statement
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
-        .filter(|tok| !tok.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-fn lean_identifiers_for_rust_fn(rust_path: &str, opened_namespaces: &[String]) -> Vec<String> {
-    let dotted = rust_path.replace("::", ".");
-    let mut ids = vec![dotted.clone()];
-    for ns in opened_namespaces {
-        let prefix = format!("{}.", ns.trim());
-        if let Some(stripped) = dotted.strip_prefix(&prefix) {
-            ids.push(stripped.to_string());
-        }
-    }
-    ids
 }
 
 fn any_fn_reaches_target(
@@ -1488,14 +1443,18 @@ theorems = ["outer_ok"]
         );
 
         let proved = BTreeSet::from(["outer_ok".to_string()]);
+        let elaborated = BTreeMap::from([(
+            "outer_ok".to_string(),
+            BTreeSet::from(["demo.outer".to_string(), "Eq".to_string()]),
+        )]);
         let report = evaluate_obligation_coverage(&CoverageEvalInput {
             contract: &contract,
             baseline_contract: None,
-            crate_ns: "demo",
             syn_fns: &syn_fns,
             llbc_fns: &llbc_fns,
             llbc_path: None,
             proved_theorems: &proved,
+            elaborated_type_constants: &elaborated,
         });
         assert!(!report.passed);
         assert_eq!(

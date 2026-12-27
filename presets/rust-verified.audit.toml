@@ -37,6 +37,10 @@ patterns = ['\bunsafe\b']
 allowlist = []
 exclude_patterns = []
 
+# Keep `proofs/**/*.lean` 100% sorry-free even in strict/critical comparator
+# mode: protected theorem statements live sorry-free in `formal-contract.toml`
+# and `Challenge.lean` (`:= by sorry`) is materialized solely inside an
+# ephemeral temp directory by `gateprobes-rust-lean`.
 [[hard_rules]]
 name = "Lean specifications forbid sorry, admit, custom axioms, and native_decide"
 severity = "blocker"

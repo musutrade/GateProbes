@@ -531,6 +531,81 @@ fn live_critical_mode_end_to_end_covers_weakening_missing_drift_cfg_and_downgrad
         .unwrap()
         .iter()
         .any(|p| p["function"] == "strict_probe::weekly_ready"));
+
+    // 8. Comment and local binder spoof (`-- strict_probe.weekly_ready`, `(weekly_ready : UInt32)`)
+    //    must NOT fool Lean-elaborated type-constant grounding.
+    let spoof_dir = tempdir().unwrap();
+    let spoof_spec = "\
+open strict_probe
+-- strict_probe.weekly_ready (comment decoy must be ignored)
+theorem ready_matches_spec (target daily minute weekly_ready : UInt32) (needsMinute : Bool) :
+    strict_probe.ready target daily minute needsMinute =
+      ok (expectedReady target daily minute needsMinute) := by
+  let _ := weekly_ready
+  cases needsMinute <;> simp [strict_probe.ready, expectedReady, ok] <;> split <;> simp_all <;> bv_decide
+#print axioms ready_matches_spec
+";
+    write_strict_probe_project(spoof_dir.path(), "critical", &fake_rs, spoof_spec);
+    fs::write(
+        spoof_dir.path().join("proofs/formal-contract.toml"),
+        r#"version = 1
+mode = "critical"
+
+[crate]
+manifest = "Cargo.toml"
+
+[lean]
+prelude = "proofs/Prelude.lean"
+helpers = ["proofs/Helpers.lean"]
+specs = ["proofs/Spec.lean"]
+
+[axioms]
+allowed = ["propext", "Classical.choice", "Quot.sound"]
+
+[coverage]
+enabled = true
+visibility = "all"
+
+[[theorems]]
+name = "ready_matches_spec"
+open_namespaces = ["strict_probe"]
+statement = """
+-- strict_probe.weekly_ready
+theorem ready_matches_spec (target daily minute weekly_ready : UInt32) (needsMinute : Bool) :
+    strict_probe.ready target daily minute needsMinute =
+      ok (expectedReady target daily minute needsMinute)
+"""
+
+[[obligations]]
+function = "strict_probe::ready"
+theorems = ["ready_matches_spec"]
+
+[[obligations]]
+function = "strict_probe::weekly_ready"
+theorems = ["ready_matches_spec"]
+"#,
+    )
+    .unwrap();
+    let out_spoof = Command::new(bin_path())
+        .current_dir(spoof_dir.path())
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--config",
+            ".harness-gate/lean-formal.toml",
+        ])
+        .output()
+        .expect("run comment/binder spoof check");
+    assert!(!out_spoof.status.success());
+    let rep_spoof: Value = serde_json::from_slice(&out_spoof.stdout).unwrap();
+    assert_eq!(rep_spoof["passed"], false);
+    assert_eq!(rep_spoof["coverage"]["summary"]["ungrounded_mappings"], 1);
+    assert!(rep_spoof["pending_obligations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["function"] == "strict_probe::weekly_ready"));
 }
 
 #[test]

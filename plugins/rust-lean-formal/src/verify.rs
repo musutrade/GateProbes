@@ -274,6 +274,7 @@ fn run_strict_or_critical(
         contract,
         cfg.baseline_contract.as_ref(),
         &cmp.proved_theorems,
+        &cmp.elaborated_type_constants,
     );
 
     let mut errors = cmp.report.errors.clone();
@@ -339,6 +340,7 @@ fn run_coverage_phase(
     contract: &ResolvedContract,
     baseline_contract: Option<&ResolvedContract>,
     proved_theorems: &std::collections::BTreeSet<String>,
+    elaborated_type_constants: &BTreeMap<String, std::collections::BTreeSet<String>>,
 ) -> Option<CoverageReport> {
     if !contract.coverage.enabled {
         return None;
@@ -362,11 +364,11 @@ fn run_coverage_phase(
     Some(evaluate_obligation_coverage(&CoverageEvalInput {
         contract,
         baseline_contract,
-        crate_ns,
         syn_fns: &syn_fns,
         llbc_fns: &llbc_fns,
         llbc_path: Some(&llbc_path),
         proved_theorems,
+        elaborated_type_constants,
     }))
 }
 

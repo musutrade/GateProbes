@@ -30,6 +30,7 @@ pub struct ComparatorOutcome {
     pub report: ComparatorReport,
     pub theorems: Vec<TheoremReport>,
     pub proved_theorems: BTreeSet<String>,
+    pub elaborated_type_constants: BTreeMap<String, BTreeSet<String>>,
     pub counterexamples: Vec<String>,
 }
 
@@ -155,9 +156,14 @@ name = \"Solution\"
 }
 
 /// Generate `Challenge.lean` solely inside the ephemeral temp directory (`:= by sorry` never
-/// enters git-tracked `proofs/` files).
+/// enters git-tracked `proofs/` files) and emit kernel-elaborated `GATE_TYPE_CONSTS` for each
+/// declared theorem so obligation grounding relies on elaborated Lean types rather than text tokens.
 pub fn render_ephemeral_challenge(contract: &ResolvedContract, crate_ns: &str) -> String {
-    let mut lines = vec!["import Model".to_string(), String::new()];
+    let mut lines = vec![
+        "import Model".to_string(),
+        "import Lean.Elab.Command".to_string(),
+        String::new(),
+    ];
     for (idx, thm) in contract.theorems.iter().enumerate() {
         lines.push(format!("section Challenge_{idx}"));
         let opens = if thm.open_namespaces.is_empty() {
@@ -174,6 +180,23 @@ pub fn render_ephemeral_challenge(contract: &ResolvedContract, crate_ns: &str) -
         lines.push(format!("end Challenge_{idx}"));
         lines.push(String::new());
     }
+
+    let names_list = contract
+        .theorems
+        .iter()
+        .map(|t| format!("`{}", t.name.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    lines.push("run_cmd do".to_string());
+    lines.push("  let env ← Lean.getEnv".to_string());
+    lines.push(format!("  for n in [{names_list}] do"));
+    lines.push("    if let some info := env.find? n then".to_string());
+    lines.push("      let cs := info.type.getUsedConstants.toList.map toString".to_string());
+    lines.push(
+        "      Lean.logInfo s!\"GATE_TYPE_CONSTS {n} [{String.intercalate \", \" cs}]\""
+            .to_string(),
+    );
+    lines.push(String::new());
     lines.join("\n")
 }
 
@@ -206,6 +229,7 @@ fn evaluate_comparator_output(
 
     let mut errors = collect_comparator_errors(&out, &combined, lean_ok, nanoda_ok, solution_okay);
     let printed_axioms = parse_printed_axioms(&combined);
+    let elaborated_type_constants = parse_gate_type_constants(&combined);
     let all_accepted = errors.is_empty();
 
     let mut theorems = Vec::new();
@@ -247,8 +271,38 @@ fn evaluate_comparator_output(
         report,
         theorems,
         proved_theorems: proved,
+        elaborated_type_constants,
         counterexamples,
     }
+}
+
+/// Parse `GATE_TYPE_CONSTS <theorem> [c1, c2, ...]` info lines emitted during Challenge elaboration.
+pub fn parse_gate_type_constants(output: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut map = BTreeMap::new();
+    for line in output.lines() {
+        let Some(pos) = line.find("GATE_TYPE_CONSTS ") else {
+            continue;
+        };
+        let rest = &line[pos + "GATE_TYPE_CONSTS ".len()..];
+        let Some((name_part, bracket_part)) = rest.split_once(" [") else {
+            continue;
+        };
+        let Some(inside) = bracket_part.strip_suffix(']') else {
+            continue;
+        };
+        let theorem = name_part.trim();
+        if theorem.is_empty() {
+            continue;
+        }
+        let consts: BTreeSet<String> = inside
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        map.insert(theorem.to_string(), consts);
+    }
+    map
 }
 
 fn collect_comparator_errors(
@@ -343,7 +397,14 @@ mod tests {
         };
         let rendered = render_ephemeral_challenge(&contract, "demo_crate");
         assert!(rendered.contains("import Model"));
+        assert!(rendered.contains("import Lean.Elab.Command"));
         assert!(rendered.contains("open demo_crate"));
         assert!(rendered.contains("theorem t_ok (x : UInt32) : x = x := by sorry"));
+        assert!(rendered.contains("GATE_TYPE_CONSTS"));
+
+        let parsed = parse_gate_type_constants(
+            "info: Challenge.lean:9:0: GATE_TYPE_CONSTS t_ok [UInt32, Eq, demo_crate.id]\n",
+        );
+        assert!(parsed["t_ok"].contains("demo_crate.id"));
     }
 }
