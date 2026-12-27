@@ -41,6 +41,11 @@ gateprobes-rust-lean verify \
   obligation removal, and PR self-approved new waivers.
 - **Function obligation coverage (`syn` + Charon `.llbc`)**: Cross-checks
   module-qualified Rust functions from `syn` (excluding `#[cfg(test)]`) against
-  Charon `.llbc` local `fun_decls`. Missing/malformed `.llbc` or `syn`-only
-  unextracted functions (`#[cfg(not(hax))]` or namespace-filtered items) fail
-  closed and emit structured `pending_obligations` for downstream arbitration.
+  Charon `.llbc` local `fun_decls` (including span-based disambiguation of
+  same-name inherent `impl` methods across types such as `ByDay::ready` vs
+  `ByMonth::ready`). Rejects `has_errors = true`, mismatched `crate_name`,
+  missing/malformed `.llbc`, `syn`-only unextracted functions (`#[cfg(not(hax))]`),
+  and new/unbaselined mappings without direct theorem-statement or transitive
+  `.llbc` call-graph dependency evidence. Obligation coverage tracks **contract
+  registration & dependency grounding**; Lean/`nanoda_bin` kernels verify the
+  **declared theorem statements** (not unstated business semantics).

@@ -498,4 +498,173 @@ fn live_critical_mode_end_to_end_covers_weakening_missing_drift_cfg_and_downgrad
         .unwrap()
         .iter()
         .any(|e| e.as_str().unwrap_or("").contains("starter_identity")));
+
+    // 7. New function mapped to an unrelated existing theorem -> blocked as ungrounded_pending_arbitration
+    let fake_map_dir = tempdir().unwrap();
+    let fake_rs = format!(
+        "{GOOD_PROBE_RS}\npub fn weekly_ready(target: u32, weekly: u32) -> bool {{ weekly >= target }}\n"
+    );
+    write_strict_probe_project(fake_map_dir.path(), "critical", &fake_rs, GOOD_PROBE_SPEC);
+    let cpath = fake_map_dir.path().join("proofs/formal-contract.toml");
+    let mut ctext = fs::read_to_string(&cpath).unwrap();
+    ctext.push_str(
+        "\n[[obligations]]\nfunction = \"strict_probe::weekly_ready\"\ntheorems = [\"ready_matches_spec\"]\n",
+    );
+    fs::write(&cpath, ctext).unwrap();
+    let out_fake = Command::new(bin_path())
+        .current_dir(fake_map_dir.path())
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--config",
+            ".harness-gate/lean-formal.toml",
+        ])
+        .output()
+        .expect("run ungrounded mapping check");
+    assert!(!out_fake.status.success());
+    let rep_fake: Value = serde_json::from_slice(&out_fake.stdout).unwrap();
+    assert_eq!(rep_fake["passed"], false);
+    assert_eq!(rep_fake["coverage"]["summary"]["ungrounded_mappings"], 1);
+    assert!(rep_fake["pending_obligations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["function"] == "strict_probe::weekly_ready"));
+}
+
+#[test]
+fn live_inherent_impl_same_method_name_across_types_disambiguated() {
+    let Some(tools) = live_tools_dir() else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::create_dir_all(dir.path().join("proofs")).unwrap();
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"my_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        r#"pub struct ByDay;
+pub struct ByMonth;
+impl ByDay {
+    pub fn ready(target: u32, actual: u32) -> bool { actual >= target }
+}
+impl ByMonth {
+    pub fn ready(target: u32, actual: u32) -> bool { actual == target }
+}
+pub fn day_ready(target: u32, actual: u32) -> bool { ByDay::ready(target, actual) }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("proofs/Prelude.lean"),
+        "import Std\nabbrev Std.U32 := UInt32\nabbrev RustM := Except Unit\ndef ok {α : Type} (x : α) : RustM α := .ok x\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("proofs/Spec.lean"),
+        r#"open my_probe
+
+theorem day_ready_exact (target actual : UInt32) :
+    my_probe.day_ready target actual = ok (decide (target ≤ actual)) := by
+  unfold my_probe.day_ready my_probe.ByDay.ready
+  simp [ok]
+
+theorem month_ready_exact (target actual : UInt32) :
+    my_probe.ByMonth.ready target actual = ok (decide (actual = target)) := by
+  unfold my_probe.ByMonth.ready
+  simp [ok]
+
+#print axioms day_ready_exact
+#print axioms month_ready_exact
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("proofs/formal-contract.toml"),
+        r#"version = 1
+mode = "critical"
+
+[crate]
+manifest = "Cargo.toml"
+
+[lean]
+prelude = "proofs/Prelude.lean"
+specs = ["proofs/Spec.lean"]
+
+[axioms]
+allowed = ["propext", "Classical.choice", "Quot.sound"]
+
+[coverage]
+enabled = true
+visibility = "all"
+
+[[theorems]]
+name = "day_ready_exact"
+open_namespaces = ["my_probe"]
+statement = """
+theorem day_ready_exact (target actual : UInt32) :
+    my_probe.day_ready target actual = ok (decide (target ≤ actual))
+"""
+
+[[theorems]]
+name = "month_ready_exact"
+open_namespaces = ["my_probe"]
+statement = """
+theorem month_ready_exact (target actual : UInt32) :
+    my_probe.ByMonth.ready target actual = ok (decide (actual = target))
+"""
+
+[[obligations]]
+function = "my_probe::day_ready"
+theorems = ["day_ready_exact"]
+
+[[obligations]]
+function = "my_probe::ByDay::ready"
+theorems = ["day_ready_exact"]
+
+[[obligations]]
+function = "my_probe::ByMonth::ready"
+theorems = ["month_ready_exact"]
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin_path())
+        .current_dir(dir.path())
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--contract",
+            "proofs/formal-contract.toml",
+        ])
+        .output()
+        .expect("run inherent impl live test");
+    assert!(
+        out.status.success(),
+        "expected inherent impl PASS, stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["passed"], true);
+    assert_eq!(rep["coverage"]["passed"], true);
+    assert_eq!(rep["coverage"]["summary"]["discovered_syn_functions"], 3);
+    assert_eq!(rep["coverage"]["summary"]["discovered_llbc_functions"], 3);
+    assert_eq!(
+        rep["coverage"]["summary"]["contract_covered_theorems_verified_functions"],
+        3
+    );
+    let by_day = rep["coverage"]["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["function"] == "my_probe::ByDay::ready")
+        .unwrap();
+    assert_eq!(by_day["mapping_grounding"], "transitive_llbc_call");
 }

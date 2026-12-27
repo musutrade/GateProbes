@@ -1,19 +1,24 @@
 use crate::contract::{
     current_unix_secs, validate_waiver_runtime, CoverageConfig, CoverageVisibility,
-    ResolvedContract,
+    ResolvedContract, TheoremChallenge,
 };
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use syn::spanned::Spanned;
 use syn::{Attribute, ImplItem, Item, ItemFn, ItemMod, Type, Visibility};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SynFunctionInfo {
     pub path: String,
     pub rel_file: String,
+    pub fn_name: String,
+    pub is_inherent_impl: bool,
+    pub line: usize,
+    pub col: usize,
     pub is_public: bool,
     pub cfg_attrs: Vec<String>,
 }
@@ -21,6 +26,10 @@ pub struct SynFunctionInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlbcFunctionInfo {
     pub path: String,
+    pub rel_file: Option<String>,
+    pub line: Option<usize>,
+    pub col: Option<usize>,
+    pub direct_callees: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,7 +41,8 @@ pub struct FunctionCoverageRecord {
     pub cfg_attrs: Vec<String>,
     pub mapped_theorems: Vec<String>,
     pub registration_status: String,
-    pub semantic_status: String,
+    pub mapping_grounding: String,
+    pub theorem_verification_status: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,7 +61,8 @@ pub struct CoverageSummary {
     pub discovered_llbc_functions: usize,
     pub registered_mapped_functions: usize,
     pub waived_functions: usize,
-    pub semantically_proved_functions: usize,
+    pub contract_covered_theorems_verified_functions: usize,
+    pub ungrounded_mappings: usize,
     pub unmapped_functions: usize,
     pub syn_only_unextracted_functions: usize,
     pub llbc_only_functions: usize,
@@ -62,6 +73,7 @@ pub struct CoverageSummary {
 pub struct CoverageReport {
     pub enabled: bool,
     pub passed: bool,
+    pub scope_note: String,
     pub llbc_path: Option<String>,
     pub summary: CoverageSummary,
     pub functions: Vec<FunctionCoverageRecord>,
@@ -69,8 +81,21 @@ pub struct CoverageReport {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug)]
+struct RawLlbcDecl {
+    decl_index: usize,
+    path_parts: Vec<String>,
+    has_inherent_impl: bool,
+    method_name: String,
+    rel_file: Option<String>,
+    line: Option<usize>,
+    col: Option<usize>,
+    callee_indices: BTreeSet<usize>,
+}
+
 /// Scan a Rust crate's non-test functions using `syn`, tracking canonical module-qualified paths
-/// (`crate_ident::mod::fn`) and non-test `#[cfg(...)]` attributes.
+/// (`crate_ident::mod::fn` or `crate_ident::mod::Type::method`), source line/col, and non-test
+/// `#[cfg(...)]` attributes.
 pub fn scan_rust_crate_functions(
     crate_root: &Path,
     crate_ident: &str,
@@ -189,12 +214,18 @@ fn record_free_fn(
         return;
     }
     let cfgs = merge_cfgs(inherited_cfgs, &func.attrs);
-    let path = format!("{}::{}", mod_prefix.join("::"), func.sig.ident);
+    let fn_name = func.sig.ident.to_string();
+    let path = format!("{}::{fn_name}", mod_prefix.join("::"));
+    let start = func.sig.fn_token.span().start();
     out.insert(
         path.clone(),
         SynFunctionInfo {
             path,
             rel_file: rel_file.to_string(),
+            fn_name,
+            is_inherent_impl: false,
+            line: start.line,
+            col: start.column,
             is_public: matches!(func.vis, Visibility::Public(_)),
             cfg_attrs: cfgs,
         },
@@ -223,17 +254,18 @@ fn record_impl_fns(
             continue;
         }
         let cfgs = merge_cfgs(&impl_cfgs, &method.attrs);
-        let path = format!(
-            "{}::{}::{}",
-            mod_prefix.join("::"),
-            ty_name,
-            method.sig.ident
-        );
+        let fn_name = method.sig.ident.to_string();
+        let path = format!("{}::{}::{fn_name}", mod_prefix.join("::"), ty_name);
+        let start = method.sig.fn_token.span().start();
         out.insert(
             path.clone(),
             SynFunctionInfo {
                 path,
                 rel_file: rel_file.to_string(),
+                fn_name,
+                is_inherent_impl: true,
+                line: start.line,
+                col: start.column,
                 is_public: matches!(method.vis, Visibility::Public(_)),
                 cfg_attrs: cfgs,
             },
@@ -432,11 +464,17 @@ fn simple_glob_match(pattern: &str, path: &str) -> bool {
     pattern == path
 }
 
-/// Parse Charon's `.llbc` JSON output under `proofs/lean/llbc/` and extract all local function
-/// declarations fail-closed. Missing, malformed, or unsupported schemas return an error.
+/// Parse Charon's `.llbc` JSON output fail-closed:
+/// - Rejects `has_errors != false`, missing `charon_version`, mismatched `translated.crate_name`,
+///   and malformed/unsupported schemas.
+/// - Disambiguates inherent `impl` methods (e.g. `ByDay::ready` vs `ByMonth::ready`) using
+///   `item_meta.span` file + line + column + method name matched uniquely against `syn`, failing
+///   closed on any ambiguity or duplicate resolved path.
+/// - Extracts local-to-local call-graph edges (`Regular.kind.Fun`) for dependency grounding.
 pub fn parse_charon_llbc_functions(
     isolated_crate_dir: &Path,
     crate_ident: &str,
+    syn_fns: &BTreeMap<String, SynFunctionInfo>,
 ) -> Result<(PathBuf, BTreeMap<String, LlbcFunctionInfo>)> {
     let llbc_path = find_llbc_file(isolated_crate_dir, crate_ident)?;
     let raw = fs::read_to_string(&llbc_path)
@@ -444,9 +482,13 @@ pub fn parse_charon_llbc_functions(
     let parsed: Value = serde_json::from_str(&raw)
         .with_context(|| format!("malformed Charon LLBC JSON at {}", llbc_path.display()))?;
 
-    let fun_decls = parsed
+    validate_llbc_envelope(&parsed, crate_ident, &llbc_path)?;
+    let translated = parsed
         .get("translated")
-        .and_then(|t| t.get("fun_decls"))
+        .context("LLBC missing `translated` object")?;
+    let file_table = parse_llbc_file_table(translated)?;
+    let fun_decls = translated
+        .get("fun_decls")
         .and_then(Value::as_array)
         .with_context(|| {
             format!(
@@ -455,16 +497,312 @@ pub fn parse_charon_llbc_functions(
             )
         })?;
 
-    let mut local_fns = BTreeMap::new();
+    let raw_decls = collect_raw_local_decls(fun_decls, &file_table)?;
+    let resolved = resolve_and_link_llbc_decls(&raw_decls, syn_fns)?;
+    Ok((llbc_path, resolved))
+}
+
+fn validate_llbc_envelope(parsed: &Value, crate_ident: &str, llbc_path: &Path) -> Result<()> {
+    let version = parsed
+        .get("charon_version")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if version.is_empty() {
+        bail!(
+            "unsupported Charon LLBC schema in {}: missing non-empty `charon_version`",
+            llbc_path.display()
+        );
+    }
+    match parsed.get("has_errors").and_then(Value::as_bool) {
+        Some(false) => {}
+        Some(true) => bail!(
+            "Charon LLBC {} reported translation errors (`has_errors = true`); refusing partial coverage",
+            llbc_path.display()
+        ),
+        None => bail!(
+            "unsupported Charon LLBC schema in {}: missing boolean `has_errors`",
+            llbc_path.display()
+        ),
+    }
+    let llbc_crate = parsed
+        .get("translated")
+        .and_then(|t| t.get("crate_name"))
+        .and_then(Value::as_str)
+        .with_context(|| {
+            format!(
+                "unsupported Charon LLBC schema in {}: missing `translated.crate_name`",
+                llbc_path.display()
+            )
+        })?;
+    if llbc_crate != crate_ident {
+        bail!(
+            "Charon LLBC crate_name `{llbc_crate}` contradicts target crate `{crate_ident}` in {}",
+            llbc_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn parse_llbc_file_table(translated: &Value) -> Result<BTreeMap<u64, String>> {
+    let mut map = BTreeMap::new();
+    let Some(files) = translated.get("files").and_then(Value::as_array) else {
+        return Ok(map);
+    };
+    for file in files {
+        let Some(id) = file.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let local_name = file
+            .get("name")
+            .and_then(|n| n.get("Local"))
+            .and_then(Value::as_str);
+        if let Some(rel) = local_name {
+            map.insert(id, rel.replace('\\', "/"));
+        }
+    }
+    Ok(map)
+}
+
+fn collect_raw_local_decls(
+    fun_decls: &[Value],
+    file_table: &BTreeMap<u64, String>,
+) -> Result<Vec<RawLlbcDecl>> {
+    let mut out = Vec::new();
     for (idx, decl) in fun_decls.iter().enumerate() {
         if decl.is_null() {
             continue;
         }
-        if let Some(info) = parse_local_fun_decl(decl, idx)? {
-            local_fns.insert(info.path.clone(), info);
+        if let Some(raw) = parse_raw_local_decl(decl, idx, file_table)? {
+            out.push(raw);
         }
     }
-    Ok((llbc_path, local_fns))
+    Ok(out)
+}
+
+fn parse_raw_local_decl(
+    decl: &Value,
+    idx: usize,
+    file_table: &BTreeMap<u64, String>,
+) -> Result<Option<RawLlbcDecl>> {
+    let item_meta = decl
+        .get("item_meta")
+        .with_context(|| format!("LLBC fun_decl[{idx}] missing `item_meta`"))?;
+    let is_local = item_meta
+        .get("is_local")
+        .and_then(Value::as_bool)
+        .with_context(|| format!("LLBC fun_decl[{idx}] missing boolean `item_meta.is_local`"))?;
+    if !is_local {
+        return Ok(None);
+    }
+    let name_elems = item_meta
+        .get("name")
+        .and_then(Value::as_array)
+        .with_context(|| format!("LLBC fun_decl[{idx}] missing `item_meta.name` array"))?;
+    let Some((path_parts, has_inherent_impl)) = extract_llbc_name_parts(name_elems, idx)? else {
+        return Ok(None);
+    };
+    let method_name = path_parts
+        .last()
+        .cloned()
+        .with_context(|| format!("LLBC fun_decl[{idx}] empty name"))?;
+    let (rel_file, line, col) = extract_llbc_span(item_meta.get("span"), file_table);
+    let mut callee_indices = BTreeSet::new();
+    if let Some(body) = decl.get("body") {
+        collect_regular_fun_callees(body, &mut callee_indices);
+    }
+
+    Ok(Some(RawLlbcDecl {
+        decl_index: idx,
+        path_parts,
+        has_inherent_impl,
+        method_name,
+        rel_file,
+        line,
+        col,
+        callee_indices,
+    }))
+}
+
+fn extract_llbc_name_parts(elems: &[Value], idx: usize) -> Result<Option<(Vec<String>, bool)>> {
+    let mut parts = Vec::new();
+    let mut has_inherent_impl = false;
+    for elem in elems {
+        if let Some(ident_arr) = elem.get("Ident").and_then(Value::as_array) {
+            let ident = ident_arr
+                .first()
+                .and_then(Value::as_str)
+                .with_context(|| format!("LLBC fun_decl[{idx}] malformed `Ident` element"))?;
+            parts.push(ident.to_string());
+        } else if let Some(impl_obj) = elem.get("Impl") {
+            if impl_obj.get("Trait").is_some() {
+                return Ok(None);
+            }
+            if impl_obj.get("Ty").is_some() {
+                has_inherent_impl = true;
+            } else {
+                bail!("LLBC fun_decl[{idx}] contains unsupported `Impl` variant: {impl_obj}");
+            }
+        } else {
+            bail!(
+                "LLBC fun_decl[{idx}] contains unsupported path element in `item_meta.name`: {elem}"
+            );
+        }
+    }
+    if parts.is_empty() {
+        bail!("LLBC fun_decl[{idx}] resolved to an empty function path");
+    }
+    Ok(Some((parts, has_inherent_impl)))
+}
+
+fn extract_llbc_span(
+    span: Option<&Value>,
+    file_table: &BTreeMap<u64, String>,
+) -> (Option<String>, Option<usize>, Option<usize>) {
+    let Some(span_val) = span else {
+        return (None, None, None);
+    };
+    let data = span_val
+        .get("Untagged")
+        .and_then(|u| u.get("data"))
+        .or_else(|| {
+            span_val
+                .get("Value")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(1))
+                .and_then(|v| v.get("data"))
+        })
+        .or_else(|| span_val.get("data"));
+    let Some(data) = data else {
+        return (None, None, None);
+    };
+    let file_id = data.get("file_id").and_then(Value::as_u64);
+    let rel_file = file_id.and_then(|id| file_table.get(&id).cloned());
+    let line = data
+        .get("beg")
+        .and_then(|b| b.get("line"))
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+    let col = data
+        .get("beg")
+        .and_then(|b| b.get("col"))
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+    (rel_file, line, col)
+}
+
+fn collect_regular_fun_callees(val: &Value, out: &mut BTreeSet<usize>) {
+    match val {
+        Value::Object(map) => {
+            if let Some(regular) = map.get("Regular") {
+                if let Some(fun_id) = regular
+                    .get("kind")
+                    .and_then(|k| k.get("Fun"))
+                    .and_then(Value::as_u64)
+                {
+                    out.insert(fun_id as usize);
+                }
+            }
+            for child in map.values() {
+                collect_regular_fun_callees(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_regular_fun_callees(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_and_link_llbc_decls(
+    raw_decls: &[RawLlbcDecl],
+    syn_fns: &BTreeMap<String, SynFunctionInfo>,
+) -> Result<BTreeMap<String, LlbcFunctionInfo>> {
+    let mut index_to_path: BTreeMap<usize, String> = BTreeMap::new();
+    let mut seen_paths = BTreeSet::new();
+
+    for raw in raw_decls {
+        let resolved_path = resolve_single_llbc_path(raw, syn_fns)?;
+        if !seen_paths.insert(resolved_path.clone()) {
+            bail!(
+                "duplicate resolved Charon LLBC function path `{resolved_path}` (ambiguous inherent impl or overload)"
+            );
+        }
+        index_to_path.insert(raw.decl_index, resolved_path);
+    }
+
+    let mut out = BTreeMap::new();
+    for raw in raw_decls {
+        let path = index_to_path[&raw.decl_index].clone();
+        let direct_callees: BTreeSet<String> = raw
+            .callee_indices
+            .iter()
+            .filter_map(|callee_idx| index_to_path.get(callee_idx).cloned())
+            .filter(|callee| callee != &path)
+            .collect();
+        out.insert(
+            path.clone(),
+            LlbcFunctionInfo {
+                path,
+                rel_file: raw.rel_file.clone(),
+                line: raw.line,
+                col: raw.col,
+                direct_callees,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn resolve_single_llbc_path(
+    raw: &RawLlbcDecl,
+    syn_fns: &BTreeMap<String, SynFunctionInfo>,
+) -> Result<String> {
+    if !raw.has_inherent_impl {
+        return Ok(raw.path_parts.join("::"));
+    }
+    let Some(rel_file) = raw.rel_file.as_deref() else {
+        bail!(
+            "LLBC inherent impl method `{}` (fun_decl[{}]) lacks source file span; cannot disambiguate safely",
+            raw.method_name,
+            raw.decl_index
+        );
+    };
+    let Some(line) = raw.line else {
+        bail!(
+            "LLBC inherent impl method `{}` in `{rel_file}` lacks line span; cannot disambiguate safely",
+            raw.method_name
+        );
+    };
+
+    let mut line_matches: Vec<&SynFunctionInfo> = syn_fns
+        .values()
+        .filter(|s| {
+            s.is_inherent_impl
+                && s.fn_name == raw.method_name
+                && s.rel_file == rel_file
+                && s.line == line
+        })
+        .collect();
+
+    if line_matches.len() > 1 {
+        if let Some(col) = raw.col {
+            line_matches.retain(|s| s.col >= col && s.col <= col.saturating_add(16));
+        }
+    }
+
+    match line_matches.len() {
+        1 => Ok(line_matches[0].path.clone()),
+        0 => bail!(
+            "LLBC inherent impl method `{}` at `{rel_file}:{line}` could not be uniquely matched to any `syn` inherent impl method",
+            raw.method_name
+        ),
+        n => bail!(
+            "ambiguous LLBC inherent impl method `{}` at `{rel_file}:{line}` matched {n} `syn` methods",
+            raw.method_name
+        ),
+    }
 }
 
 fn find_llbc_file(crate_dir: &Path, crate_ident: &str) -> Result<PathBuf> {
@@ -497,68 +835,45 @@ fn find_llbc_file(crate_dir: &Path, crate_ident: &str) -> Result<PathBuf> {
     }
 }
 
-fn parse_local_fun_decl(decl: &Value, idx: usize) -> Result<Option<LlbcFunctionInfo>> {
-    let item_meta = decl
-        .get("item_meta")
-        .with_context(|| format!("LLBC fun_decl[{idx}] missing `item_meta`"))?;
-    let is_local = item_meta
-        .get("is_local")
-        .and_then(Value::as_bool)
-        .with_context(|| format!("LLBC fun_decl[{idx}] missing boolean `item_meta.is_local`"))?;
-    if !is_local {
-        return Ok(None);
-    }
-    let name_elems = item_meta
-        .get("name")
-        .and_then(Value::as_array)
-        .with_context(|| format!("LLBC fun_decl[{idx}] missing `item_meta.name` array"))?;
-    let Some(path) = format_llbc_item_path(name_elems, idx)? else {
-        return Ok(None);
-    };
-    Ok(Some(LlbcFunctionInfo { path }))
+pub struct CoverageEvalInput<'a> {
+    pub contract: &'a ResolvedContract,
+    pub baseline_contract: Option<&'a ResolvedContract>,
+    pub crate_ns: &'a str,
+    pub syn_fns: &'a BTreeMap<String, SynFunctionInfo>,
+    pub llbc_fns: &'a BTreeMap<String, LlbcFunctionInfo>,
+    pub llbc_path: Option<&'a Path>,
+    pub proved_theorems: &'a BTreeSet<String>,
 }
 
-fn format_llbc_item_path(elems: &[Value], idx: usize) -> Result<Option<String>> {
-    let mut parts = Vec::new();
-    for elem in elems {
-        if let Some(ident_arr) = elem.get("Ident").and_then(Value::as_array) {
-            let ident = ident_arr
-                .first()
-                .and_then(Value::as_str)
-                .with_context(|| format!("LLBC fun_decl[{idx}] malformed `Ident` element"))?;
-            parts.push(ident.to_string());
-        } else if let Some(impl_obj) = elem.get("Impl") {
-            if impl_obj.get("Trait").is_some() {
-                return Ok(None);
-            }
-            parts.push("<impl>".to_string());
-        } else {
-            bail!(
-                "LLBC fun_decl[{idx}] contains unsupported path element in `item_meta.name`: {elem}"
-            );
-        }
-    }
-    if parts.is_empty() {
-        bail!("LLBC fun_decl[{idx}] resolved to an empty function path");
-    }
-    Ok(Some(parts.join("::")))
-}
-
-/// Cross-check `syn` functions, Charon `.llbc` functions, contract obligations/waivers,
-/// and semantic theorem proof outcomes.
-pub fn evaluate_obligation_coverage(
-    contract: &ResolvedContract,
-    syn_fns: &BTreeMap<String, SynFunctionInfo>,
-    llbc_fns: &BTreeMap<String, LlbcFunctionInfo>,
-    llbc_path: Option<&Path>,
-    proved_theorems: &BTreeSet<String>,
-) -> CoverageReport {
+/// Cross-check `syn` functions, Charon `.llbc` functions & call graph, contract obligations/waivers,
+/// baseline-approved mappings, and semantic theorem verification outcomes.
+///
+/// Clearly distinguishes:
+/// - **contract registration**: function mapped in contract and present in both `syn` and `.llbc`;
+/// - **mapping grounding**: either `baseline_approved` (verbatim in host-pinned baseline) or
+///   evidenced by direct theorem-statement identifier reference / transitive `.llbc` call graph;
+/// - **theorem verification**: mapped contract theorems accepted by `lake comparator` (+ `nanoda_bin`).
+///
+/// New/unbaselined mappings without direct or transitive dependency evidence are NEVER auto-passed
+/// and are emitted in `pending_obligations` for independent arbitration.
+pub fn evaluate_obligation_coverage(input: &CoverageEvalInput<'_>) -> CoverageReport {
     let now = current_unix_secs();
-    let all_names: BTreeSet<String> = syn_fns.keys().chain(llbc_fns.keys()).cloned().collect();
+    let all_names: BTreeSet<String> = input
+        .syn_fns
+        .keys()
+        .chain(input.llbc_fns.keys())
+        .cloned()
+        .collect();
+    let theorem_index: BTreeMap<&str, &TheoremChallenge> = input
+        .contract
+        .theorems
+        .iter()
+        .map(|t| (t.name.as_str(), t))
+        .collect();
 
     let mut summary = CoverageSummary {
-        discovered_syn_functions: syn_fns.len(),
-        discovered_llbc_functions: llbc_fns.len(),
+        discovered_syn_functions: input.syn_fns.len(),
+        discovered_llbc_functions: input.llbc_fns.len(),
         ..CoverageSummary::default()
     };
     let mut records = Vec::new();
@@ -566,14 +881,14 @@ pub fn evaluate_obligation_coverage(
     let mut errors = Vec::new();
 
     for name in &all_names {
-        let syn_info = syn_fns.get(name);
-        let in_llbc = llbc_fns.contains_key(name);
+        let syn_info = input.syn_fns.get(name);
+        let in_llbc = input.llbc_fns.contains_key(name);
         let record = classify_function(
             name,
             syn_info,
             in_llbc,
-            contract,
-            proved_theorems,
+            input,
+            &theorem_index,
             now,
             &mut summary,
             &mut pending,
@@ -583,7 +898,7 @@ pub fn evaluate_obligation_coverage(
     }
 
     check_stale_obligations(
-        contract,
+        input.contract,
         &all_names,
         &mut summary,
         &mut pending,
@@ -593,7 +908,8 @@ pub fn evaluate_obligation_coverage(
     CoverageReport {
         enabled: true,
         passed: pending.is_empty() && errors.is_empty(),
-        llbc_path: llbc_path.map(|p| p.display().to_string()),
+        scope_note: "Obligation coverage tracks contract registration & theorem-dependency grounding; Lean/nanoda kernels verify declared theorem statements, not unstated business requirements.".to_string(),
+        llbc_path: input.llbc_path.map(|p| p.display().to_string()),
         summary,
         functions: records,
         pending_obligations: pending,
@@ -606,8 +922,8 @@ fn classify_function(
     name: &str,
     syn_info: Option<&SynFunctionInfo>,
     in_llbc: bool,
-    contract: &ResolvedContract,
-    proved_theorems: &BTreeSet<String>,
+    input: &CoverageEvalInput<'_>,
+    theorem_index: &BTreeMap<&str, &TheoremChallenge>,
     now: i64,
     summary: &mut CoverageSummary,
     pending: &mut Vec<PendingObligation>,
@@ -625,47 +941,41 @@ fn classify_function(
 
     if source == "syn_only" {
         return handle_syn_only(
-            name, file, is_public, cfg_attrs, contract, now, summary, pending, errors,
+            name,
+            file,
+            is_public,
+            cfg_attrs,
+            input.contract,
+            now,
+            summary,
+            pending,
+            errors,
         );
     }
     if source == "llbc_only" {
         summary.llbc_only_functions += 1;
     }
 
-    if let Some(waiver) = contract.waivers.get(name) {
+    if let Some(waiver) = input.contract.waivers.get(name) {
         return handle_waived_fn(
             name, source, file, is_public, cfg_attrs, waiver, now, summary, pending, errors,
         );
     }
 
-    if let Some(mapped) = contract.obligations.get(name) {
-        summary.registered_mapped_functions += 1;
-        let all_proved = !mapped.is_empty() && mapped.iter().all(|t| proved_theorems.contains(t));
-        let semantic_status = if all_proved {
-            summary.semantically_proved_functions += 1;
-            "proved"
-        } else {
-            pending.push(PendingObligation {
-                function: name.to_string(),
-                file: file.clone(),
-                source: source.to_string(),
-                reason: "mapped theorem(s) failed semantic comparator/kernel verification"
-                    .to_string(),
-                cfg_attrs: cfg_attrs.clone(),
-                mapped_theorems: mapped.clone(),
-            });
-            "unproved"
-        };
-        return FunctionCoverageRecord {
-            function: name.to_string(),
-            source: source.to_string(),
+    if let Some(mapped) = input.contract.obligations.get(name) {
+        return handle_mapped_fn(
+            name,
+            source,
             file,
             is_public,
             cfg_attrs,
-            mapped_theorems: mapped.clone(),
-            registration_status: "mapped".to_string(),
-            semantic_status: semantic_status.to_string(),
-        };
+            mapped,
+            input,
+            theorem_index,
+            summary,
+            pending,
+            errors,
+        );
     }
 
     summary.unmapped_functions += 1;
@@ -689,8 +999,205 @@ fn classify_function(
         cfg_attrs,
         mapped_theorems: Vec::new(),
         registration_status: "unmapped".to_string(),
-        semantic_status: "unproved".to_string(),
+        mapping_grounding: "none".to_string(),
+        theorem_verification_status: "unverified".to_string(),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_mapped_fn(
+    name: &str,
+    source: &str,
+    file: Option<String>,
+    is_public: Option<bool>,
+    cfg_attrs: Vec<String>,
+    mapped: &[String],
+    input: &CoverageEvalInput<'_>,
+    theorem_index: &BTreeMap<&str, &TheoremChallenge>,
+    summary: &mut CoverageSummary,
+    pending: &mut Vec<PendingObligation>,
+    errors: &mut Vec<String>,
+) -> FunctionCoverageRecord {
+    summary.registered_mapped_functions += 1;
+    let all_theorems_ok =
+        !mapped.is_empty() && mapped.iter().all(|t| input.proved_theorems.contains(t));
+    let grounding = evaluate_mapping_grounding(name, mapped, input, theorem_index);
+
+    if !all_theorems_ok {
+        pending.push(PendingObligation {
+            function: name.to_string(),
+            file: file.clone(),
+            source: source.to_string(),
+            reason: "mapped contract theorem(s) failed comparator/kernel verification".to_string(),
+            cfg_attrs: cfg_attrs.clone(),
+            mapped_theorems: mapped.to_vec(),
+        });
+        return FunctionCoverageRecord {
+            function: name.to_string(),
+            source: source.to_string(),
+            file,
+            is_public,
+            cfg_attrs,
+            mapped_theorems: mapped.to_vec(),
+            registration_status: "mapped".to_string(),
+            mapping_grounding: grounding,
+            theorem_verification_status: "failed".to_string(),
+        };
+    }
+
+    if grounding == "ungrounded_pending_arbitration" {
+        summary.ungrounded_mappings += 1;
+        let reason = format!(
+            "new/unbaselined mapping for `{name}` -> {mapped:?} has no direct theorem-statement reference or transitive Charon LLBC call-graph dependency; requires independent arbitration"
+        );
+        errors.push(reason.clone());
+        pending.push(PendingObligation {
+            function: name.to_string(),
+            file: file.clone(),
+            source: source.to_string(),
+            reason,
+            cfg_attrs: cfg_attrs.clone(),
+            mapped_theorems: mapped.to_vec(),
+        });
+        return FunctionCoverageRecord {
+            function: name.to_string(),
+            source: source.to_string(),
+            file,
+            is_public,
+            cfg_attrs,
+            mapped_theorems: mapped.to_vec(),
+            registration_status: "mapped_ungrounded".to_string(),
+            mapping_grounding: grounding,
+            theorem_verification_status: "pending_arbitration".to_string(),
+        };
+    }
+
+    summary.contract_covered_theorems_verified_functions += 1;
+    FunctionCoverageRecord {
+        function: name.to_string(),
+        source: source.to_string(),
+        file,
+        is_public,
+        cfg_attrs,
+        mapped_theorems: mapped.to_vec(),
+        registration_status: "mapped".to_string(),
+        mapping_grounding: grounding,
+        theorem_verification_status: "contract_theorems_verified".to_string(),
+    }
+}
+
+fn evaluate_mapping_grounding(
+    func_path: &str,
+    mapped_theorems: &[String],
+    input: &CoverageEvalInput<'_>,
+    theorem_index: &BTreeMap<&str, &TheoremChallenge>,
+) -> String {
+    if is_baseline_approved_mapping(func_path, mapped_theorems, input.baseline_contract) {
+        return "baseline_approved".to_string();
+    }
+
+    let mut has_transitive = false;
+    for thm_name in mapped_theorems {
+        let Some(thm) = theorem_index.get(thm_name.as_str()) else {
+            continue;
+        };
+        let referenced_fns = find_theorem_referenced_local_fns(thm, input.crate_ns, input.llbc_fns);
+        if referenced_fns.contains(func_path) {
+            return "direct_theorem_reference".to_string();
+        }
+        if any_fn_reaches_target(&referenced_fns, func_path, input.llbc_fns) {
+            has_transitive = true;
+        }
+    }
+
+    if has_transitive {
+        "transitive_llbc_call".to_string()
+    } else {
+        "ungrounded_pending_arbitration".to_string()
+    }
+}
+
+fn is_baseline_approved_mapping(
+    func_path: &str,
+    mapped_theorems: &[String],
+    baseline: Option<&ResolvedContract>,
+) -> bool {
+    let Some(base) = baseline else {
+        return false;
+    };
+    let Some(base_thms) = base.obligations.get(func_path) else {
+        return false;
+    };
+    let base_set: BTreeSet<&str> = base_thms.iter().map(String::as_str).collect();
+    !mapped_theorems.is_empty()
+        && mapped_theorems
+            .iter()
+            .all(|t| base_set.contains(t.as_str()))
+}
+
+fn find_theorem_referenced_local_fns(
+    thm: &TheoremChallenge,
+    crate_ns: &str,
+    llbc_fns: &BTreeMap<String, LlbcFunctionInfo>,
+) -> BTreeSet<String> {
+    let tokens = extract_lean_identifier_tokens(&thm.statement);
+    let mut opened = thm.open_namespaces.clone();
+    if opened.is_empty() {
+        opened.push(crate_ns.to_string());
+    }
+    let mut matched = BTreeSet::new();
+    for fn_path in llbc_fns.keys() {
+        let candidates = lean_identifiers_for_rust_fn(fn_path, &opened);
+        if candidates.iter().any(|cand| tokens.contains(cand)) {
+            matched.insert(fn_path.clone());
+        }
+    }
+    matched
+}
+
+fn extract_lean_identifier_tokens(statement: &str) -> BTreeSet<String> {
+    statement
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn lean_identifiers_for_rust_fn(rust_path: &str, opened_namespaces: &[String]) -> Vec<String> {
+    let dotted = rust_path.replace("::", ".");
+    let mut ids = vec![dotted.clone()];
+    for ns in opened_namespaces {
+        let prefix = format!("{}.", ns.trim());
+        if let Some(stripped) = dotted.strip_prefix(&prefix) {
+            ids.push(stripped.to_string());
+        }
+    }
+    ids
+}
+
+fn any_fn_reaches_target(
+    starts: &BTreeSet<String>,
+    target: &str,
+    llbc_fns: &BTreeMap<String, LlbcFunctionInfo>,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut queue: VecDeque<String> = starts.iter().cloned().collect();
+    while let Some(curr) = queue.pop_front() {
+        if !visited.insert(curr.clone()) {
+            continue;
+        }
+        if curr == target {
+            return true;
+        }
+        if let Some(info) = llbc_fns.get(&curr) {
+            for callee in &info.direct_callees {
+                if !visited.contains(callee) {
+                    queue.push_back(callee.clone());
+                }
+            }
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -717,7 +1224,8 @@ fn handle_syn_only(
                 cfg_attrs,
                 mapped_theorems: Vec::new(),
                 registration_status: "waived".to_string(),
-                semantic_status: "waived".to_string(),
+                mapping_grounding: "baseline_waiver".to_string(),
+                theorem_verification_status: "waived".to_string(),
             };
         }
     }
@@ -742,7 +1250,8 @@ fn handle_syn_only(
         cfg_attrs,
         mapped_theorems: mapped,
         registration_status: "syn_only_unextracted".to_string(),
-        semantic_status: "blocked_unextracted".to_string(),
+        mapping_grounding: "none".to_string(),
+        theorem_verification_status: "blocked_unextracted".to_string(),
     }
 }
 
@@ -777,7 +1286,8 @@ fn handle_waived_fn(
             cfg_attrs,
             mapped_theorems: Vec::new(),
             registration_status: "waiver_rejected".to_string(),
-            semantic_status: "unproved".to_string(),
+            mapping_grounding: "none".to_string(),
+            theorem_verification_status: "unverified".to_string(),
         };
     }
     summary.waived_functions += 1;
@@ -789,7 +1299,8 @@ fn handle_waived_fn(
         cfg_attrs,
         mapped_theorems: Vec::new(),
         registration_status: "waived".to_string(),
-        semantic_status: "waived".to_string(),
+        mapping_grounding: "baseline_waiver".to_string(),
+        theorem_verification_status: "waived".to_string(),
     }
 }
 
@@ -863,24 +1374,39 @@ mod tests {
     }
 
     #[test]
-    fn llbc_parser_rejects_missing_or_malformed_files() {
+    fn llbc_parser_rejects_missing_malformed_has_errors_and_crate_mismatch() {
         let dir = tempdir().unwrap();
-        assert!(parse_charon_llbc_functions(dir.path(), "demo").is_err());
+        let empty = BTreeMap::new();
+        assert!(parse_charon_llbc_functions(dir.path(), "demo", &empty).is_err());
 
         let llbc_dir = dir.path().join("proofs/lean/llbc");
         fs::create_dir_all(&llbc_dir).unwrap();
         fs::write(llbc_dir.join("demo.llbc"), "{ not valid json").unwrap();
-        assert!(parse_charon_llbc_functions(dir.path(), "demo").is_err());
+        assert!(parse_charon_llbc_functions(dir.path(), "demo", &empty).is_err());
 
-        fs::write(llbc_dir.join("demo.llbc"), r#"{"translated":{}}"#).unwrap();
-        assert!(parse_charon_llbc_functions(dir.path(), "demo")
+        fs::write(
+            llbc_dir.join("demo.llbc"),
+            r#"{"charon_version":"0.1.333","has_errors":true,"translated":{"crate_name":"demo","fun_decls":[]}}"#,
+        )
+        .unwrap();
+        assert!(parse_charon_llbc_functions(dir.path(), "demo", &empty)
             .unwrap_err()
             .to_string()
-            .contains("fun_decls"));
+            .contains("has_errors = true"));
+
+        fs::write(
+            llbc_dir.join("demo.llbc"),
+            r#"{"charon_version":"0.1.333","has_errors":false,"translated":{"crate_name":"other","fun_decls":[]}}"#,
+        )
+        .unwrap();
+        assert!(parse_charon_llbc_functions(dir.path(), "demo", &empty)
+            .unwrap_err()
+            .to_string()
+            .contains("contradicts target crate"));
     }
 
     #[test]
-    fn coverage_disambiguates_same_name_functions_across_modules() {
+    fn coverage_blocks_ungrounded_new_mapping_and_accepts_transitive_llbc_dependency() {
         let dir = tempdir().unwrap();
         fs::create_dir_all(dir.path().join("proofs")).unwrap();
         fs::write(dir.path().join("proofs/Spec.lean"), "").unwrap();
@@ -892,57 +1418,100 @@ mode = "strict"
 [lean]
 specs = ["proofs/Spec.lean"]
 [[theorems]]
-name = "a_eval_ok"
-statement = "theorem a_eval_ok : True"
+name = "outer_ok"
+open_namespaces = ["demo"]
+statement = "theorem outer_ok (x : UInt32) : demo.outer x = ok true"
 [[obligations]]
-function = "demo::a::eval"
-theorems = ["a_eval_ok"]
+function = "demo::outer"
+theorems = ["outer_ok"]
+[[obligations]]
+function = "demo::inner"
+theorems = ["outer_ok"]
+[[obligations]]
+function = "demo::unrelated"
+theorems = ["outer_ok"]
 "#,
         )
         .unwrap();
         let contract = crate::contract::load_formal_contract(&contract_path).unwrap();
 
         let mut syn_fns = BTreeMap::new();
-        syn_fns.insert(
-            "demo::a::eval".into(),
-            SynFunctionInfo {
-                path: "demo::a::eval".into(),
-                rel_file: "src/a.rs".into(),
-                is_public: true,
-                cfg_attrs: Vec::new(),
-            },
-        );
-        syn_fns.insert(
-            "demo::b::eval".into(),
-            SynFunctionInfo {
-                path: "demo::b::eval".into(),
-                rel_file: "src/b.rs".into(),
-                is_public: true,
-                cfg_attrs: Vec::new(),
-            },
-        );
+        for (name, line) in [
+            ("demo::outer", 1),
+            ("demo::inner", 2),
+            ("demo::unrelated", 3),
+        ] {
+            syn_fns.insert(
+                name.into(),
+                SynFunctionInfo {
+                    path: name.into(),
+                    rel_file: "src/lib.rs".into(),
+                    fn_name: name.rsplit("::").next().unwrap().into(),
+                    is_inherent_impl: false,
+                    line,
+                    col: 0,
+                    is_public: true,
+                    cfg_attrs: Vec::new(),
+                },
+            );
+        }
         let mut llbc_fns = BTreeMap::new();
         llbc_fns.insert(
-            "demo::a::eval".into(),
+            "demo::outer".into(),
             LlbcFunctionInfo {
-                path: "demo::a::eval".into(),
+                path: "demo::outer".into(),
+                rel_file: Some("src/lib.rs".into()),
+                line: Some(1),
+                col: Some(0),
+                direct_callees: BTreeSet::from(["demo::inner".to_string()]),
             },
         );
         llbc_fns.insert(
-            "demo::b::eval".into(),
+            "demo::inner".into(),
             LlbcFunctionInfo {
-                path: "demo::b::eval".into(),
+                path: "demo::inner".into(),
+                rel_file: Some("src/lib.rs".into()),
+                line: Some(2),
+                col: Some(0),
+                direct_callees: BTreeSet::new(),
             },
         );
-        let proved = BTreeSet::from(["a_eval_ok".to_string()]);
-        let report = evaluate_obligation_coverage(&contract, &syn_fns, &llbc_fns, None, &proved);
+        llbc_fns.insert(
+            "demo::unrelated".into(),
+            LlbcFunctionInfo {
+                path: "demo::unrelated".into(),
+                rel_file: Some("src/lib.rs".into()),
+                line: Some(3),
+                col: Some(0),
+                direct_callees: BTreeSet::new(),
+            },
+        );
+
+        let proved = BTreeSet::from(["outer_ok".to_string()]);
+        let report = evaluate_obligation_coverage(&CoverageEvalInput {
+            contract: &contract,
+            baseline_contract: None,
+            crate_ns: "demo",
+            syn_fns: &syn_fns,
+            llbc_fns: &llbc_fns,
+            llbc_path: None,
+            proved_theorems: &proved,
+        });
         assert!(!report.passed);
-        assert_eq!(report.summary.registered_mapped_functions, 1);
-        assert_eq!(report.summary.semantically_proved_functions, 1);
-        assert_eq!(report.summary.unmapped_functions, 1);
+        assert_eq!(
+            report.summary.contract_covered_theorems_verified_functions,
+            2
+        );
+        assert_eq!(report.summary.ungrounded_mappings, 1);
         assert!(report
             .pending_obligations
             .iter()
-            .any(|p| p.function == "demo::b::eval"));
+            .any(|p| p.function == "demo::unrelated"));
+        let inner = report
+            .functions
+            .iter()
+            .find(|f| f.function == "demo::inner")
+            .unwrap();
+        assert_eq!(inner.mapping_grounding, "transitive_llbc_call");
     }
 }

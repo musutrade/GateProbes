@@ -9,7 +9,7 @@ use crate::contract::{
 };
 use crate::coverage::{
     evaluate_obligation_coverage, parse_charon_llbc_functions, scan_rust_crate_functions,
-    CoverageReport, PendingObligation,
+    CoverageEvalInput, CoverageReport, PendingObligation,
 };
 use crate::extract::{
     prepare_isolated_crate, run_extraction_and_lean, run_hax_extraction, DEFAULT_PRELUDE,
@@ -272,6 +272,7 @@ fn run_strict_or_critical(
         &isolated.crate_dir,
         &crate_ns,
         contract,
+        cfg.baseline_contract.as_ref(),
         &cmp.proved_theorems,
     );
 
@@ -336,6 +337,7 @@ fn run_coverage_phase(
     isolated_crate_dir: &Path,
     crate_ns: &str,
     contract: &ResolvedContract,
+    baseline_contract: Option<&ResolvedContract>,
     proved_theorems: &std::collections::BTreeSet<String>,
 ) -> Option<CoverageReport> {
     if !contract.coverage.enabled {
@@ -348,27 +350,31 @@ fn run_coverage_phase(
             return Some(failed_coverage_report(format!("syn scan failed: {err}")));
         }
     };
-    let (llbc_path, llbc_fns) = match parse_charon_llbc_functions(isolated_crate_dir, crate_ns) {
-        Ok(pair) => pair,
-        Err(err) => {
-            return Some(failed_coverage_report(format!(
-                "Charon LLBC verification failed: {err}"
-            )));
-        }
-    };
-    Some(evaluate_obligation_coverage(
+    let (llbc_path, llbc_fns) =
+        match parse_charon_llbc_functions(isolated_crate_dir, crate_ns, &syn_fns) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return Some(failed_coverage_report(format!(
+                    "Charon LLBC verification failed: {err}"
+                )));
+            }
+        };
+    Some(evaluate_obligation_coverage(&CoverageEvalInput {
         contract,
-        &syn_fns,
-        &llbc_fns,
-        Some(&llbc_path),
+        baseline_contract,
+        crate_ns,
+        syn_fns: &syn_fns,
+        llbc_fns: &llbc_fns,
+        llbc_path: Some(&llbc_path),
         proved_theorems,
-    ))
+    }))
 }
 
 fn failed_coverage_report(error: String) -> CoverageReport {
     CoverageReport {
         enabled: true,
         passed: false,
+        scope_note: "Obligation coverage tracks contract registration & theorem-dependency grounding; Lean/nanoda kernels verify declared theorem statements, not unstated business requirements.".to_string(),
         llbc_path: None,
         summary: Default::default(),
         functions: Vec::new(),
