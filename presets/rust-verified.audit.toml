@@ -1,0 +1,47 @@
+version = 2
+
+[engine]
+ignore_filename = ".auditignore"
+json_report_filename = "review_context.json"
+markdown_report_filename = "review_context.md"
+markdown_max_bytes = 4096
+markdown_occurrences_per_rule = 5
+
+[engine.comment_syntax.rs]
+line = ["//"]
+block = [{ start = "/*", end = "*/", nested = true }]
+strings = [
+  { start = 'r###"', end = '"###' },
+  { start = 'r##"', end = '"##' },
+  { start = 'r#"', end = '"#' },
+  { start = 'r"', end = '"' },
+  { start = '"', end = '"', escape = '\' },
+]
+
+[engine.comment_syntax.lean]
+line = ["--"]
+block = [{ start = "/-", end = "-/", nested = true }]
+strings = [
+  { start = '"', end = '"', escape = '\' },
+]
+
+[paths]
+exclude = ["target", ".git", ".harness-gate/reports"]
+
+[[hard_rules]]
+name = "Formally verified Rust core forbids unsafe blocks"
+severity = "blocker"
+paths = ["src"]
+extensions = ["rs"]
+patterns = ['\bunsafe\b']
+allowlist = []
+exclude_patterns = []
+
+[[hard_rules]]
+name = "Lean specifications forbid sorry, admit, custom axioms, and native_decide"
+severity = "blocker"
+paths = ["proofs"]
+extensions = ["lean"]
+patterns = ['\b(?:sorry|admit|axiom|native_decide)\b']
+allowlist = []
+exclude_patterns = []

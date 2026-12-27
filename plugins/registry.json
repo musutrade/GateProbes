@@ -329,6 +329,27 @@
       },
       "protocols": [],
       "cargo_manifest": "native/Cargo.toml"
+    },
+    "rust-lean-formal": {
+      "path": "plugins/rust-lean-formal",
+      "language": "rust",
+      "platforms": [
+        "linux"
+      ],
+      "toolchain": "Rust stable (+ external cargo-hax and lean 4 for live proof runs)",
+      "toolchains": [
+        "rust"
+      ],
+      "rust_toolchain": "stable",
+      "rust_components": "rustfmt, clippy",
+      "cargo_checks": true,
+      "entries": {
+        "install": "cargo build --locked --release",
+        "test": "cargo test --locked",
+        "contract": "cargo test --locked --test contract",
+        "package": "cargo build --locked --release"
+      },
+      "protocols": []
     }
   },
   "runners": {

@@ -110,6 +110,7 @@ class Published03Tests(unittest.TestCase):
                 ref = {'object': {'type': 'tag', 'sha': pins['tag_object']}}
                 tag = {'tag': pins['tag'], 'object': {'type': 'commit', 'sha': pins['source_commit']}}
                 calls = []
+                real_run = subprocess.run
                 def run(argv, **kwargs):
                     calls.append(argv)
                     code, stdout, stderr = 0, '', ''
@@ -121,7 +122,8 @@ class Published03Tests(unittest.TestCase):
                     elif 'worktree' in argv:
                         fixed = root / 'out/fixed-source'; fixed.mkdir()
                         for n in pins['fixed_source_files']:
-                            p = fixed / n; p.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(ROOT / n, p)
+                            p = fixed / n; p.parent.mkdir(parents=True, exist_ok=True)
+                            p.write_bytes(real_run(['git', '-C', str(ROOT), 'show', f"{pins['source_commit']}:{n}"], check=True, capture_output=True).stdout)
                     elif 'rev-parse' in argv: stdout = pins['source_tree']
                     elif 'status' in argv and failure == 'dirty': stdout = ' M published_acceptance.py'
                     elif 'verify-blob' in argv: code, stderr = 1, 'signature-error'
