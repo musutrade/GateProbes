@@ -158,6 +158,23 @@ label = "Rust -> Lean 4 formal proofs & kernel axiom gate"
 component = "formal-lean"
 profiles = ["full", "ci", "hook"]
 program = "gateprobes-rust-lean"
+# Onboarding default reads `.harness-gate/lean-formal.toml` (`mode = "lightweight"`).
+# For strict / critical enforcement (Lean 4 `lake comparator` in `bwrap` sandbox,
+# optional `nanoda_bin` dual-kernel check, and `syn` + Charon `.llbc` obligation
+# coverage), create a sorry-free `proofs/formal-contract.toml` and point
+# `.harness-gate/lean-formal.toml` at `contract = "proofs/formal-contract.toml"`.
+#
+# In CI, the host/workflow (NEVER the PR branch itself) must materialize the
+# complete trusted base-SHA tree (contract + referenced Prelude + SpecHelpers)
+# into a read-only host path and pass:
+#   args = [
+#     "verify",
+#     "--config", ".harness-gate/lean-formal.toml",
+#     "--baseline-contract", "<host-base-tree>/proofs/formal-contract.toml",
+#     "--require-baseline",
+#   ]
+# Copying only a single TOML without its sibling Prelude/helpers breaks
+# Prelude/helper digest protection. Do not let PR diffs edit this CI command.
 args = ["verify", "--config", ".harness-gate/lean-formal.toml"]
 cwd = "{root}"
 log = "formal_lean_proofs.log"

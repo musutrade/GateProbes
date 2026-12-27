@@ -1,5 +1,38 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::PathBuf;
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum VerificationMode {
+    #[default]
+    Lightweight,
+    Strict,
+    Critical,
+}
+
+impl VerificationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lightweight => "lightweight",
+            Self::Strict => "strict",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub fn is_strict_or_higher(self) -> bool {
+        matches!(self, Self::Strict | Self::Critical)
+    }
+}
+
+impl fmt::Display for VerificationMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -33,6 +66,18 @@ pub struct ToolchainArgs {
     #[arg(long, global = true)]
     pub lean: Option<PathBuf>,
 
+    /// Explicit path to the lake executable (required in strict/critical modes).
+    #[arg(long, global = true)]
+    pub lake: Option<PathBuf>,
+
+    /// Explicit path to the bwrap sandbox executable (required in strict/critical modes).
+    #[arg(long, global = true)]
+    pub bwrap: Option<PathBuf>,
+
+    /// Explicit path to the nanoda_bin external Lean kernel (required in critical mode).
+    #[arg(long, global = true)]
+    pub nanoda: Option<PathBuf>,
+
     /// Explicit path to the cargo executable.
     #[arg(long, global = true)]
     pub cargo: Option<PathBuf>,
@@ -46,7 +91,7 @@ pub struct ToolchainArgs {
 pub enum Command {
     /// Extract Rust to Lean 4 via cargo-hax, verify proofs, and enforce kernel axiom allowlist.
     Verify(Box<VerifyArgs>),
-    /// Check required formal verification tools (cargo, rustc, cargo-hax, lean).
+    /// Check required formal verification tools for the requested verification mode.
     Doctor(DoctorArgs),
     /// Scaffold starter Lean proof files, lean-formal.toml, and audit rules for a Rust project.
     Scaffold(ScaffoldArgs),
@@ -57,6 +102,22 @@ pub struct VerifyArgs {
     /// Path to .harness-gate/lean-formal.toml configuration file.
     #[arg(long)]
     pub config: Option<PathBuf>,
+
+    /// Verification mode (`lightweight`, `strict`, or `critical`).
+    #[arg(long, value_enum)]
+    pub mode: Option<VerificationMode>,
+
+    /// Path to the sorry-free protected formal contract TOML (for strict/critical modes).
+    #[arg(long)]
+    pub contract: Option<PathBuf>,
+
+    /// Host-pinned trusted baseline contract TOML (e.g. from base SHA) for anti-downgrade checks.
+    #[arg(long)]
+    pub baseline_contract: Option<PathBuf>,
+
+    /// Fail closed if `--baseline-contract` is not supplied (recommended for CI).
+    #[arg(long)]
+    pub require_baseline: bool,
 
     /// Path to the Rust Cargo.toml manifest.
     #[arg(long)]
@@ -82,11 +143,15 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub prelude: Option<PathBuf>,
 
-    /// Lean specification file(s) containing theorems and `#print axioms` checks.
+    /// Shared Lean specification helper file(s) included in the trusted model.
+    #[arg(long = "helper")]
+    pub helpers: Vec<PathBuf>,
+
+    /// Lean specification file(s) containing theorems and proofs.
     #[arg(long = "spec")]
     pub specs: Vec<PathBuf>,
 
-    /// Required theorem name(s). If omitted, auto-discovered from `#print axioms` in specs.
+    /// Required theorem name(s). If omitted in lightweight mode, auto-discovered from `#print axioms`.
     #[arg(long = "theorem")]
     pub theorems: Vec<String>,
 
@@ -106,7 +171,7 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub hax_timeout_secs: Option<u64>,
 
-    /// Timeout in seconds for `lean` verification.
+    /// Timeout in seconds for `lean` / `lake comparator` verification.
     #[arg(long)]
     pub lean_timeout_secs: Option<u64>,
 }
@@ -122,6 +187,10 @@ pub struct DoctorArgs {
     /// Output format (`json` or `text`).
     #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
     pub format: OutputFormat,
+
+    /// Verification mode whose toolchain prerequisites should be checked.
+    #[arg(long, value_enum, default_value_t = VerificationMode::Lightweight)]
+    pub mode: VerificationMode,
 }
 
 #[derive(Debug, Clone, Args)]
