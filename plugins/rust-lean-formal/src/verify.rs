@@ -1,9 +1,13 @@
 use crate::axioms::{
     discover_printed_theorems, extract_counterexamples, verify_axioms, TheoremReport,
 };
+use crate::cache::{
+    validate_cache_root, CacheIntegrityError, CacheLayerReport, CacheReport, ExtractCacheKeyInput,
+    ExtractDepKeyEntry, VerificationScopeKeyInput, EXTRACT_CACHE_SCHEMA,
+};
 use crate::cli::{ToolchainArgs, VerificationMode, VerifyArgs};
 use crate::comparator::{
-    run_lake_comparator, ComparatorInput, ComparatorOutcome, ComparatorReport,
+    run_lake_comparator, ComparatorInput, ComparatorOutcome, ComparatorReport, ModelCacheContext,
 };
 use crate::config::{resolve_verify_config, ResolvedVerifyConfig};
 use crate::contract::{
@@ -21,8 +25,8 @@ use crate::diagnostics::{
     StageBreakdown, StageOutcome, StructuredDiagnostic,
 };
 use crate::extract::{
-    prepare_isolated_crate_for_config, run_extraction_and_lean, run_hax_extraction,
-    ExtractedLeanDecl, ExtractionResult,
+    prepare_isolated_crate_for_config, run_extraction_and_lean_with_cache,
+    run_hax_extraction_with_cache, ExtractCacheContext, ExtractedLeanDecl, ExtractionResult,
 };
 use crate::process::tail_chars;
 use crate::runtime::{
@@ -39,7 +43,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 const DIAGNOSTICS_TAIL_BYTES: usize = 4000;
 
@@ -50,9 +55,11 @@ pub struct VerifyReport {
     pub runtime_profile: RuntimeProfile,
     pub diagnostic_only: bool,
     pub passed: bool,
+    pub elapsed_ms: u64,
     pub crate_name: String,
     pub allowed_kernel_axioms: Vec<String>,
     pub inputs: InputDigests,
+    pub cache: CacheReport,
     pub summary: VerifySummary,
     pub stages: StageBreakdown,
     pub theorems: Vec<TheoremReport>,
@@ -141,9 +148,13 @@ struct VerifyContext<'a> {
     runtime_inspection: RuntimeBundleInspection,
     baseline_audit: Option<BaselineAudit>,
     inputs: InputDigests,
+    cache_root: Option<PathBuf>,
+    cache_report: CacheReport,
+    started: Instant,
 }
 
 pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<VerifyReport> {
+    let started = Instant::now();
     let cwd = env::current_dir().context("resolve current directory")?;
     let cfg = resolve_verify_config(args, &cwd)?;
     let effective_doctor_mode = cfg
@@ -155,6 +166,12 @@ pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<V
     let (doctor, runtime_inspection) =
         run_doctor_with_inspection(&toolchain, effective_doctor_mode, &cfg.runtime);
 
+    let initial_cache_report = toolchain
+        .cache_dir
+        .as_deref()
+        .map(CacheReport::enabled)
+        .unwrap_or_else(CacheReport::disabled);
+
     let baseline_audit = evaluate_baseline_policy(&cfg);
     if let Some(ref audit) = baseline_audit {
         if !audit.passed {
@@ -162,9 +179,11 @@ pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<V
             return Ok(build_baseline_failure_report(
                 &cfg,
                 inputs,
+                initial_cache_report,
                 doctor,
                 runtime_inspection.report,
                 audit.clone(),
+                started,
             ));
         }
     }
@@ -180,6 +199,7 @@ pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<V
             &cfg,
             cfg.package.as_deref().unwrap_or("unknown"),
             inputs,
+            initial_cache_report,
             doctor,
             runtime_inspection.report,
             baseline_audit,
@@ -187,6 +207,7 @@ pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<V
             vec![cfg_err.clone()],
             vec![diag],
             cfg_err.clone(),
+            started,
         ));
     }
 
@@ -211,10 +232,50 @@ pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<V
         return Ok(failed_preflight_report(
             &cfg,
             inputs,
+            initial_cache_report,
             doctor,
             runtime_inspection.report,
             baseline_audit,
+            started,
         ));
+    }
+
+    let (cache_root, mut cache_report) = match &toolchain.cache_dir {
+        Some(raw_dir) => {
+            match validate_cache_root(raw_dir, runtime_inspection.bundle_root.as_deref()) {
+                Ok(canon) => (Some(canon.clone()), CacheReport::enabled(&canon)),
+                Err(cache_err) => {
+                    let mut bad_cache = CacheReport::enabled(raw_dir);
+                    bad_cache.extract = CacheLayerReport::corrupted(None, cache_err.to_string());
+                    let msg = cache_err.to_string();
+                    let diag = simple_diag(
+                        DiagnosticStage::Preflight,
+                        RootCauseCategory::CacheIntegrityError,
+                        msg.clone(),
+                    );
+                    return Ok(build_early_failure(
+                        &cfg,
+                        cfg.package.as_deref().unwrap_or("unknown"),
+                        inputs,
+                        bad_cache,
+                        doctor,
+                        runtime_inspection.report,
+                        baseline_audit,
+                        cfg.required_theorems.len(),
+                        vec![msg.clone()],
+                        vec![diag],
+                        msg,
+                        started,
+                    ));
+                }
+            }
+        }
+        None => (None, CacheReport::disabled()),
+    };
+    if cfg.mode == VerificationMode::Lightweight && cache_report.enabled {
+        cache_report.model = CacheLayerReport::not_applicable(
+            "lightweight mode compiles combined Verify.lean without Model.olean",
+        );
     }
 
     let ctx = VerifyContext {
@@ -224,6 +285,9 @@ pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<V
         runtime_inspection,
         baseline_audit,
         inputs,
+        cache_root,
+        cache_report,
+        started,
     };
 
     if cfg.mode.is_strict_or_higher() {
@@ -356,6 +420,7 @@ fn run_strict_or_critical(
             ctx.cfg,
             &crate_name,
             ctx.inputs,
+            ctx.cache_report,
             ctx.doctor,
             ctx.runtime_inspection.report,
             ctx.baseline_audit,
@@ -363,14 +428,37 @@ fn run_strict_or_critical(
             vec![starter_err.clone()],
             vec![diag],
             starter_err,
+            ctx.started,
         ));
     }
 
-    let extracted = run_hax_extraction(&isolated, ctx.cfg, ctx.toolchain)?;
+    let extract_key = compute_extract_key_if_cached(&ctx, &isolated)?;
+    let extract_cache_ctx = match (&ctx.cache_root, &extract_key) {
+        (Some(root), Some(key)) => Some(ExtractCacheContext {
+            cache_root: root,
+            cache_key: key,
+        }),
+        _ => None,
+    };
+
+    let extracted =
+        run_hax_extraction_with_cache(&isolated, ctx.cfg, ctx.toolchain, extract_cache_ctx)?;
+    ctx.cache_report.extract = extracted.cache_report;
     attach_rust_sources_digest(&mut ctx.inputs, extracted.rust_sources_sha256);
     let extract_code = Some(extracted.extract_output.exit_code);
 
+    if let Some(cache_err) = extracted.cache_integrity_error {
+        return Ok(build_extract_cache_failure_report(
+            ctx,
+            &crate_name,
+            cache_err,
+            contract.theorems.len(),
+            contract.coverage.enabled,
+        ));
+    }
+
     let Some(extracted_body) = extracted.extracted_lean else {
+        finalize_verification_scope_key(&mut ctx);
         return Ok(build_strict_extract_or_assemble_failure(
             ctx,
             contract,
@@ -394,6 +482,23 @@ fn run_strict_or_critical(
             .is_some_and(|a| a.llbc_verified))
     .then_some(NATIVE_CLAMP_ADAPTER_LEAN);
 
+    let model_cache = match (&ctx.cache_root, &extract_key) {
+        (Some(root), Some(key)) => Some(ModelCacheContext {
+            cache_root: root,
+            extract_cache_key: key,
+            prelude_source: &ctx.inputs.prelude_source,
+            prelude_sha256: ctx.inputs.prelude_sha256.as_deref(),
+            helpers_sha256: &ctx.inputs.helpers_sha256,
+            tool_lock_sha256: ctx.inputs.tool_lock_sha256.as_deref(),
+            toolchain_digest_sha256: &ctx.inputs.toolchain_digest_sha256,
+            runtime_manifest_sha256: ctx.inputs.runtime_manifest_sha256.as_deref(),
+            runtime_bundle_sha256: ctx.inputs.runtime_bundle_sha256.as_deref(),
+            native_clamp_adapter_enabled: ctx.inputs.native_clamp_adapter_enabled,
+            native_clamp_adapter_sha256: ctx.inputs.native_clamp_adapter_sha256.as_deref(),
+        }),
+        _ => None,
+    };
+
     let cmp = run_lake_comparator(&ComparatorInput {
         workspace_dir: isolated._temp.path(),
         crate_ns: &crate_ns,
@@ -407,24 +512,31 @@ fn run_strict_or_critical(
         runtime_inspection: Some(&ctx.runtime_inspection),
         compat_adapter_lean,
         toolchain: ctx.toolchain,
+        model_cache,
     })?;
+    ctx.cache_report.model = cmp.model_cache_report.clone();
+    finalize_verification_scope_key(&mut ctx);
     ctx.inputs.model_lean_sha256 = Some(cmp.report.model_lean_sha256.clone());
 
     let cfg_filter = ActiveCfgFilter::from_resolved(
         &isolated.target_resolved_features,
         &isolated.validated_cfgs,
     );
-    let coverage = run_coverage_phase(
-        &isolated.crate_dir,
-        &crate_ns,
-        &isolated.crate_rel_dir,
-        &cfg_filter,
-        contract,
-        ctx.cfg.baseline_contract.as_ref(),
-        &extracted.extracted_decls,
-        &cmp.proved_theorems,
-        &cmp.elaborated_type_constants,
-    );
+    let coverage = if cmp.cache_integrity_error.is_some() {
+        None
+    } else {
+        run_coverage_phase(
+            &isolated.crate_dir,
+            &crate_ns,
+            &isolated.crate_rel_dir,
+            &cfg_filter,
+            contract,
+            ctx.cfg.baseline_contract.as_ref(),
+            &extracted.extracted_decls,
+            &cmp.proved_theorems,
+            &cmp.elaborated_type_constants,
+        )
+    };
 
     Ok(assemble_strict_report(
         ctx,
@@ -478,6 +590,7 @@ fn build_strict_extract_or_assemble_failure(
         crate_name.to_string(),
         false,
         ctx.inputs,
+        ctx.cache_report,
         stages,
         Vec::new(),
         Vec::new(),
@@ -494,6 +607,7 @@ fn build_strict_extract_or_assemble_failure(
         native_clamp_audit,
         Vec::new(),
         contract.theorems.len(),
+        ctx.started,
     )
 }
 
@@ -509,7 +623,13 @@ fn assemble_strict_report(
     let mut errors = cmp.report.errors.clone();
     let mut pending = Vec::new();
     let mut structured = cmp.static_diagnostics.clone();
-    if structured.is_empty() && !cmp.report.solution_okay {
+    if let Some(ref cache_err) = cmp.cache_integrity_error {
+        structured.push(simple_diag(
+            DiagnosticStage::Lean,
+            RootCauseCategory::CacheIntegrityError,
+            cache_err.to_string(),
+        ));
+    } else if structured.is_empty() && !cmp.report.solution_okay {
         structured.extend(classify_lean_diagnostics(
             &cmp.command_output.combined(),
             cmp.report.exit_code,
@@ -531,7 +651,10 @@ fn assemble_strict_report(
         coverage.as_ref(),
     );
     let coverage_ok = coverage.as_ref().map(|c| c.passed).unwrap_or(true);
-    let passed = errors.is_empty() && coverage_ok && !cmp.theorems.is_empty();
+    let passed = cmp.cache_integrity_error.is_none()
+        && errors.is_empty()
+        && coverage_ok
+        && !cmp.theorems.is_empty();
     let diag_text = tail_chars(&cmp.command_output.combined(), DIAGNOSTICS_TAIL_BYTES);
     let lean_code = cmp.report.exit_code;
 
@@ -540,6 +663,7 @@ fn assemble_strict_report(
         crate_name,
         passed,
         ctx.inputs,
+        ctx.cache_report,
         stages,
         cmp.theorems,
         cmp.counterexamples,
@@ -556,6 +680,7 @@ fn assemble_strict_report(
         native_clamp_audit,
         pending,
         contract.theorems.len(),
+        ctx.started,
     )
 }
 
@@ -868,6 +993,7 @@ fn run_lightweight(
             ctx.cfg,
             ctx.cfg.package.as_deref().unwrap_or("unknown"),
             ctx.inputs,
+            ctx.cache_report,
             ctx.doctor,
             ctx.runtime_inspection.report,
             ctx.baseline_audit,
@@ -875,6 +1001,7 @@ fn run_lightweight(
             errors,
             injection_diags,
             diag_text,
+            ctx.started,
         ));
     }
     let isolated = match prepare_isolated_crate_for_config(ctx.cfg, ctx.toolchain) {
@@ -890,7 +1017,15 @@ fn run_lightweight(
     };
     attach_workspace_inputs(&mut ctx.inputs, &isolated);
     let crate_name = isolated.crate_name.clone();
-    let result = run_extraction_and_lean(
+    let extract_key = compute_extract_key_if_cached(&ctx, &isolated)?;
+    let extract_cache_ctx = match (&ctx.cache_root, &extract_key) {
+        (Some(root), Some(key)) => Some(ExtractCacheContext {
+            cache_root: root,
+            cache_key: key,
+        }),
+        _ => None,
+    };
+    let result = run_extraction_and_lean_with_cache(
         &isolated,
         ctx.cfg,
         ctx.toolchain,
@@ -898,7 +1033,20 @@ fn run_lightweight(
         prelude_text,
         helper_texts,
         spec_texts,
+        extract_cache_ctx,
     )?;
+    ctx.cache_report.extract = result.cache_report.clone();
+    finalize_verification_scope_key(&mut ctx);
+
+    if let Some(cache_err) = result.cache_integrity_error {
+        return Ok(build_extract_cache_failure_report(
+            ctx,
+            &crate_name,
+            cache_err,
+            required_theorems.len(),
+            false,
+        ));
+    }
 
     attach_rust_sources_digest(&mut ctx.inputs, result.rust_sources_sha256.clone());
     if let Some(ref ext) = result.extracted_lean {
@@ -970,6 +1118,7 @@ fn build_lightweight_report(
             crate_name.to_string(),
             false,
             ctx.inputs,
+            ctx.cache_report,
             stages,
             Vec::new(),
             Vec::new(),
@@ -986,6 +1135,7 @@ fn build_lightweight_report(
             result.native_clamp_audit,
             Vec::new(),
             required_theorems.len(),
+            ctx.started,
         );
     }
 
@@ -1006,6 +1156,7 @@ fn build_lightweight_report(
             crate_name.to_string(),
             false,
             ctx.inputs,
+            ctx.cache_report,
             stages,
             Vec::new(),
             Vec::new(),
@@ -1022,6 +1173,7 @@ fn build_lightweight_report(
             result.native_clamp_audit,
             Vec::new(),
             required_theorems.len(),
+            ctx.started,
         );
     }
 
@@ -1051,6 +1203,7 @@ fn finalize_lightweight_lean(
             crate_name.to_string(),
             false,
             ctx.inputs,
+            ctx.cache_report,
             stages,
             Vec::new(),
             Vec::new(),
@@ -1067,6 +1220,7 @@ fn finalize_lightweight_lean(
             result.native_clamp_audit,
             Vec::new(),
             required_theorems.len(),
+            ctx.started,
         );
     };
 
@@ -1134,6 +1288,7 @@ fn finalize_lightweight_lean(
         crate_name.to_string(),
         passed,
         ctx.inputs,
+        ctx.cache_report,
         stages,
         audit.theorems,
         counterexamples,
@@ -1150,6 +1305,7 @@ fn finalize_lightweight_lean(
         result.native_clamp_audit,
         Vec::new(),
         required_theorems.len(),
+        ctx.started,
     )
 }
 
@@ -1255,6 +1411,7 @@ fn build_workspace_prep_failure_report(
         ctx.cfg.package.as_deref().unwrap_or("unknown").to_string(),
         false,
         ctx.inputs,
+        ctx.cache_report,
         stages,
         Vec::new(),
         Vec::new(),
@@ -1271,6 +1428,118 @@ fn build_workspace_prep_failure_report(
         None,
         Vec::new(),
         required_count,
+        ctx.started,
+    )
+}
+
+fn compute_extract_key_if_cached(
+    ctx: &VerifyContext<'_>,
+    isolated: &IsolatedWorkspace,
+) -> Result<Option<String>> {
+    if ctx.cache_root.is_none() {
+        return Ok(None);
+    }
+    let deps: Vec<ExtractDepKeyEntry<'_>> = isolated
+        .extract_deps
+        .iter()
+        .map(|d| ExtractDepKeyEntry {
+            package_name: &d.package_name,
+            crate_ident: &d.crate_ident,
+            rel_dir: &d.rel_dir,
+            has_default_feature: d.has_default_feature,
+            resolved_features: &d.resolved_features,
+        })
+        .collect();
+    let input = ExtractCacheKeyInput {
+        schema: EXTRACT_CACHE_SCHEMA,
+        plugin_version: env!("CARGO_PKG_VERSION"),
+        tool_lock_sha256: ctx.inputs.tool_lock_sha256.as_deref(),
+        toolchain_digest_sha256: &ctx.inputs.toolchain_digest_sha256,
+        manifest_sha256: &ctx.inputs.manifest_sha256,
+        rust_sources_closure_sha256: ctx.inputs.rust_sources_closure_sha256.as_deref(),
+        cargo_lock_sha256: ctx.inputs.cargo_lock_sha256.as_deref(),
+        is_workspace: isolated.is_workspace,
+        target_package: &isolated.crate_name,
+        target_crate_ident: &isolated.crate_ident,
+        target_rel_dir: &isolated.crate_rel_dir,
+        target_has_default_feature: isolated.target_has_default_feature,
+        target_resolved_features: &isolated.target_resolved_features,
+        extract_deps: deps,
+        requested_features: &ctx.cfg.features,
+        no_default_features: ctx.cfg.no_default_features,
+        resolved_features_by_pkg: &isolated.resolved_features_by_pkg,
+        active_cfg: &isolated.validated_cfgs,
+        include_namespaces: ctx.cfg.include_namespaces.as_deref(),
+        charon_args: ctx.cfg.charon_args.as_deref(),
+        aeneas_args: ctx.cfg.aeneas_args.as_deref(),
+        keep_trait_impls: ctx.cfg.keep_trait_impls,
+        extract_defs: &ctx.cfg.extract_defs,
+        runtime_profile: ctx.cfg.runtime.profile,
+        runtime_manifest_sha256: ctx.inputs.runtime_manifest_sha256.as_deref(),
+        runtime_bundle_sha256: ctx.inputs.runtime_bundle_sha256.as_deref(),
+        native_clamp_adapter_enabled: ctx.inputs.native_clamp_adapter_enabled,
+        native_clamp_adapter_sha256: ctx.inputs.native_clamp_adapter_sha256.as_deref(),
+    };
+    Ok(Some(input.compute_key()?))
+}
+
+fn finalize_verification_scope_key(ctx: &mut VerifyContext<'_>) {
+    if !ctx.cache_report.enabled {
+        return;
+    }
+    let scope = VerificationScopeKeyInput {
+        extract_cache_key: ctx.cache_report.extract.key_sha256.as_deref(),
+        model_cache_key: ctx.cache_report.model.key_sha256.as_deref(),
+        mode: ctx.cfg.mode,
+        contract_sha256: ctx.inputs.contract_sha256.as_deref(),
+        baseline_contract_sha256: ctx.inputs.baseline_contract_sha256.as_deref(),
+        specs_sha256: &ctx.inputs.specs_sha256,
+        allowed_axioms: ctx.cfg.allowed_axioms.iter().map(String::as_str).collect(),
+    };
+    ctx.cache_report.verification_scope_sha256 = scope.compute_key();
+}
+
+fn build_extract_cache_failure_report(
+    mut ctx: VerifyContext<'_>,
+    crate_name: &str,
+    cache_err: CacheIntegrityError,
+    required_count: usize,
+    needs_coverage: bool,
+) -> VerifyReport {
+    finalize_verification_scope_key(&mut ctx);
+    let needs_lean_kernel = ctx.cfg.mode.is_strict_or_higher();
+    let needs_nanoda = ctx.cfg.mode == VerificationMode::Critical;
+    let mut stages = StageBreakdown::not_run_all(needs_lean_kernel, needs_nanoda, needs_coverage);
+    let msg = cache_err.to_string();
+    stages.extract = StageOutcome::failed(Some(1), 1, 0, 1, Some(msg.clone()));
+    let diag = simple_diag(
+        DiagnosticStage::Extract,
+        RootCauseCategory::CacheIntegrityError,
+        msg.clone(),
+    );
+    build_report_from_parts(
+        ctx.cfg,
+        crate_name.to_string(),
+        false,
+        ctx.inputs,
+        ctx.cache_report,
+        stages,
+        Vec::new(),
+        Vec::new(),
+        vec![msg.clone()],
+        vec![diag],
+        Some(1),
+        None,
+        msg,
+        ctx.doctor,
+        ctx.runtime_inspection.report,
+        ctx.baseline_audit,
+        None,
+        None,
+        None,
+        Vec::new(),
+        required_count,
+        ctx.started,
     )
 }
 
@@ -1357,9 +1626,11 @@ fn format_extract_failure(out: &crate::process::CommandOutput) -> String {
 fn build_baseline_failure_report(
     cfg: &ResolvedVerifyConfig,
     inputs: InputDigests,
+    cache: CacheReport,
     doctor: DoctorReport,
     runtime: RuntimeProbeReport,
     audit: BaselineAudit,
+    started: Instant,
 ) -> VerifyReport {
     let errors = audit.violations.clone();
     let structured: Vec<StructuredDiagnostic> = errors
@@ -1377,6 +1648,7 @@ fn build_baseline_failure_report(
         cfg,
         cfg.package.as_deref().unwrap_or("unknown"),
         inputs,
+        cache,
         doctor,
         runtime,
         Some(audit),
@@ -1384,15 +1656,18 @@ fn build_baseline_failure_report(
         errors,
         structured,
         diag,
+        started,
     )
 }
 
 fn failed_preflight_report(
     cfg: &ResolvedVerifyConfig,
     inputs: InputDigests,
+    cache: CacheReport,
     doctor: DoctorReport,
     runtime: RuntimeProbeReport,
     baseline_audit: Option<BaselineAudit>,
+    started: Instant,
 ) -> VerifyReport {
     let mut errors: Vec<String> = doctor
         .tools
@@ -1426,6 +1701,7 @@ fn failed_preflight_report(
         cfg,
         cfg.package.as_deref().unwrap_or("unknown"),
         inputs,
+        cache,
         doctor,
         runtime,
         baseline_audit,
@@ -1433,6 +1709,7 @@ fn failed_preflight_report(
         errors,
         structured,
         diag,
+        started,
     )
 }
 
@@ -1441,6 +1718,7 @@ fn build_early_failure(
     cfg: &ResolvedVerifyConfig,
     crate_name: &str,
     inputs: InputDigests,
+    cache: CacheReport,
     doctor: DoctorReport,
     runtime: RuntimeProbeReport,
     baseline_audit: Option<BaselineAudit>,
@@ -1448,6 +1726,7 @@ fn build_early_failure(
     errors: Vec<String>,
     structured: Vec<StructuredDiagnostic>,
     diagnostics: String,
+    started: Instant,
 ) -> VerifyReport {
     let needs_lean_kernel = cfg.mode.is_strict_or_higher();
     let needs_nanoda = cfg.mode == VerificationMode::Critical;
@@ -1462,6 +1741,7 @@ fn build_early_failure(
         crate_name.to_string(),
         false,
         inputs,
+        cache,
         stages,
         Vec::new(),
         Vec::new(),
@@ -1478,6 +1758,7 @@ fn build_early_failure(
         None,
         Vec::new(),
         required_count,
+        started,
     )
 }
 
@@ -1487,6 +1768,7 @@ fn build_report_from_parts(
     crate_name: String,
     passed: bool,
     inputs: InputDigests,
+    cache: CacheReport,
     stages: StageBreakdown,
     theorems: Vec<TheoremReport>,
     counterexamples: Vec<String>,
@@ -1503,6 +1785,7 @@ fn build_report_from_parts(
     native_clamp_audit: Option<NativeClampAuditReport>,
     pending_obligations: Vec<PendingObligation>,
     required_theorems: usize,
+    started: Instant,
 ) -> VerifyReport {
     let diagnostic_only = cfg.mode == VerificationMode::Lightweight;
     let passed_count = if passed {
@@ -1534,9 +1817,11 @@ fn build_report_from_parts(
         runtime_profile: cfg.runtime.profile,
         diagnostic_only,
         passed,
+        elapsed_ms: started.elapsed().as_millis() as u64,
         crate_name,
         allowed_kernel_axioms: cfg.allowed_axioms.iter().cloned().collect(),
         inputs,
+        cache,
         summary: VerifySummary {
             required_theorems,
             verified_theorems,

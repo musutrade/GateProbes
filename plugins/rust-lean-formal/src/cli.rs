@@ -67,6 +67,10 @@ pub struct ToolchainArgs {
     #[arg(long, global = true, env = "RUST_LEAN_TOOL_LOCK")]
     pub tool_lock: Option<PathBuf>,
 
+    /// Optional directory for controlled offline extraction & Model.olean build cache (G4).
+    #[arg(long, global = true, env = "RUST_LEAN_CACHE_DIR")]
+    pub cache_dir: Option<PathBuf>,
+
     /// Explicit path to the cargo-hax executable.
     #[arg(long, global = true)]
     pub cargo_hax: Option<PathBuf>,

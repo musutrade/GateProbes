@@ -1,3 +1,7 @@
+use crate::cache::{
+    build_extract_crate_slots, lookup_extract_cache, store_extract_cache, CacheIntegrityError,
+    CacheLayerReport, ExtractCacheLookup,
+};
 use crate::config::ResolvedVerifyConfig;
 use crate::coverage::{
     derive_site_matches_doc, scan_crate_derive_sites_with_cfg,
@@ -57,6 +61,12 @@ pub struct AssembledExtraction {
     pub declarations: Vec<ExtractedLeanDecl>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ExtractCacheContext<'a> {
+    pub cache_root: &'a Path,
+    pub cache_key: &'a str,
+}
+
 #[derive(Debug)]
 pub struct HaxExtractOnly {
     pub extract_output: CommandOutput,
@@ -68,6 +78,8 @@ pub struct HaxExtractOnly {
     pub external_def_diagnostics: Vec<StructuredDiagnostic>,
     pub rust_sources_sha256: BTreeMap<String, String>,
     pub native_clamp_audit: Option<NativeClampAuditReport>,
+    pub cache_report: CacheLayerReport,
+    pub cache_integrity_error: Option<CacheIntegrityError>,
 }
 
 #[derive(Debug)]
@@ -83,6 +95,8 @@ pub struct ExtractionResult {
     pub external_def_diagnostics: Vec<StructuredDiagnostic>,
     pub rust_sources_sha256: BTreeMap<String, String>,
     pub native_clamp_audit: Option<NativeClampAuditReport>,
+    pub cache_report: CacheLayerReport,
+    pub cache_integrity_error: Option<CacheIntegrityError>,
 }
 
 pub fn prepare_isolated_crate_for_config(
@@ -108,57 +122,74 @@ pub fn run_hax_extraction(
     cfg: &ResolvedVerifyConfig,
     toolchain: &ResolvedToolchain,
 ) -> Result<HaxExtractOnly> {
+    run_hax_extraction_with_cache(isolated, cfg, toolchain, None)
+}
+
+pub fn run_hax_extraction_with_cache(
+    isolated: &IsolatedWorkspace,
+    cfg: &ResolvedVerifyConfig,
+    toolchain: &ResolvedToolchain,
+    cache_ctx: Option<ExtractCacheContext<'_>>,
+) -> Result<HaxExtractOnly> {
     let cargo = toolchain
         .cargo
         .as_deref()
         .context("`cargo` executable not found")?;
 
-    let run_env = build_hax_run_env(isolated, toolchain);
     let crate_ns = isolated.crate_ident.clone();
     let rust_sources_sha256 = isolated.rust_sources_sha256.clone();
+    let (extract_output, cache_report) =
+        match obtain_raw_extraction_outputs(isolated, cfg, toolchain, cargo, cache_ctx)? {
+            RawExtractionOutcome::Ready(out, rep) => (out, rep),
+            RawExtractionOutcome::ExtractFailed(out, rep) => {
+                return Ok(empty_extract_result(
+                    out,
+                    crate_ns,
+                    rust_sources_sha256,
+                    None,
+                    Vec::new(),
+                    rep,
+                    None,
+                ));
+            }
+            RawExtractionOutcome::CacheCorrupted(err, rep) => {
+                let err_msg = err.to_string();
+                return Ok(empty_extract_result(
+                    CommandOutput {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: err_msg,
+                        timed_out: false,
+                    },
+                    crate_ns,
+                    rust_sources_sha256,
+                    None,
+                    Vec::new(),
+                    rep,
+                    Some(err),
+                ));
+            }
+        };
 
     let mut dep_bodies: Vec<String> = Vec::new();
     let mut dep_external_imports: Vec<String> = Vec::new();
     let mut cross_crate_fqns: BTreeMap<String, String> = BTreeMap::new();
 
     for dep in &isolated.extract_deps {
-        if let Some(early) = extract_workspace_dep(
-            cargo,
+        if let Some(early) = assemble_workspace_dep(
             dep,
             &isolated.validated_cfgs,
             cfg,
-            &run_env,
+            &extract_output,
             &crate_ns,
             &rust_sources_sha256,
+            &cache_report,
             &mut dep_bodies,
             &mut dep_external_imports,
             &mut cross_crate_fqns,
-        )? {
+        ) {
             return Ok(early);
         }
-    }
-
-    let hax_args = build_hax_args_for_workspace(cfg, isolated);
-    let extract_output = run_with_timeout(
-        cargo,
-        &hax_args,
-        Some(&isolated.crate_dir),
-        &run_env,
-        cfg.hax_timeout_secs,
-    )?;
-
-    if extract_output.timed_out || extract_output.exit_code != 0 {
-        return Ok(HaxExtractOnly {
-            extract_output,
-            crate_namespace: crate_ns,
-            extracted_lean: None,
-            external_imports: Vec::new(),
-            extracted_decls: Vec::new(),
-            assembly_error: None,
-            external_def_diagnostics: Vec::new(),
-            rust_sources_sha256,
-            native_clamp_audit: None,
-        });
     }
 
     assemble_target_and_deps(
@@ -170,7 +201,157 @@ pub fn run_hax_extraction(
         dep_bodies,
         dep_external_imports,
         &mut cross_crate_fqns,
+        cache_report,
     )
+}
+
+enum RawExtractionOutcome {
+    Ready(CommandOutput, CacheLayerReport),
+    ExtractFailed(CommandOutput, CacheLayerReport),
+    CacheCorrupted(CacheIntegrityError, CacheLayerReport),
+}
+
+fn empty_extract_result(
+    extract_output: CommandOutput,
+    crate_namespace: String,
+    rust_sources_sha256: BTreeMap<String, String>,
+    assembly_error: Option<String>,
+    external_def_diagnostics: Vec<StructuredDiagnostic>,
+    cache_report: CacheLayerReport,
+    cache_integrity_error: Option<CacheIntegrityError>,
+) -> HaxExtractOnly {
+    HaxExtractOnly {
+        extract_output,
+        crate_namespace,
+        extracted_lean: None,
+        external_imports: Vec::new(),
+        extracted_decls: Vec::new(),
+        assembly_error,
+        external_def_diagnostics,
+        rust_sources_sha256,
+        native_clamp_audit: None,
+        cache_report,
+        cache_integrity_error,
+    }
+}
+
+fn obtain_raw_extraction_outputs(
+    isolated: &IsolatedWorkspace,
+    cfg: &ResolvedVerifyConfig,
+    toolchain: &ResolvedToolchain,
+    cargo: &Path,
+    cache_ctx: Option<ExtractCacheContext<'_>>,
+) -> Result<RawExtractionOutcome> {
+    let slots = build_extract_crate_slots(isolated);
+    if let Some(ctx) = cache_ctx {
+        match lookup_extract_cache(ctx.cache_root, ctx.cache_key, &slots) {
+            Ok(ExtractCacheLookup::Hit(restored)) => {
+                let rep = CacheLayerReport {
+                    status: "hit".to_string(),
+                    key_sha256: Some(ctx.cache_key.to_string()),
+                    stored: Some(false),
+                    verified_files: Some(restored.verified_files),
+                    elapsed_ms: Some(restored.elapsed_ms),
+                    detail: Some(
+                        "restored verified extraction artifacts into isolated TempDir".to_string(),
+                    ),
+                };
+                return Ok(RawExtractionOutcome::Ready(restored.extract_output, rep));
+            }
+            Ok(ExtractCacheLookup::Miss) => {}
+            Err(err) => {
+                let rep =
+                    CacheLayerReport::corrupted(Some(ctx.cache_key.to_string()), err.to_string());
+                return Ok(RawExtractionOutcome::CacheCorrupted(err, rep));
+            }
+        }
+    }
+
+    let started = std::time::Instant::now();
+    let run_env = build_hax_run_env(isolated, toolchain);
+    for dep in &isolated.extract_deps {
+        let dep_args = build_dep_hax_args(dep);
+        let dep_out = run_with_timeout(
+            cargo,
+            &dep_args,
+            Some(&dep.isolated_dir),
+            &run_env,
+            cfg.hax_timeout_secs,
+        )?;
+        if dep_out.timed_out || dep_out.exit_code != 0 {
+            let rep = make_extract_miss_report(
+                cache_ctx,
+                false,
+                None,
+                started.elapsed().as_millis() as u64,
+                "workspace dependency extraction failed; output not cached",
+            );
+            return Ok(RawExtractionOutcome::ExtractFailed(dep_out, rep));
+        }
+    }
+
+    let hax_args = build_hax_args_for_workspace(cfg, isolated);
+    let extract_output = run_with_timeout(
+        cargo,
+        &hax_args,
+        Some(&isolated.crate_dir),
+        &run_env,
+        cfg.hax_timeout_secs,
+    )?;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if extract_output.timed_out || extract_output.exit_code != 0 {
+        let rep = make_extract_miss_report(
+            cache_ctx,
+            false,
+            None,
+            elapsed_ms,
+            "target crate extraction failed; output not cached",
+        );
+        return Ok(RawExtractionOutcome::ExtractFailed(extract_output, rep));
+    }
+
+    let Some(ctx) = cache_ctx else {
+        return Ok(RawExtractionOutcome::Ready(
+            extract_output,
+            CacheLayerReport::disabled(),
+        ));
+    };
+    match store_extract_cache(ctx.cache_root, ctx.cache_key, &slots, &extract_output) {
+        Ok(stored_files) => {
+            let rep = make_extract_miss_report(
+                Some(ctx),
+                true,
+                Some(stored_files),
+                elapsed_ms,
+                "cold extraction completed and atomically published to controlled cache",
+            );
+            Ok(RawExtractionOutcome::Ready(extract_output, rep))
+        }
+        Err(err) => {
+            let rep = CacheLayerReport::corrupted(Some(ctx.cache_key.to_string()), err.to_string());
+            Ok(RawExtractionOutcome::CacheCorrupted(err, rep))
+        }
+    }
+}
+
+fn make_extract_miss_report(
+    cache_ctx: Option<ExtractCacheContext<'_>>,
+    stored: bool,
+    verified_files: Option<usize>,
+    elapsed_ms: u64,
+    detail: &str,
+) -> CacheLayerReport {
+    let Some(ctx) = cache_ctx else {
+        return CacheLayerReport::disabled();
+    };
+    CacheLayerReport {
+        status: "miss".to_string(),
+        key_sha256: Some(ctx.cache_key.to_string()),
+        stored: Some(stored),
+        verified_files,
+        elapsed_ms: Some(elapsed_ms),
+        detail: Some(detail.to_string()),
+    }
 }
 
 fn build_hax_run_env(
@@ -199,39 +380,18 @@ fn build_hax_run_env(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn extract_workspace_dep(
-    cargo: &Path,
+fn assemble_workspace_dep(
     dep: &WorkspacePackageCopy,
     validated_cfgs: &[String],
     cfg: &ResolvedVerifyConfig,
-    run_env: &BTreeMap<String, String>,
+    extract_output: &CommandOutput,
     target_crate_ns: &str,
     rust_sources_sha256: &BTreeMap<String, String>,
+    cache_report: &CacheLayerReport,
     dep_bodies: &mut Vec<String>,
     dep_external_imports: &mut Vec<String>,
     cross_crate_fqns: &mut BTreeMap<String, String>,
-) -> Result<Option<HaxExtractOnly>> {
-    let dep_args = build_dep_hax_args(dep);
-    let dep_out = run_with_timeout(
-        cargo,
-        &dep_args,
-        Some(&dep.isolated_dir),
-        run_env,
-        cfg.hax_timeout_secs,
-    )?;
-    if dep_out.timed_out || dep_out.exit_code != 0 {
-        return Ok(Some(HaxExtractOnly {
-            extract_output: dep_out,
-            crate_namespace: target_crate_ns.to_string(),
-            extracted_lean: None,
-            external_imports: Vec::new(),
-            extracted_decls: Vec::new(),
-            assembly_error: None,
-            external_def_diagnostics: Vec::new(),
-            rust_sources_sha256: rust_sources_sha256.clone(),
-            native_clamp_audit: None,
-        }));
-    }
+) -> Option<HaxExtractOnly> {
     let dep_cfg_filter = ActiveCfgFilter::from_resolved(&dep.resolved_features, validated_cfgs);
     match read_and_clean_crate_extraction(
         &dep.isolated_dir,
@@ -253,34 +413,30 @@ fn extract_workspace_dep(
                         .collect::<Vec<_>>()
                         .join("; ")
                 );
-                return Ok(Some(HaxExtractOnly {
-                    extract_output: dep_out,
-                    crate_namespace: target_crate_ns.to_string(),
-                    extracted_lean: None,
-                    external_imports: Vec::new(),
-                    extracted_decls: Vec::new(),
-                    assembly_error: Some(msg),
-                    external_def_diagnostics: external_diags,
-                    rust_sources_sha256: rust_sources_sha256.clone(),
-                    native_clamp_audit: None,
-                }));
+                return Some(empty_extract_result(
+                    extract_output.clone(),
+                    target_crate_ns.to_string(),
+                    rust_sources_sha256.clone(),
+                    Some(msg),
+                    external_diags,
+                    cache_report.clone(),
+                    None,
+                ));
             }
             if let Err(err) = record_cross_crate_fqns(
                 &dep.package_name,
                 &assembled.declarations,
                 cross_crate_fqns,
             ) {
-                return Ok(Some(HaxExtractOnly {
-                    extract_output: dep_out,
-                    crate_namespace: target_crate_ns.to_string(),
-                    extracted_lean: None,
-                    external_imports: Vec::new(),
-                    extracted_decls: Vec::new(),
-                    assembly_error: Some(err.to_string()),
-                    external_def_diagnostics: Vec::new(),
-                    rust_sources_sha256: rust_sources_sha256.clone(),
-                    native_clamp_audit: None,
-                }));
+                return Some(empty_extract_result(
+                    extract_output.clone(),
+                    target_crate_ns.to_string(),
+                    rust_sources_sha256.clone(),
+                    Some(err.to_string()),
+                    Vec::new(),
+                    cache_report.clone(),
+                    None,
+                ));
             }
             for imp in assembled.external_imports {
                 if !dep_external_imports.contains(&imp) {
@@ -290,22 +446,20 @@ fn extract_workspace_dep(
             if !assembled.body.trim().is_empty() {
                 dep_bodies.push(assembled.body);
             }
-            Ok(None)
+            None
         }
-        Err(err) => Ok(Some(HaxExtractOnly {
-            extract_output: dep_out,
-            crate_namespace: target_crate_ns.to_string(),
-            extracted_lean: None,
-            external_imports: Vec::new(),
-            extracted_decls: Vec::new(),
-            assembly_error: Some(format!(
+        Err(err) => Some(empty_extract_result(
+            extract_output.clone(),
+            target_crate_ns.to_string(),
+            rust_sources_sha256.clone(),
+            Some(format!(
                 "failed to assemble workspace dependency `{}`: {err}",
                 dep.package_name
             )),
-            external_def_diagnostics: Vec::new(),
-            rust_sources_sha256: rust_sources_sha256.clone(),
-            native_clamp_audit: None,
-        })),
+            Vec::new(),
+            cache_report.clone(),
+            None,
+        )),
     }
 }
 
@@ -319,6 +473,7 @@ fn assemble_target_and_deps(
     mut dep_bodies: Vec<String>,
     mut external_imports: Vec<String>,
     cross_crate_fqns: &mut BTreeMap<String, String>,
+    cache_report: CacheLayerReport,
 ) -> Result<HaxExtractOnly> {
     let target_cfg_filter = ActiveCfgFilter::from_resolved(
         &isolated.target_resolved_features,
@@ -340,34 +495,30 @@ fn assemble_target_and_deps(
                     .map(|d| d.message.as_str())
                     .collect::<Vec<_>>()
                     .join("; ");
-                return Ok(HaxExtractOnly {
+                return Ok(empty_extract_result(
                     extract_output,
-                    crate_namespace: crate_ns,
-                    extracted_lean: None,
-                    external_imports: Vec::new(),
-                    extracted_decls: Vec::new(),
-                    assembly_error: Some(msg),
-                    external_def_diagnostics: external_diags,
+                    crate_ns,
                     rust_sources_sha256,
-                    native_clamp_audit: None,
-                });
+                    Some(msg),
+                    external_diags,
+                    cache_report,
+                    None,
+                ));
             }
             if let Err(err) = record_cross_crate_fqns(
                 &isolated.crate_name,
                 &assembled.declarations,
                 cross_crate_fqns,
             ) {
-                return Ok(HaxExtractOnly {
+                return Ok(empty_extract_result(
                     extract_output,
-                    crate_namespace: crate_ns,
-                    extracted_lean: None,
-                    external_imports: Vec::new(),
-                    extracted_decls: Vec::new(),
-                    assembly_error: Some(err.to_string()),
-                    external_def_diagnostics: Vec::new(),
+                    crate_ns,
                     rust_sources_sha256,
-                    native_clamp_audit: None,
-                });
+                    Some(err.to_string()),
+                    Vec::new(),
+                    cache_report,
+                    None,
+                ));
             }
             let (native_clamp_audit, clamp_err, clamp_diags) =
                 audit_native_clamp_if_enabled(isolated, &crate_ns, cfg);
@@ -382,6 +533,8 @@ fn assemble_target_and_deps(
                     external_def_diagnostics: clamp_diags,
                     rust_sources_sha256,
                     native_clamp_audit,
+                    cache_report,
+                    cache_integrity_error: None,
                 });
             }
             for imp in assembled.external_imports {
@@ -400,19 +553,19 @@ fn assemble_target_and_deps(
                 external_def_diagnostics: Vec::new(),
                 rust_sources_sha256,
                 native_clamp_audit,
+                cache_report,
+                cache_integrity_error: None,
             })
         }
-        Err(err) => Ok(HaxExtractOnly {
+        Err(err) => Ok(empty_extract_result(
             extract_output,
-            crate_namespace: crate_ns,
-            extracted_lean: None,
-            external_imports: Vec::new(),
-            extracted_decls: Vec::new(),
-            assembly_error: Some(err.to_string()),
-            external_def_diagnostics: Vec::new(),
+            crate_ns,
             rust_sources_sha256,
-            native_clamp_audit: None,
-        }),
+            Some(err.to_string()),
+            Vec::new(),
+            cache_report,
+            None,
+        )),
     }
 }
 
@@ -540,11 +693,34 @@ pub fn run_extraction_and_lean(
     helper_texts: &[String],
     spec_texts: &[String],
 ) -> Result<ExtractionResult> {
+    run_extraction_and_lean_with_cache(
+        isolated,
+        cfg,
+        toolchain,
+        runtime_inspection,
+        prelude_text,
+        helper_texts,
+        spec_texts,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_extraction_and_lean_with_cache(
+    isolated: &IsolatedCrate,
+    cfg: &ResolvedVerifyConfig,
+    toolchain: &ResolvedToolchain,
+    runtime_inspection: &RuntimeBundleInspection,
+    prelude_text: &str,
+    helper_texts: &[String],
+    spec_texts: &[String],
+    cache_ctx: Option<ExtractCacheContext<'_>>,
+) -> Result<ExtractionResult> {
     let lean = toolchain
         .lean
         .as_deref()
         .context("`lean` executable not found")?;
-    let extracted = run_hax_extraction(isolated, cfg, toolchain)?;
+    let extracted = run_hax_extraction_with_cache(isolated, cfg, toolchain, cache_ctx)?;
     let Some(extracted_body) = extracted.extracted_lean else {
         return Ok(ExtractionResult {
             extract_output: extracted.extract_output,
@@ -558,6 +734,8 @@ pub fn run_extraction_and_lean(
             external_def_diagnostics: extracted.external_def_diagnostics,
             rust_sources_sha256: extracted.rust_sources_sha256,
             native_clamp_audit: extracted.native_clamp_audit,
+            cache_report: extracted.cache_report,
+            cache_integrity_error: extracted.cache_integrity_error,
         });
     };
 
@@ -642,6 +820,8 @@ pub fn run_extraction_and_lean(
         external_def_diagnostics: extracted.external_def_diagnostics,
         rust_sources_sha256: extracted.rust_sources_sha256,
         native_clamp_audit: extracted.native_clamp_audit,
+        cache_report: extracted.cache_report,
+        cache_integrity_error: extracted.cache_integrity_error,
     })
 }
 
@@ -6045,5 +6225,419 @@ build_helper = { path = "build_helper" }
             "unexpected error: {}",
             multi_err.message
         );
+    }
+
+    #[test]
+    fn g4_cache_key_6dim_invalidation_atomic_publish_tamper_and_concurrency() {
+        use crate::cache::{
+            lookup_extract_cache, store_extract_cache, validate_cache_root, ExtractCacheKeyInput,
+            ExtractCacheLookup, ExtractCrateSlot, ExtractDepKeyEntry, ModelCacheKeyInput,
+            VerificationScopeKeyInput, EXTRACT_CACHE_SCHEMA, MODEL_CACHE_SCHEMA,
+        };
+        use crate::cli::VerificationMode;
+        use std::sync::Arc;
+        use std::thread;
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt_root = dir.path().join("frozen_rt");
+        fs::create_dir_all(rt_root.join("lib/lean")).unwrap();
+
+        // 1) validate_cache_root rejects runtime overlap (existing & non-existent subpath) & symlinks
+        assert!(validate_cache_root(&rt_root, Some(&rt_root)).is_err());
+        assert!(validate_cache_root(&rt_root.join("nested/sub"), Some(&rt_root)).is_err());
+        assert!(
+            !rt_root.join("nested").exists(),
+            "must reject runtime overlap BEFORE creating directories"
+        );
+        #[cfg(unix)]
+        {
+            let sym_cache = dir.path().join("sym_cache");
+            std::os::unix::fs::symlink(dir.path(), &sym_cache).unwrap();
+            assert!(validate_cache_root(&sym_cache, Some(&rt_root)).is_err());
+        }
+        let cache_root = validate_cache_root(&dir.path().join("cache"), Some(&rt_root)).unwrap();
+
+        // 2) 6-dimension key invalidation checks
+        let feats_a = vec!["feat_a".to_string()];
+        let feats_b = vec!["feat_b".to_string()];
+        let cfgs_a = vec!["tier=\"pro\"".to_string()];
+        let cfgs_b = vec!["tier=\"basic\"".to_string()];
+        let mut by_pkg_a = BTreeMap::new();
+        by_pkg_a.insert("consumer".to_string(), feats_a.clone());
+        let mut by_pkg_b = BTreeMap::new();
+        by_pkg_b.insert("consumer".to_string(), feats_b.clone());
+        let dep_feats: Vec<String> = Vec::new();
+        let no_defs: Vec<String> = Vec::new();
+        let mk_ext_key = |src_sha: &str,
+                          lock_sha: Option<&str>,
+                          tool_lock: Option<&str>,
+                          rt_prof: RuntimeProfile,
+                          feats: &[String],
+                          by_pkg: &BTreeMap<String, Vec<String>>,
+                          cfgs: &[String]| {
+            ExtractCacheKeyInput {
+                schema: EXTRACT_CACHE_SCHEMA,
+                plugin_version: env!("CARGO_PKG_VERSION"),
+                tool_lock_sha256: tool_lock,
+                toolchain_digest_sha256: "tc_sha_1",
+                manifest_sha256: "man_sha_1",
+                rust_sources_closure_sha256: Some(src_sha),
+                cargo_lock_sha256: lock_sha,
+                is_workspace: true,
+                target_package: "consumer",
+                target_crate_ident: "consumer",
+                target_rel_dir: "consumer",
+                target_has_default_feature: true,
+                target_resolved_features: feats,
+                extract_deps: vec![ExtractDepKeyEntry {
+                    package_name: "sibling",
+                    crate_ident: "sibling",
+                    rel_dir: "sibling",
+                    has_default_feature: true,
+                    resolved_features: &dep_feats,
+                }],
+                requested_features: feats,
+                no_default_features: false,
+                resolved_features_by_pkg: by_pkg,
+                active_cfg: cfgs,
+                include_namespaces: None,
+                charon_args: None,
+                aeneas_args: None,
+                keep_trait_impls: false,
+                extract_defs: &no_defs,
+                runtime_profile: rt_prof,
+                runtime_manifest_sha256: Some("rt_man_1"),
+                runtime_bundle_sha256: Some("rt_bun_1"),
+                native_clamp_adapter_enabled: false,
+                native_clamp_adapter_sha256: None,
+            }
+            .compute_key()
+            .unwrap()
+        };
+
+        let k_base = mk_ext_key(
+            "src_1",
+            Some("lock_1"),
+            Some("tl_1"),
+            RuntimeProfile::MinimalPrelude,
+            &feats_a,
+            &by_pkg_a,
+            &cfgs_a,
+        );
+        assert_eq!(
+            k_base,
+            mk_ext_key(
+                "src_1",
+                Some("lock_1"),
+                Some("tl_1"),
+                RuntimeProfile::MinimalPrelude,
+                &feats_a,
+                &by_pkg_a,
+                &cfgs_a
+            )
+        );
+        // Dim 1: source closure change
+        assert_ne!(
+            k_base,
+            mk_ext_key(
+                "src_2",
+                Some("lock_1"),
+                Some("tl_1"),
+                RuntimeProfile::MinimalPrelude,
+                &feats_a,
+                &by_pkg_a,
+                &cfgs_a
+            )
+        );
+        // Dim 2: lockfile change
+        assert_ne!(
+            k_base,
+            mk_ext_key(
+                "src_1",
+                Some("lock_2"),
+                Some("tl_1"),
+                RuntimeProfile::MinimalPrelude,
+                &feats_a,
+                &by_pkg_a,
+                &cfgs_a
+            )
+        );
+        // Dim 3: tool_lock change
+        assert_ne!(
+            k_base,
+            mk_ext_key(
+                "src_1",
+                Some("lock_1"),
+                Some("tl_2"),
+                RuntimeProfile::MinimalPrelude,
+                &feats_a,
+                &by_pkg_a,
+                &cfgs_a
+            )
+        );
+        // Dim 4: runtime profile change
+        assert_ne!(
+            k_base,
+            mk_ext_key(
+                "src_1",
+                Some("lock_1"),
+                Some("tl_1"),
+                RuntimeProfile::AeneasCore,
+                &feats_a,
+                &by_pkg_a,
+                &cfgs_a
+            )
+        );
+        // Dim 6: features / cfg change
+        assert_ne!(
+            k_base,
+            mk_ext_key(
+                "src_1",
+                Some("lock_1"),
+                Some("tl_1"),
+                RuntimeProfile::MinimalPrelude,
+                &feats_b,
+                &by_pkg_b,
+                &cfgs_a
+            )
+        );
+        assert_ne!(
+            k_base,
+            mk_ext_key(
+                "src_1",
+                Some("lock_1"),
+                Some("tl_1"),
+                RuntimeProfile::MinimalPrelude,
+                &feats_a,
+                &by_pkg_a,
+                &cfgs_b
+            )
+        );
+
+        // Dim 4/5: Model & verification scope invalidation on prelude/helper/contract/spec/baseline
+        let mut helpers_1 = BTreeMap::new();
+        helpers_1.insert("proofs/Helper.lean".to_string(), "h_sha_1".to_string());
+        let mut helpers_2 = BTreeMap::new();
+        helpers_2.insert("proofs/Helper.lean".to_string(), "h_sha_2".to_string());
+        let mk_model_key = |m_sha: &str, p_sha: &str, h: &BTreeMap<String, String>| {
+            ModelCacheKeyInput {
+                schema: MODEL_CACHE_SCHEMA,
+                plugin_version: env!("CARGO_PKG_VERSION"),
+                extract_cache_key: &k_base,
+                model_lean_sha256: m_sha,
+                prelude_source: "custom_file",
+                prelude_sha256: Some(p_sha),
+                helpers_sha256: h,
+                tool_lock_sha256: Some("tl_1"),
+                toolchain_digest_sha256: "tc_sha_1",
+                runtime_profile: RuntimeProfile::MinimalPrelude,
+                runtime_manifest_sha256: None,
+                runtime_bundle_sha256: None,
+                native_clamp_adapter_enabled: false,
+                native_clamp_adapter_sha256: None,
+            }
+            .compute_key()
+            .unwrap()
+        };
+        let km1 = mk_model_key("m1", "p1", &helpers_1);
+        assert_ne!(km1, mk_model_key("m2", "p1", &helpers_1));
+        assert_ne!(km1, mk_model_key("m1", "p2", &helpers_1));
+        assert_ne!(km1, mk_model_key("m1", "p1", &helpers_2));
+
+        let mut specs_1 = BTreeMap::new();
+        specs_1.insert("proofs/Spec.lean".to_string(), "s_sha_1".to_string());
+        let mut specs_2 = BTreeMap::new();
+        specs_2.insert("proofs/Spec.lean".to_string(), "s_sha_2".to_string());
+        let s1 = VerificationScopeKeyInput {
+            extract_cache_key: Some(&k_base),
+            model_cache_key: Some(&km1),
+            mode: VerificationMode::Critical,
+            contract_sha256: Some("c1"),
+            baseline_contract_sha256: Some("b1"),
+            specs_sha256: &specs_1,
+            allowed_axioms: vec!["propext"],
+        }
+        .compute_key();
+        let s_spec = VerificationScopeKeyInput {
+            extract_cache_key: Some(&k_base),
+            model_cache_key: Some(&km1),
+            mode: VerificationMode::Critical,
+            contract_sha256: Some("c1"),
+            baseline_contract_sha256: Some("b1"),
+            specs_sha256: &specs_2,
+            allowed_axioms: vec!["propext"],
+        }
+        .compute_key();
+        let s_base = VerificationScopeKeyInput {
+            extract_cache_key: Some(&k_base),
+            model_cache_key: Some(&km1),
+            mode: VerificationMode::Critical,
+            contract_sha256: Some("c1"),
+            baseline_contract_sha256: Some("b2"),
+            specs_sha256: &specs_1,
+            allowed_axioms: vec!["propext"],
+        }
+        .compute_key();
+        assert_ne!(s1, s_spec);
+        assert_ne!(s1, s_base);
+
+        // 3) Multi-slot extract store & restore round-trip + tamper/symlink rejection
+        let src_ws = dir.path().join("src_ws");
+        let dep_src = src_ws.join("sibling");
+        let tgt_src = src_ws.join("consumer");
+        fs::create_dir_all(dep_src.join("proofs/lean/Extraction")).unwrap();
+        fs::create_dir_all(dep_src.join("proofs/lean/llbc")).unwrap();
+        fs::create_dir_all(tgt_src.join("proofs/lean/Extraction")).unwrap();
+        fs::create_dir_all(tgt_src.join("proofs/lean/llbc")).unwrap();
+        fs::write(
+            dep_src.join("proofs/lean/Extraction/Sibling.lean"),
+            "def sibling.f := 1\n",
+        )
+        .unwrap();
+        fs::write(dep_src.join("proofs/lean/llbc/sibling.llbc"), "{}").unwrap();
+        fs::write(
+            tgt_src.join("proofs/lean/Extraction/Consumer.lean"),
+            "def consumer.g := 2\n",
+        )
+        .unwrap();
+        fs::write(tgt_src.join("proofs/lean/llbc/consumer.llbc"), "{}").unwrap();
+        let src_slots = vec![
+            ExtractCrateSlot {
+                slot_id: "dep_0_sibling".to_string(),
+                package_name: "sibling",
+                crate_ident: "sibling",
+                rel_dir: "sibling",
+                isolated_dir: &dep_src,
+            },
+            ExtractCrateSlot {
+                slot_id: "target".to_string(),
+                package_name: "consumer",
+                crate_ident: "consumer",
+                rel_dir: "consumer",
+                isolated_dir: &tgt_src,
+            },
+        ];
+        let cmd_ok = CommandOutput {
+            exit_code: 0,
+            stdout: "ok".to_string(),
+            stderr: String::new(),
+            timed_out: false,
+        };
+        assert!(matches!(
+            lookup_extract_cache(&cache_root, &k_base, &src_slots).unwrap(),
+            ExtractCacheLookup::Miss
+        ));
+        let stored = store_extract_cache(&cache_root, &k_base, &src_slots, &cmd_ok).unwrap();
+        assert_eq!(stored, 4);
+
+        // Restore into a completely fresh TempDir
+        let fresh = tempfile::tempdir().unwrap();
+        let fresh_dep = fresh.path().join("sibling");
+        let fresh_tgt = fresh.path().join("consumer");
+        fs::create_dir_all(&fresh_dep).unwrap();
+        fs::create_dir_all(&fresh_tgt).unwrap();
+        let fresh_slots = vec![
+            ExtractCrateSlot {
+                slot_id: "dep_0_sibling".to_string(),
+                package_name: "sibling",
+                crate_ident: "sibling",
+                rel_dir: "sibling",
+                isolated_dir: &fresh_dep,
+            },
+            ExtractCrateSlot {
+                slot_id: "target".to_string(),
+                package_name: "consumer",
+                crate_ident: "consumer",
+                rel_dir: "consumer",
+                isolated_dir: &fresh_tgt,
+            },
+        ];
+        match lookup_extract_cache(&cache_root, &k_base, &fresh_slots).unwrap() {
+            ExtractCacheLookup::Hit(hit) => assert_eq!(hit.verified_files, 4),
+            ExtractCacheLookup::Miss => panic!("expected cache hit"),
+        }
+        assert_eq!(
+            fs::read_to_string(fresh_tgt.join("proofs/lean/Extraction/Consumer.lean")).unwrap(),
+            "def consumer.g := 2\n"
+        );
+
+        // Tamper payload file -> Fail-Closed CacheIntegrityError
+        let entry_dir = cache_root.join("extract/v1").join(&k_base);
+        let payload_file = entry_dir.join("payload/target/Extraction/Consumer.lean");
+        fs::write(&payload_file, "axiom forged : False\n").unwrap();
+        let err = lookup_extract_cache(&cache_root, &k_base, &fresh_slots).unwrap_err();
+        assert!(
+            err.message.contains("tampered cached file"),
+            "unexpected err: {err}"
+        );
+
+        // Restore original bytes, drop unexpected extra file -> Fail-Closed
+        fs::write(&payload_file, "def consumer.g := 2\n").unwrap();
+        let extra = entry_dir.join("payload/target/rogue.lean");
+        fs::write(&extra, "axiom rogue : False\n").unwrap();
+        assert!(lookup_extract_cache(&cache_root, &k_base, &fresh_slots).is_err());
+        fs::remove_file(&extra).unwrap();
+
+        // Plant symlink in payload -> Fail-Closed
+        #[cfg(unix)]
+        {
+            let sym = entry_dir.join("payload/target/link.lean");
+            std::os::unix::fs::symlink("/etc/hosts", &sym).unwrap();
+            let sym_err = lookup_extract_cache(&cache_root, &k_base, &fresh_slots).unwrap_err();
+            assert!(
+                sym_err.message.contains("symlink forbidden"),
+                "unexpected sym err: {sym_err}"
+            );
+            fs::remove_file(&sym).unwrap();
+        }
+
+        // 4) Same-key concurrent atomic publish from 8 threads -> zero errors, valid entry
+        let conc_key = mk_ext_key(
+            "src_conc",
+            Some("lock_1"),
+            Some("tl_1"),
+            RuntimeProfile::MinimalPrelude,
+            &feats_a,
+            &by_pkg_a,
+            &cfgs_a,
+        );
+        let shared_cache = Arc::new(cache_root.clone());
+        let shared_dep = Arc::new(dep_src.clone());
+        let shared_tgt = Arc::new(tgt_src.clone());
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let cr = Arc::clone(&shared_cache);
+                let ds = Arc::clone(&shared_dep);
+                let ts = Arc::clone(&shared_tgt);
+                let key = conc_key.clone();
+                let out = cmd_ok.clone();
+                thread::spawn(move || {
+                    let slots = vec![
+                        ExtractCrateSlot {
+                            slot_id: "dep_0_sibling".to_string(),
+                            package_name: "sibling",
+                            crate_ident: "sibling",
+                            rel_dir: "sibling",
+                            isolated_dir: &ds,
+                        },
+                        ExtractCrateSlot {
+                            slot_id: "target".to_string(),
+                            package_name: "consumer",
+                            crate_ident: "consumer",
+                            rel_dir: "consumer",
+                            isolated_dir: &ts,
+                        },
+                    ];
+                    store_extract_cache(&cr, &key, &slots, &out).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        match lookup_extract_cache(&cache_root, &conc_key, &fresh_slots).unwrap() {
+            ExtractCacheLookup::Hit(hit) => assert_eq!(hit.verified_files, 4),
+            ExtractCacheLookup::Miss => panic!("expected concurrent hit"),
+        }
     }
 }

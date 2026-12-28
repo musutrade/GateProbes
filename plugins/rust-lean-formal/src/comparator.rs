@@ -1,4 +1,8 @@
 use crate::axioms::{extract_counterexamples, parse_printed_axioms, TheoremReport};
+use crate::cache::{
+    lookup_model_cache, store_model_cache, CacheIntegrityError, CacheLayerReport,
+    ModelCacheKeyInput, ModelCacheLookup, MODEL_CACHE_SCHEMA,
+};
 use crate::cli::VerificationMode;
 use crate::contract::ResolvedContract;
 use crate::diagnostics::{
@@ -75,6 +79,23 @@ pub struct ComparatorOutcome {
     pub elaborated_type_constants: BTreeMap<String, BTreeSet<String>>,
     pub counterexamples: Vec<String>,
     pub static_diagnostics: Vec<StructuredDiagnostic>,
+    pub model_cache_report: CacheLayerReport,
+    pub cache_integrity_error: Option<CacheIntegrityError>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelCacheContext<'a> {
+    pub cache_root: &'a Path,
+    pub extract_cache_key: &'a str,
+    pub prelude_source: &'a str,
+    pub prelude_sha256: Option<&'a str>,
+    pub helpers_sha256: &'a BTreeMap<String, String>,
+    pub tool_lock_sha256: Option<&'a str>,
+    pub toolchain_digest_sha256: &'a str,
+    pub runtime_manifest_sha256: Option<&'a str>,
+    pub runtime_bundle_sha256: Option<&'a str>,
+    pub native_clamp_adapter_enabled: bool,
+    pub native_clamp_adapter_sha256: Option<&'a str>,
 }
 
 pub struct ComparatorInput<'a> {
@@ -90,6 +111,7 @@ pub struct ComparatorInput<'a> {
     pub runtime_inspection: Option<&'a RuntimeBundleInspection>,
     pub compat_adapter_lean: Option<&'a str>,
     pub toolchain: &'a ResolvedToolchain,
+    pub model_cache: Option<ModelCacheContext<'a>>,
 }
 
 /// Compile and export `Model.lean`, ephemeral `Challenge.lean`, and `Solution.lean` inside a
@@ -195,10 +217,26 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         timeout_secs: input.contract.lean_timeout_secs,
     };
 
-    let build =
-        compile_and_export_in_sandbox(&sandbox, lean, &leanexport, judge_dir, input.contract)?;
+    let build = compile_and_export_in_sandbox(
+        &sandbox,
+        lean,
+        &leanexport,
+        judge_dir,
+        input.contract,
+        input.runtime_profile,
+        &model_lean_sha256,
+        input.model_cache.as_ref(),
+    )?;
+    if let Some(cache_err) = build.cache_integrity_error {
+        return Ok(cache_corruption_outcome(
+            input,
+            model_lean_sha256,
+            cache_err,
+            build.model_cache_report,
+        ));
+    }
     if !build.build_ok {
-        return Ok(evaluate_comparator_output_with_build(
+        let mut outcome = evaluate_comparator_output_with_build(
             build.output,
             &build.challenge_output,
             false,
@@ -206,7 +244,9 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
             input.mode,
             input.runtime_profile,
             model_lean_sha256,
-        ));
+        );
+        outcome.model_cache_report = build.model_cache_report;
+        return Ok(outcome);
     }
 
     let cmp_args = vec![
@@ -227,7 +267,7 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
     )?;
     let merged = merge_command_outputs(build.output, cmp_out);
 
-    Ok(evaluate_comparator_output_with_build(
+    let mut outcome = evaluate_comparator_output_with_build(
         merged,
         &build.challenge_output,
         true,
@@ -235,13 +275,17 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         input.mode,
         input.runtime_profile,
         model_lean_sha256,
-    ))
+    );
+    outcome.model_cache_report = build.model_cache_report;
+    Ok(outcome)
 }
 
 struct SandboxBuildOutput {
     build_ok: bool,
     output: CommandOutput,
     challenge_output: String,
+    model_cache_report: CacheLayerReport,
+    cache_integrity_error: Option<CacheIntegrityError>,
 }
 
 fn collect_user_compat_injection_diags(
@@ -291,19 +335,65 @@ fn resolve_readonly_runtime_mount<'a>(
     Ok((Some(rt_root), inspection.runtime_lib_rel.as_deref()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_and_export_in_sandbox(
     sandbox: &SandboxSpec<'_>,
     lean: &Path,
     leanexport: &Path,
     judge_dir: &Path,
     contract: &ResolvedContract,
+    runtime_profile: RuntimeProfile,
+    model_lean_sha256: &str,
+    model_cache: Option<&ModelCacheContext<'_>>,
 ) -> Result<SandboxBuildOutput> {
     let mut combined_stdout = String::new();
     let mut combined_stderr = String::new();
     let mut challenge_output = String::new();
 
+    let model_step = compile_or_restore_model(
+        sandbox,
+        lean,
+        judge_dir,
+        runtime_profile,
+        model_lean_sha256,
+        model_cache,
+    )?;
+    if let Some(cache_err) = model_step.cache_integrity_error {
+        return Ok(SandboxBuildOutput {
+            build_ok: false,
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: cache_err.to_string(),
+                timed_out: false,
+            },
+            challenge_output,
+            model_cache_report: model_step.cache_report,
+            cache_integrity_error: Some(cache_err),
+        });
+    }
+    let model_cache_report = model_step.cache_report;
+    append_output(
+        &mut combined_stdout,
+        &mut combined_stderr,
+        &model_step.output,
+    );
+    if !model_step.ok {
+        return Ok(SandboxBuildOutput {
+            build_ok: false,
+            output: CommandOutput {
+                exit_code: model_step.output.exit_code,
+                stdout: combined_stdout,
+                stderr: combined_stderr,
+                timed_out: model_step.output.timed_out,
+            },
+            challenge_output,
+            model_cache_report,
+            cache_integrity_error: None,
+        });
+    }
+
     for (src, olean) in [
-        ("Model.lean", "/tmp/gp-work/out/Model.olean"),
         ("Challenge.lean", "/tmp/gp-work/out/Challenge.olean"),
         ("Solution.lean", "/tmp/gp-work/out/Solution.olean"),
     ] {
@@ -331,6 +421,8 @@ fn compile_and_export_in_sandbox(
                     timed_out: out.timed_out,
                 },
                 challenge_output,
+                model_cache_report,
+                cache_integrity_error: None,
             });
         }
     }
@@ -354,6 +446,8 @@ fn compile_and_export_in_sandbox(
                     timed_out: out.timed_out,
                 },
                 challenge_output,
+                model_cache_report,
+                cache_integrity_error: None,
             });
         }
         fs::write(judge_dir.join(dest_file), out.stdout.as_bytes())?;
@@ -371,7 +465,223 @@ fn compile_and_export_in_sandbox(
             timed_out: false,
         },
         challenge_output,
+        model_cache_report,
+        cache_integrity_error: None,
     })
+}
+
+struct ModelCompileStep {
+    ok: bool,
+    output: CommandOutput,
+    cache_report: CacheLayerReport,
+    cache_integrity_error: Option<CacheIntegrityError>,
+}
+
+fn compile_or_restore_model(
+    sandbox: &SandboxSpec<'_>,
+    lean: &Path,
+    judge_dir: &Path,
+    runtime_profile: RuntimeProfile,
+    model_lean_sha256: &str,
+    model_cache: Option<&ModelCacheContext<'_>>,
+) -> Result<ModelCompileStep> {
+    let out_dir = judge_dir.join("out");
+    let computed_key = if let Some(mc) = model_cache {
+        match compute_model_key_from_ctx(mc, runtime_profile, model_lean_sha256) {
+            Ok(k) => Some(k),
+            Err(err) => {
+                return Ok(ModelCompileStep {
+                    ok: false,
+                    output: empty_cmd_out(),
+                    cache_report: CacheLayerReport::corrupted(None, err.to_string()),
+                    cache_integrity_error: Some(err),
+                });
+            }
+        }
+    } else {
+        None
+    };
+
+    if let (Some(mc), Some(ref key)) = (model_cache, &computed_key) {
+        match lookup_model_cache(mc.cache_root, key, &out_dir) {
+            Ok(ModelCacheLookup::Hit(restored)) => {
+                return Ok(ModelCompileStep {
+                    ok: true,
+                    output: restored.output,
+                    cache_report: CacheLayerReport {
+                        status: "hit".to_string(),
+                        key_sha256: Some(key.clone()),
+                        stored: Some(false),
+                        verified_files: Some(restored.verified_files),
+                        elapsed_ms: Some(restored.elapsed_ms),
+                        detail: Some(
+                            "restored verified Model.olean into isolated TempDir; Challenge/Solution/kernels still run fresh"
+                                .to_string(),
+                        ),
+                    },
+                    cache_integrity_error: None,
+                });
+            }
+            Ok(ModelCacheLookup::Miss) => {}
+            Err(err) => {
+                return Ok(ModelCompileStep {
+                    ok: false,
+                    output: empty_cmd_out(),
+                    cache_report: CacheLayerReport::corrupted(Some(key.clone()), err.to_string()),
+                    cache_integrity_error: Some(err),
+                });
+            }
+        }
+    }
+
+    let started = std::time::Instant::now();
+    let args = vec![
+        "-R".to_string(),
+        ".".to_string(),
+        "-o".to_string(),
+        "/tmp/gp-work/out/Model.olean".to_string(),
+        "Model.lean".to_string(),
+    ];
+    let out = run_in_readonly_runtime_sandbox(sandbox, lean, &args, None)?;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let ok = !out.timed_out && out.exit_code == 0;
+    let (Some(mc), Some(key)) = (model_cache, computed_key) else {
+        return Ok(ModelCompileStep {
+            ok,
+            output: out,
+            cache_report: CacheLayerReport::disabled(),
+            cache_integrity_error: None,
+        });
+    };
+    if !ok {
+        return Ok(ModelCompileStep {
+            ok: false,
+            output: out,
+            cache_report: CacheLayerReport {
+                status: "miss".to_string(),
+                key_sha256: Some(key),
+                stored: Some(false),
+                verified_files: None,
+                elapsed_ms: Some(elapsed_ms),
+                detail: Some("Model.lean compilation failed; output not cached".to_string()),
+            },
+            cache_integrity_error: None,
+        });
+    }
+    match store_model_cache(mc.cache_root, &key, &out_dir, &out) {
+        Ok(n) => Ok(ModelCompileStep {
+            ok: true,
+            output: out,
+            cache_report: CacheLayerReport {
+                status: "miss".to_string(),
+                key_sha256: Some(key),
+                stored: Some(true),
+                verified_files: Some(n),
+                elapsed_ms: Some(elapsed_ms),
+                detail: Some(
+                    "cold Model.lean compilation succeeded and atomically published to controlled cache"
+                        .to_string(),
+                ),
+            },
+            cache_integrity_error: None,
+        }),
+        Err(err) => Ok(ModelCompileStep {
+            ok: false,
+            output: out,
+            cache_report: CacheLayerReport::corrupted(Some(key), err.to_string()),
+            cache_integrity_error: Some(err),
+        }),
+    }
+}
+
+fn compute_model_key_from_ctx(
+    mc: &ModelCacheContext<'_>,
+    runtime_profile: RuntimeProfile,
+    model_lean_sha256: &str,
+) -> Result<String, CacheIntegrityError> {
+    ModelCacheKeyInput {
+        schema: MODEL_CACHE_SCHEMA,
+        plugin_version: env!("CARGO_PKG_VERSION"),
+        extract_cache_key: mc.extract_cache_key,
+        model_lean_sha256,
+        prelude_source: mc.prelude_source,
+        prelude_sha256: mc.prelude_sha256,
+        helpers_sha256: mc.helpers_sha256,
+        tool_lock_sha256: mc.tool_lock_sha256,
+        toolchain_digest_sha256: mc.toolchain_digest_sha256,
+        runtime_profile,
+        runtime_manifest_sha256: mc.runtime_manifest_sha256,
+        runtime_bundle_sha256: mc.runtime_bundle_sha256,
+        native_clamp_adapter_enabled: mc.native_clamp_adapter_enabled,
+        native_clamp_adapter_sha256: mc.native_clamp_adapter_sha256,
+    }
+    .compute_key()
+}
+
+fn empty_cmd_out() -> CommandOutput {
+    CommandOutput {
+        exit_code: 1,
+        stdout: String::new(),
+        stderr: String::new(),
+        timed_out: false,
+    }
+}
+
+fn cache_corruption_outcome(
+    input: &ComparatorInput<'_>,
+    model_lean_sha256: String,
+    cache_err: CacheIntegrityError,
+    model_cache_report: CacheLayerReport,
+) -> ComparatorOutcome {
+    let err_msg = cache_err.to_string();
+    let theorems = input
+        .contract
+        .theorems
+        .iter()
+        .map(|t| TheoremReport {
+            theorem: t.name.clone(),
+            printed_name: None,
+            axioms: Vec::new(),
+            forbidden_axioms: Vec::new(),
+            verified: false,
+        })
+        .collect();
+    let external_kernels = if input.mode == VerificationMode::Critical {
+        vec!["nanoda_bin".to_string()]
+    } else {
+        Vec::new()
+    };
+    ComparatorOutcome {
+        command_output: CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: err_msg.clone(),
+            timed_out: false,
+        },
+        report: ComparatorReport {
+            enabled: true,
+            mode: input.mode,
+            runtime_profile: input.runtime_profile,
+            sandbox: "bwrap".to_string(),
+            external_kernels,
+            exit_code: Some(1),
+            lean_build_passed: false,
+            lean_kernel_ran: false,
+            lean_kernel_accepted: false,
+            nanoda_kernel_ran: false,
+            nanoda_kernel_accepted: (input.mode == VerificationMode::Critical).then_some(false),
+            solution_okay: false,
+            model_lean_sha256,
+            errors: vec![err_msg],
+        },
+        theorems,
+        proved_theorems: BTreeSet::new(),
+        elaborated_type_constants: BTreeMap::new(),
+        counterexamples: Vec::new(),
+        static_diagnostics: Vec::new(),
+        model_cache_report,
+        cache_integrity_error: Some(cache_err),
+    }
 }
 
 fn build_export_targets(contract: &ResolvedContract) -> Vec<String> {
@@ -468,6 +778,12 @@ fn static_rejection_outcome(
         elaborated_type_constants: BTreeMap::new(),
         counterexamples: Vec::new(),
         static_diagnostics: static_diags,
+        model_cache_report: if input.model_cache.is_some() {
+            CacheLayerReport::not_run()
+        } else {
+            CacheLayerReport::disabled()
+        },
+        cache_integrity_error: None,
     }
 }
 
@@ -718,6 +1034,8 @@ fn evaluate_comparator_output_with_build(
         elaborated_type_constants,
         counterexamples,
         static_diagnostics: Vec::new(),
+        model_cache_report: CacheLayerReport::disabled(),
+        cache_integrity_error: None,
     }
 }
 
@@ -1160,6 +1478,7 @@ mod tests {
             runtime_inspection: None,
             compat_adapter_lean: None,
             toolchain: &tc,
+            model_cache: None,
         };
         let solution_lean = render_solution_module_for_profile(&specs, RuntimeProfile::AeneasCore);
         let diags = collect_user_compat_injection_diags(&input, &solution_lean);
@@ -1186,5 +1505,91 @@ mod tests {
             !split_diags.is_empty(),
             "cross-file split namespace + guillemet abbrev must be caught"
         );
+    }
+
+    #[test]
+    fn g4_model_cache_roundtrip_tamper_symlink_and_concurrent_publish() {
+        use crate::cache::{lookup_model_cache, store_model_cache, ModelCacheLookup};
+        use std::sync::Arc;
+        use std::thread;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_root = dir.path().join("cache");
+        fs::create_dir_all(&cache_root).unwrap();
+        let out_src = dir.path().join("out_src");
+        fs::create_dir_all(&out_src).unwrap();
+        fs::write(out_src.join("Model.olean"), b"OLEAN_MODEL_BYTES_V1").unwrap();
+        fs::write(out_src.join("Other.olean"), b"SHOULD_NOT_BE_CACHED").unwrap();
+
+        let key = "a".repeat(64);
+        let cmd_ok = CommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+        };
+        let out_dst = dir.path().join("out_dst");
+        fs::create_dir_all(&out_dst).unwrap();
+
+        assert!(matches!(
+            lookup_model_cache(&cache_root, &key, &out_dst).unwrap(),
+            ModelCacheLookup::Miss
+        ));
+        let stored = store_model_cache(&cache_root, &key, &out_src, &cmd_ok).unwrap();
+        assert_eq!(stored, 1, "only Model.* artifacts should be cached");
+
+        match lookup_model_cache(&cache_root, &key, &out_dst).unwrap() {
+            ModelCacheLookup::Hit(hit) => assert_eq!(hit.verified_files, 1),
+            ModelCacheLookup::Miss => panic!("expected model cache hit"),
+        }
+        assert_eq!(
+            fs::read(out_dst.join("Model.olean")).unwrap(),
+            b"OLEAN_MODEL_BYTES_V1"
+        );
+        assert!(!out_dst.join("Other.olean").exists());
+
+        // Tamper Model.olean -> Fail-Closed
+        let entry_dir = cache_root.join("model/v1").join(&key);
+        fs::write(entry_dir.join("payload/Model.olean"), b"TAMPERED_OLEAN").unwrap();
+        let err = lookup_model_cache(&cache_root, &key, &out_dst).unwrap_err();
+        assert!(err.message.contains("tampered cached file"), "err={err}");
+
+        // Tamper entry.json sidecar mismatch -> Fail-Closed
+        fs::write(
+            entry_dir.join("payload/Model.olean"),
+            b"OLEAN_MODEL_BYTES_V1",
+        )
+        .unwrap();
+        fs::write(entry_dir.join("entry.json.sha256"), "0".repeat(64)).unwrap();
+        let err2 = lookup_model_cache(&cache_root, &key, &out_dst).unwrap_err();
+        assert!(
+            err2.message.contains("entry.json digest mismatch"),
+            "err2={err2}"
+        );
+
+        // Concurrent same-key publish from 6 threads
+        let conc_key = "b".repeat(64);
+        let shared_cache = Arc::new(cache_root.clone());
+        let shared_src = Arc::new(out_src.clone());
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let cr = Arc::clone(&shared_cache);
+                let src = Arc::clone(&shared_src);
+                let k = conc_key.clone();
+                let o = cmd_ok.clone();
+                thread::spawn(move || {
+                    store_model_cache(&cr, &k, &src, &o).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let out_dst2 = dir.path().join("out_dst2");
+        fs::create_dir_all(&out_dst2).unwrap();
+        match lookup_model_cache(&cache_root, &conc_key, &out_dst2).unwrap() {
+            ModelCacheLookup::Hit(hit) => assert_eq!(hit.verified_files, 1),
+            ModelCacheLookup::Miss => panic!("expected concurrent model cache hit"),
+        }
     }
 }

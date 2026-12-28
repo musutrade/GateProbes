@@ -149,6 +149,7 @@ pub enum RootCauseCategory {
     RuntimeBundleIncomplete,
     RuntimeDigestMismatch,
     RuntimeImportError,
+    CacheIntegrityError,
     WorkspaceBoundaryEscape,
     MissingWorkspaceDependency,
     LockfileError,

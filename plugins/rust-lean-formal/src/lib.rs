@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod axioms;
+pub mod cache;
 pub mod cli;
 pub mod comparator;
 pub mod config;

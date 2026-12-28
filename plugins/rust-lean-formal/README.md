@@ -96,6 +96,47 @@ gateprobes-rust-lean verify \
   `const` generic arguments and array lengths (`[T; N]`) normalize to `_`
   (any resulting key collision fails closed at `syn` scan time).
 
+## Workspace Dependency Closure & Controlled Cache (G3–G4)
+
+- **Offline workspace dependency closure (G3)**: Resolves and isolates the target
+  crate's full internal `path` dependency closure (including transitive sibling
+  crates, root `[workspace.dependencies]` / `[workspace.package]` inheritance
+  with Edition 2021 vs 2024 `default-features = false` semantics, `build.rs` and
+  internal `build-dependencies`, `features` / `no_default_features` / `--cfg`
+  propagation, and `Cargo.lock` binding) via offline `cargo metadata --offline`.
+  Prechecks every reachable manifest, `#[path]` / nested `#[cfg_attr(..., path = ...)]`
+  (with raw-identifier `r#` normalization and `TokenStream` unverified-`mod`
+  guard), symlink, and `[target.<cfg>]` dependency boundary before first read
+  and before extraction, failing closed on any workspace escape, cycle,
+  divergent normal vs build feature set on shared packages, or external
+  registry/git dependency.
+- **Controlled, concurrency-safe offline cache (G4)**: Opt-in via `--cache-dir <DIR>`
+  or `RUST_LEAN_CACHE_DIR=<DIR>` (disabled by default for full backward
+  compatibility). Caches **only** raw `cargo --offline hax into lean` artifacts
+  (`extract/v1/<key>/`: per-crate `proofs/lean/**` + `.llbc`) and compiled
+  `Model.olean` (`model/v1/<key>/`) using content-addressed deterministic keys
+  binding plugin version, `tool_lock_sha256`, `toolchain_digest_sha256`, full
+  `manifest_sha256` + `rust_sources_closure_sha256` + `cargo_lock_sha256`,
+  workspace dependency closure, `features`/`no_default_features`/`cfg`/extraction
+  flags, `runtime_profile` + `runtime_manifest_sha256` + `runtime_bundle_sha256`
+  + `native_clamp_adapter` state/SHA, and `Model.lean` (`prelude`/`helpers`)
+  digests.
+- **Hard red lines & concurrency isolation**:
+  - **Zero verdict/receipt reuse (`cache.verdicts_cached = false`)**: Warm hits
+    always restore verified files into a fresh per-invocation `TempDir` and
+    re-run assembly, external-template checks, `native_clamp_adapter` LLBC audit,
+    static forbidden/compat-injection scans, `baseline_audit`, `coverage`,
+    `Challenge.lean` & `Solution.lean` compilation/export inside `bwrap --ro-bind`,
+    Lean default kernel verification, and (`critical` mode) `nanoda_bin`
+    verification from scratch.
+  - **Atomic staging & Fail-Closed tamper checks**: Every entry is written to a
+    unique `.staging/` directory with `entry.json` (per-file SHA-256 manifest) +
+    `entry.json.sha256` sidecar and published via atomic POSIX `rename` (with
+    idempotent concurrent-winner verification). Reads reject any symlink,
+    path traversal, unexpected extra file, missing file, digest mismatch, or
+    overlap with a read-only frozen runtime bundle Fail-Closed
+    (`cache_integrity_error`, `verified_theorems = 0`, exit 1).
+
 ## Trust boundaries & anti-downgrade policy
 
 - **Zero-`sorry` committed files**: `formal-contract.toml` stores theorem signatures

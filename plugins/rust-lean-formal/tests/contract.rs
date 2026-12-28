@@ -2485,3 +2485,197 @@ fn live_g3_workspace_consumer_sibling_and_security_boundaries() {
         "workspace_boundary_escape"
     );
 }
+
+#[test]
+fn live_g4_controlled_cache_equivalence_invalidation_tamper_and_concurrency() {
+    let Some(tools) = live_tools_dir() else {
+        return;
+    };
+    let tmp = tempdir().unwrap();
+    let cache_dir = tmp.path().join("g4_cache");
+    let ws = tmp.path().join("g4_ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join("proofs")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"g4_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/lib.rs"),
+        "pub fn ready(x: u32, cutoff: u32) -> bool { x >= cutoff }\n",
+    )
+    .unwrap();
+    let good_spec = "open g4_demo\n\ntheorem ready_exact (x cutoff : UInt32) : g4_demo.ready x cutoff = ok (decide (x >= cutoff)) := by\n  simp [g4_demo.ready]\n\n#print axioms ready_exact\n";
+    fs::write(ws.join("proofs/Spec.lean"), good_spec).unwrap();
+    fs::write(
+        ws.join("proofs/formal-contract.toml"),
+        "version = 1\nmode = \"critical\"\n\
+         [crate]\nmanifest = \"Cargo.toml\"\n\
+         [lean]\nruntime_profile = \"minimal_prelude\"\nspecs = [\"proofs/Spec.lean\"]\n\
+         [axioms]\nallowed = [\"propext\", \"Classical.choice\", \"Quot.sound\"]\n\
+         [coverage]\nenabled = true\nvisibility = \"all\"\n\
+         [[theorems]]\nname = \"ready_exact\"\nopen_namespaces = [\"g4_demo\"]\n\
+         statement = \"theorem ready_exact (x cutoff : UInt32) : g4_demo.ready x cutoff = ok (decide (x >= cutoff))\"\n\
+         [[obligations]]\nfunction = \"g4_demo::ready\"\ntheorems = [\"ready_exact\"]\n",
+    )
+    .unwrap();
+
+    let run_verify = |cwd: &Path, cdir: &Path| {
+        Command::new(bin_path())
+            .current_dir(cwd)
+            .args([
+                "--tools-dir",
+                tools.to_str().unwrap(),
+                "--cache-dir",
+                cdir.to_str().unwrap(),
+                "verify",
+                "--contract",
+                "proofs/formal-contract.toml",
+            ])
+            .output()
+            .expect("run g4 verify")
+    };
+
+    // 1. Cold PASS -> Warm PASS exact equivalence
+    let cold_out = run_verify(&ws, &cache_dir);
+    assert!(
+        cold_out.status.success(),
+        "cold stderr: {}",
+        String::from_utf8_lossy(&cold_out.stderr)
+    );
+    let cold: Value = serde_json::from_slice(&cold_out.stdout).unwrap();
+    assert_eq!(cold["passed"], true);
+    assert_eq!(cold["cache"]["enabled"], true);
+    assert_eq!(cold["cache"]["verdicts_cached"], false);
+    assert_eq!(cold["cache"]["extract"]["status"], "miss");
+    assert_eq!(cold["cache"]["extract"]["stored"], true);
+    assert_eq!(cold["cache"]["model"]["status"], "miss");
+    assert_eq!(cold["cache"]["model"]["stored"], true);
+
+    let warm_out = run_verify(&ws, &cache_dir);
+    assert!(
+        warm_out.status.success(),
+        "warm stderr: {}",
+        String::from_utf8_lossy(&warm_out.stderr)
+    );
+    let warm: Value = serde_json::from_slice(&warm_out.stdout).unwrap();
+    assert_eq!(warm["passed"], true);
+    assert_eq!(warm["cache"]["extract"]["status"], "hit");
+    assert_eq!(warm["cache"]["model"]["status"], "hit");
+    assert_eq!(warm["cache"]["verdicts_cached"], false);
+    assert_eq!(cold["summary"], warm["summary"]);
+    assert_eq!(cold["stages"], warm["stages"]);
+    assert_eq!(
+        cold["inputs"]["model_lean_sha256"],
+        warm["inputs"]["model_lean_sha256"]
+    );
+    assert_eq!(
+        cold["inputs"]["rust_sources_closure_sha256"],
+        warm["inputs"]["rust_sources_closure_sha256"]
+    );
+    assert_eq!(cold["coverage"]["summary"], warm["coverage"]["summary"]);
+    assert_eq!(warm["stages"]["lean_kernel"]["status"], "passed");
+    assert_eq!(warm["stages"]["nanoda_kernel"]["status"], "passed");
+
+    // 2. Negative equivalence (broken proof): warm run still hits extract+model cache,
+    //    NEVER reuses prior PASS verdict, and fails identically on Lean elaboration
+    fs::write(
+        ws.join("proofs/Spec.lean"),
+        "open g4_demo\n\ntheorem ready_exact (x cutoff : UInt32) : g4_demo.ready x cutoff = ok (decide (x >= cutoff)) := by\n  rfl\n\n#print axioms ready_exact\n",
+    )
+    .unwrap();
+    let neg_out = run_verify(&ws, &cache_dir);
+    assert_eq!(neg_out.status.code(), Some(1));
+    let neg: Value = serde_json::from_slice(&neg_out.stdout).unwrap();
+    assert_eq!(neg["passed"], false);
+    assert_eq!(neg["summary"]["verified_theorems"], 0);
+    assert_eq!(neg["cache"]["extract"]["status"], "hit");
+    assert_eq!(neg["cache"]["model"]["status"], "hit");
+    assert_ne!(
+        cold["cache"]["verification_scope_sha256"],
+        neg["cache"]["verification_scope_sha256"]
+    );
+    fs::write(ws.join("proofs/Spec.lean"), good_spec).unwrap();
+
+    // 3. Source change invalidates extract + model cache keys and rejects mutated implementation
+    fs::write(
+        ws.join("src/lib.rs"),
+        "pub fn ready(x: u32, cutoff: u32) -> bool { x > cutoff }\n",
+    )
+    .unwrap();
+    let mut_out = run_verify(&ws, &cache_dir);
+    assert_eq!(mut_out.status.code(), Some(1));
+    let mut_rep: Value = serde_json::from_slice(&mut_out.stdout).unwrap();
+    assert_eq!(mut_rep["passed"], false);
+    assert_eq!(mut_rep["cache"]["extract"]["status"], "miss");
+    assert_ne!(
+        cold["cache"]["extract"]["key_sha256"],
+        mut_rep["cache"]["extract"]["key_sha256"]
+    );
+    assert_ne!(
+        cold["cache"]["model"]["key_sha256"],
+        mut_rep["cache"]["model"]["key_sha256"]
+    );
+    fs::write(
+        ws.join("src/lib.rs"),
+        "pub fn ready(x: u32, cutoff: u32) -> bool { x >= cutoff }\n",
+    )
+    .unwrap();
+
+    // 4. Tamper Model.olean in cache -> Fail-Closed cache_integrity_error (zero false pass)
+    let model_key = cold["cache"]["model"]["key_sha256"].as_str().unwrap();
+    let model_olean = cache_dir
+        .join("model/v1")
+        .join(model_key)
+        .join("payload/Model.olean");
+    let orig_olean = fs::read(&model_olean).unwrap();
+    fs::write(&model_olean, b"CORRUPTED_OLEAN_PAYLOAD").unwrap();
+    let tamp_out = run_verify(&ws, &cache_dir);
+    assert_eq!(tamp_out.status.code(), Some(1));
+    let tamp: Value = serde_json::from_slice(&tamp_out.stdout).unwrap();
+    assert_eq!(tamp["passed"], false);
+    assert_eq!(tamp["summary"]["verified_theorems"], 0);
+    assert_eq!(tamp["cache"]["model"]["status"], "corrupted");
+    assert!(tamp["structured_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["category"] == "cache_integrity_error"));
+    fs::write(&model_olean, orig_olean).unwrap();
+
+    // 5. Same-key real multi-process concurrency on a fresh cache directory
+    let conc_cache = tmp.path().join("g4_conc_cache");
+    let mut children = Vec::new();
+    for _ in 0..3 {
+        let child = Command::new(bin_path())
+            .current_dir(&ws)
+            .args([
+                "--tools-dir",
+                tools.to_str().unwrap(),
+                "--cache-dir",
+                conc_cache.to_str().unwrap(),
+                "verify",
+                "--contract",
+                "proofs/formal-contract.toml",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn concurrent verify");
+        children.push(child);
+    }
+    for child in children {
+        let out = child.wait_with_output().expect("wait concurrent verify");
+        assert!(
+            out.status.success(),
+            "concurrent child failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(rep["passed"], true);
+        assert_eq!(rep["summary"]["verified_theorems"], 1);
+        assert_eq!(rep["stages"]["lean_kernel"]["status"], "passed");
+        assert_eq!(rep["stages"]["nanoda_kernel"]["status"], "passed");
+    }
+}
