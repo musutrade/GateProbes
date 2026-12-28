@@ -105,10 +105,14 @@ pub fn prepare_isolated_crate_for_config(
     cfg: &ResolvedVerifyConfig,
     toolchain: &ResolvedToolchain,
 ) -> std::result::Result<IsolatedWorkspace, WorkspacePrepError> {
-    let cargo = toolchain.cargo.as_deref().ok_or_else(|| {
-        let msg = "`cargo` executable not found".to_string();
-        WorkspacePrepError::resolution(None, msg.clone(), msg)
-    })?;
+    let cargo = toolchain
+        .isolated_cargo
+        .as_deref()
+        .or(toolchain.cargo.as_deref())
+        .ok_or_else(|| {
+            let msg = "`cargo` executable not found".to_string();
+            WorkspacePrepError::resolution(None, msg.clone(), msg)
+        })?;
     let opts = WorkspaceBuildOptions {
         package: cfg.package.as_deref(),
         features: &cfg.features,
@@ -116,7 +120,7 @@ pub fn prepare_isolated_crate_for_config(
         cfg: &cfg.cfg,
         require_lockfile: cfg.require_lockfile,
     };
-    prepare_isolated_workspace(&cfg.manifest, &opts, cargo, &toolchain.env)
+    prepare_isolated_workspace(&cfg.manifest, &opts, cargo, &toolchain.cargo_env)
 }
 
 pub fn run_hax_extraction(
@@ -134,8 +138,9 @@ pub fn run_hax_extraction_with_cache(
     cache_ctx: Option<ExtractCacheContext<'_>>,
 ) -> Result<HaxExtractOnly> {
     let cargo = toolchain
-        .cargo
+        .isolated_cargo
         .as_deref()
+        .or(toolchain.cargo.as_deref())
         .context("`cargo` executable not found")?;
 
     let crate_ns = isolated.crate_ident.clone();
@@ -385,7 +390,7 @@ fn build_hax_run_env(
     toolchain: &ResolvedToolchain,
 ) -> Result<BTreeMap<String, String>> {
     build_isolated_cargo_env(
-        &toolchain.env,
+        &toolchain.cargo_env,
         isolated._temp.path(),
         &isolated.target_dir,
         &isolated.validated_cfgs,
@@ -6344,6 +6349,7 @@ build_helper = { path = "build_helper" }
                 runtime_bundle_sha256: Some("rt_bun_1"),
                 native_clamp_adapter_enabled: false,
                 native_clamp_adapter_sha256: None,
+                retained_cargo_env: BTreeMap::new(),
             }
             .compute_key()
             .unwrap()
@@ -6911,5 +6917,202 @@ build_helper = { path = "build_helper" }
             "unexpected err: {err}"
         );
         assert!(!restore_dir.join("proofs/lean/evil.sh").exists());
+    }
+
+    #[test]
+    fn g4_rework2_isolated_env_decouples_home_xdg_and_binds_retained_vars_in_extract_key() {
+        use crate::cache::{ExtractCacheKeyInput, EXTRACT_CACHE_SCHEMA};
+        use crate::process::canonical_retained_cargo_env;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("target");
+        let hax_tools_a = dir.path().join("hax_tools_a");
+        let hax_tools_b = dir.path().join("hax_tools_b");
+        fs::create_dir_all(&hax_tools_a).unwrap();
+        fs::create_dir_all(&hax_tools_b).unwrap();
+
+        let mut base_a = BTreeMap::new();
+        base_a.insert("HOME".to_string(), "/tmp/g4-home-a".to_string());
+        base_a.insert("XDG_DATA_HOME".to_string(), "/tmp/xdg-data-a".to_string());
+        base_a.insert("XDG_CACHE_HOME".to_string(), "/tmp/xdg-cache-a".to_string());
+        base_a.insert("PATH".to_string(), "/opt/tools:/usr/bin:/bin".to_string());
+        base_a.insert("RUSTUP_HOME".to_string(), "/opt/rustup-a".to_string());
+        base_a.insert("RUSTUP_TOOLCHAIN".to_string(), "stable".to_string());
+        base_a.insert(
+            "HAX_TOOLS_DIR".to_string(),
+            hax_tools_a.display().to_string(),
+        );
+        base_a.insert("BONUS".to_string(), "on".to_string());
+        base_a.insert("RUSTFLAGS".to_string(), "--cfg forged".to_string());
+
+        let iso_env = build_isolated_cargo_env(&base_a, dir.path(), &target_dir, &[]).unwrap();
+        let retained_a = canonical_retained_cargo_env(&base_a);
+        assert_eq!(
+            iso_env["HOME"],
+            dir.path().join("_iso_home").display().to_string()
+        );
+        assert_eq!(
+            iso_env["XDG_DATA_HOME"],
+            dir.path().join("_iso_xdg_data").display().to_string()
+        );
+        assert_eq!(
+            iso_env["XDG_CACHE_HOME"],
+            dir.path().join("_iso_xdg_cache").display().to_string()
+        );
+        assert!(!iso_env.contains_key("BONUS"));
+        assert!(!iso_env.contains_key("RUSTFLAGS"));
+
+        // Every injected variable MUST be either a decoupled constant/isolated temp dir OR bound
+        // verbatim in `canonical_retained_cargo_env`.
+        let decoupled_keys: BTreeSet<&str> = [
+            "HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "CARGO_HOME",
+            "TMPDIR",
+            "CARGO_TARGET_DIR",
+            "CARGO_NET_OFFLINE",
+            "CARGO_BUILD_JOBS",
+            "CARGO_TERM_COLOR",
+            "LC_ALL",
+            "LANG",
+        ]
+        .into_iter()
+        .collect();
+        for (k, v) in &iso_env {
+            if !decoupled_keys.contains(k.as_str()) {
+                assert_eq!(
+                    retained_a.get(k),
+                    Some(v),
+                    "injected non-decoupled env var `{k}` must be bound in retained_cargo_env"
+                );
+            }
+        }
+
+        // Changing host HOME / XDG_DATA_HOME / XDG_CACHE_HOME does NOT alter retained_cargo_env
+        let mut base_b = base_a.clone();
+        base_b.insert("HOME".to_string(), "/tmp/g4-home-b".to_string());
+        base_b.insert("XDG_DATA_HOME".to_string(), "/tmp/xdg-data-b".to_string());
+        base_b.insert("XDG_CACHE_HOME".to_string(), "/tmp/xdg-cache-b".to_string());
+        assert_eq!(retained_a, canonical_retained_cargo_env(&base_b));
+
+        // Mutating ANY retained variable (PATH, RUSTUP_HOME, RUSTUP_TOOLCHAIN, HAX_TOOLS_DIR)
+        // MUST change the Layer 1 ExtractCacheKey!
+        let empty_vec: Vec<String> = Vec::new();
+        let empty_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let key_for = |env_map: &BTreeMap<String, String>| {
+            ExtractCacheKeyInput {
+                schema: EXTRACT_CACHE_SCHEMA,
+                plugin_version: env!("CARGO_PKG_VERSION"),
+                tool_lock_sha256: Some("tl_1"),
+                toolchain_digest_sha256: "tc_1",
+                manifest_sha256: "man_1",
+                rust_sources_closure_sha256: Some("src_1"),
+                cargo_lock_sha256: Some("lock_1"),
+                is_workspace: false,
+                target_package: "demo",
+                target_crate_ident: "demo",
+                target_rel_dir: "",
+                target_has_default_feature: true,
+                target_resolved_features: &empty_vec,
+                extract_deps: Vec::new(),
+                requested_features: &empty_vec,
+                no_default_features: false,
+                resolved_features_by_pkg: &empty_map,
+                active_cfg: &empty_vec,
+                include_namespaces: None,
+                charon_args: None,
+                aeneas_args: None,
+                keep_trait_impls: false,
+                extract_defs: &empty_vec,
+                runtime_profile: RuntimeProfile::MinimalPrelude,
+                runtime_manifest_sha256: None,
+                runtime_bundle_sha256: None,
+                native_clamp_adapter_enabled: false,
+                native_clamp_adapter_sha256: None,
+                retained_cargo_env: canonical_retained_cargo_env(env_map),
+            }
+            .compute_key()
+            .unwrap()
+        };
+        let k_a = key_for(&base_a);
+        assert_eq!(k_a, key_for(&base_b));
+
+        for (field, new_val) in [
+            ("PATH", "/opt/tools-v2:/usr/bin:/bin".to_string()),
+            ("RUSTUP_HOME", "/opt/rustup-b".to_string()),
+            ("RUSTUP_TOOLCHAIN", "1.100.0".to_string()),
+            ("HAX_TOOLS_DIR", hax_tools_b.display().to_string()),
+        ] {
+            let mut mutated = base_a.clone();
+            mutated.insert(field.to_string(), new_val);
+            assert_ne!(
+                k_a,
+                key_for(&mutated),
+                "changing retained env `{field}` must invalidate ExtractCacheKey"
+            );
+        }
+    }
+
+    #[test]
+    fn g4_rework2_cache_root_rejects_package_member_and_workspace_overlaps_before_mkdir() {
+        use crate::cache::validate_cache_root_with_forbidden;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws");
+        let consumer = ws_root.join("consumer");
+        let sibling = ws_root.join("sibling");
+        let frozen_rt = dir.path().join("frozen_rt");
+        fs::create_dir_all(&consumer).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::create_dir_all(&frozen_rt).unwrap();
+
+        let forbidden: Vec<(&str, &Path)> = vec![
+            ("workspace root", ws_root.as_path()),
+            ("target package directory", consumer.as_path()),
+            ("workspace member directory", sibling.as_path()),
+        ];
+
+        // (a) External cache outside workspace & runtime succeeds
+        let outside = dir.path().join("outside_cache");
+        let ok_cache =
+            validate_cache_root_with_forbidden(&outside, Some(&frozen_rt), &forbidden).unwrap();
+        assert!(ok_cache.is_dir());
+
+        // (b) In-target-package cache (.gp-cache and new/../.gp-cache) rejected with ZERO mkdir
+        assert!(validate_cache_root_with_forbidden(
+            &consumer.join(".gp-cache"),
+            Some(&frozen_rt),
+            &forbidden
+        )
+        .is_err());
+        assert!(!consumer.join(".gp-cache").exists());
+        assert!(validate_cache_root_with_forbidden(
+            &consumer.join("new/../.gp-cache"),
+            Some(&frozen_rt),
+            &forbidden
+        )
+        .is_err());
+        assert!(!consumer.join("new").exists());
+        assert!(!consumer.join(".gp-cache").exists());
+
+        // (c) Reachable member cache, workspace root cache, and enclosing ancestor dir rejected
+        assert!(validate_cache_root_with_forbidden(
+            &sibling.join(".gp-cache"),
+            Some(&frozen_rt),
+            &forbidden
+        )
+        .is_err());
+        assert!(!sibling.join(".gp-cache").exists());
+        assert!(validate_cache_root_with_forbidden(
+            &ws_root.join(".gp-cache"),
+            Some(&frozen_rt),
+            &forbidden
+        )
+        .is_err());
+        assert!(!ws_root.join(".gp-cache").exists());
+        assert!(
+            validate_cache_root_with_forbidden(dir.path(), Some(&frozen_rt), &forbidden).is_err()
+        );
     }
 }

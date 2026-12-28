@@ -2714,4 +2714,32 @@ fn live_g4_controlled_cache_equivalence_invalidation_tamper_and_concurrency() {
     assert_eq!(conc_warm["cache"]["extract"]["status"], "hit");
     assert_eq!(conc_warm["cache"]["model"]["status"], "hit");
     assert_eq!(conc_warm["cache"]["verdicts_cached"], false);
+
+    // 6. In-package cache directory (.gp-cache and new/../.gp-cache) must Fail-Close before mkdir
+    for rel_bad in [".gp-cache", "new/../.gp-cache"] {
+        let bad_out = Command::new(bin_path())
+            .current_dir(&ws)
+            .args([
+                "--tools-dir",
+                tools.to_str().unwrap(),
+                "--cache-dir",
+                rel_bad,
+                "verify",
+                "--contract",
+                "proofs/formal-contract.toml",
+            ])
+            .output()
+            .expect("run in-package cache negative");
+        assert_eq!(bad_out.status.code(), Some(1));
+        let bad_rep: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+        assert_eq!(bad_rep["passed"], false);
+        assert_eq!(bad_rep["summary"]["verified_theorems"], 0);
+        assert!(bad_rep["structured_diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["category"] == "cache_integrity_error"));
+    }
+    assert!(!ws.join(".gp-cache").exists());
+    assert!(!ws.join("new").exists());
 }

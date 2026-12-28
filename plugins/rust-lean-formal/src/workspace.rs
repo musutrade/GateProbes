@@ -136,6 +136,7 @@ pub struct WorkspacePackageCopy {
     pub package_name: String,
     pub crate_ident: String,
     pub rel_dir: String,
+    pub source_dir: PathBuf,
     pub isolated_dir: PathBuf,
     pub resolved_features: Vec<String>,
     pub has_default_feature: bool,
@@ -146,6 +147,8 @@ pub struct WorkspacePackageCopy {
 #[derive(Debug)]
 pub struct IsolatedWorkspace {
     pub _temp: TempDir,
+    pub source_workspace_root: PathBuf,
+    pub source_crate_dir: PathBuf,
     pub workspace_root: PathBuf,
     pub crate_dir: PathBuf,
     pub crate_rel_dir: String,
@@ -403,6 +406,8 @@ fn finalize_isolated_workspace(
 
     Ok(IsolatedWorkspace {
         _temp: temp,
+        source_workspace_root: located.ws_root,
+        source_crate_dir: target_pkg.source_dir,
         workspace_root: ws_dest,
         crate_dir: target_pkg.isolated_dir,
         crate_rel_dir: target_pkg.rel_dir,
@@ -4437,6 +4442,7 @@ fn build_package_copies(
             package_name: pkg.name.clone(),
             crate_ident: pkg.crate_ident.clone(),
             rel_dir: pkg.rel_dir.clone(),
+            source_dir: pkg.crate_dir.clone(),
             isolated_dir,
             resolved_features: pkg.resolved_features.clone(),
             has_default_feature,

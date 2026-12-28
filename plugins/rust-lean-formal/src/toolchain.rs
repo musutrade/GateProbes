@@ -22,6 +22,9 @@ pub struct ResolvedToolchain {
     pub tool_lock: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub cargo: Option<PathBuf>,
+    /// Direct toolchain `cargo` binary used inside isolated `env_clear()` subprocesses
+    /// (bypassing host shell/proxy wrappers when a pinned rustup toolchain dir is available).
+    pub isolated_cargo: Option<PathBuf>,
     pub rustc: Option<PathBuf>,
     pub cargo_hax: Option<PathBuf>,
     pub charon: Option<PathBuf>,
@@ -31,6 +34,9 @@ pub struct ResolvedToolchain {
     pub bwrap: Option<PathBuf>,
     pub nanoda: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
+    /// Minimal deterministic base env for isolated `cargo metadata` / `cargo hax` subprocesses.
+    /// Excludes host `HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and arbitrary `PATH` entries.
+    pub cargo_env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,6 +81,16 @@ pub fn discover_toolchain(args: &ToolchainArgs) -> ResolvedToolchain {
     let charon = discover_hax_cached_tool(cache_home.as_deref(), "aeneas", "charon")
         .or_else(|| discover_hax_cached_tool(cache_home.as_deref(), "charon", "charon"))
         .or_else(|| resolve_binary(None, "charon", &search_dirs));
+    let (isolated_cargo, cargo_env) = build_isolated_cargo_base_env(
+        args,
+        &search_dirs,
+        cargo.as_deref(),
+        rustc.as_deref(),
+        cargo_hax.as_deref(),
+        charon.as_deref(),
+        aeneas.as_deref(),
+        cache_home.as_deref(),
+    );
 
     ResolvedToolchain {
         tools_dir: args.tools_dir.clone(),
@@ -82,6 +98,7 @@ pub fn discover_toolchain(args: &ToolchainArgs) -> ResolvedToolchain {
         tool_lock: args.tool_lock.clone(),
         cache_dir: args.cache_dir.clone(),
         cargo,
+        isolated_cargo,
         rustc,
         cargo_hax,
         charon,
@@ -91,7 +108,153 @@ pub fn discover_toolchain(args: &ToolchainArgs) -> ResolvedToolchain {
         bwrap,
         nanoda,
         env,
+        cargo_env,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_isolated_cargo_base_env(
+    args: &ToolchainArgs,
+    search_dirs: &[PathBuf],
+    cargo: Option<&Path>,
+    rustc: Option<&Path>,
+    cargo_hax: Option<&Path>,
+    charon: Option<&Path>,
+    aeneas: Option<&Path>,
+    cache_home: Option<&Path>,
+) -> (Option<PathBuf>, BTreeMap<String, String>) {
+    let mut map = BTreeMap::new();
+    let rustup_home = resolve_rustup_home(args);
+    let rustup_tc = env::var("RUSTUP_TOOLCHAIN").ok().filter(|s| !s.is_empty());
+    let tc_bin_dir = resolve_rustup_toolchain_bin(rustup_home.as_deref(), rustup_tc.as_deref());
+    let real_rustup = resolve_real_rustup(search_dirs);
+    let isolated_cargo = tc_bin_dir
+        .as_deref()
+        .map(|d| d.join("cargo"))
+        .filter(|p| is_executable_file(p))
+        .or_else(|| cargo.map(Path::to_path_buf));
+
+    let min_dirs = collect_minimal_cargo_path_dirs(
+        cargo_hax,
+        tc_bin_dir.as_deref(),
+        real_rustup.as_deref(),
+        cargo,
+        rustc,
+        charon,
+        aeneas,
+    );
+    if let Ok(joined) = env::join_paths(&min_dirs) {
+        if let Some(s) = joined.to_str() {
+            map.insert("PATH".to_string(), s.to_string());
+        }
+    }
+    if let Some(rh) = rustup_home {
+        map.insert("RUSTUP_HOME".to_string(), rh.to_string_lossy().into_owned());
+    }
+    if let Some(tc) = rustup_tc {
+        map.insert("RUSTUP_TOOLCHAIN".to_string(), tc);
+    }
+    if let Some(tools) = cache_home.map(|c| c.join("hax").join("tools")) {
+        if tools.is_dir() {
+            map.insert(
+                "HAX_TOOLS_DIR".to_string(),
+                tools.to_string_lossy().into_owned(),
+            );
+        }
+    }
+    (isolated_cargo, map)
+}
+
+fn collect_minimal_cargo_path_dirs(
+    cargo_hax: Option<&Path>,
+    tc_bin_dir: Option<&Path>,
+    real_rustup: Option<&Path>,
+    cargo: Option<&Path>,
+    rustc: Option<&Path>,
+    charon: Option<&Path>,
+    aeneas: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if dir.is_dir() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(p) = cargo_hax.and_then(Path::parent) {
+        push_unique(p.to_path_buf());
+    }
+    if let Some(d) = tc_bin_dir {
+        push_unique(d.to_path_buf());
+    }
+    if let Some(p) = real_rustup.and_then(Path::parent) {
+        push_unique(p.to_path_buf());
+    }
+    if tc_bin_dir.is_none() {
+        for bin in [cargo, rustc].into_iter().flatten() {
+            if let Some(p) = bin.parent() {
+                push_unique(p.to_path_buf());
+            }
+        }
+    }
+    for bin in [charon, aeneas].into_iter().flatten() {
+        if let Some(p) = bin.parent() {
+            push_unique(p.to_path_buf());
+        }
+    }
+    for sys in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        push_unique(PathBuf::from(sys));
+    }
+    dirs
+}
+
+fn resolve_rustup_toolchain_bin(
+    rustup_home: Option<&Path>,
+    rustup_tc: Option<&str>,
+) -> Option<PathBuf> {
+    let tc_root = rustup_home?.join("toolchains");
+    let prefix = rustup_tc?;
+    let exact = tc_root.join(prefix).join("bin");
+    if exact.join("cargo").is_file() && exact.join("rustc").is_file() {
+        return Some(exact);
+    }
+    let mut matches: Vec<PathBuf> = fs::read_dir(&tc_root)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let ok = name == prefix || name.starts_with(&format!("{prefix}-"));
+            let bin = e.path().join("bin");
+            (ok && is_executable_file(&bin.join("cargo")) && is_executable_file(&bin.join("rustc")))
+                .then_some(bin)
+        })
+        .collect();
+    matches.sort();
+    (matches.len() == 1).then(|| matches.remove(0))
+}
+
+fn resolve_real_rustup(search_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let mut fallback: Option<PathBuf> = None;
+    for dir in search_dirs {
+        let cand = dir.join("rustup");
+        if !is_executable_file(&cand) {
+            continue;
+        }
+        if !is_script_wrapper(&cand) {
+            return Some(cand);
+        }
+        if fallback.is_none() {
+            fallback = Some(cand);
+        }
+    }
+    fallback
+}
+
+fn is_script_wrapper(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && magic == *b"#!"
 }
 
 fn discover_hax_cached_tool(

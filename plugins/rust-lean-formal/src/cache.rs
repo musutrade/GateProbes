@@ -177,6 +177,10 @@ pub struct ExtractCacheKeyInput<'a> {
     pub runtime_bundle_sha256: Option<&'a str>,
     pub native_clamp_adapter_enabled: bool,
     pub native_clamp_adapter_sha256: Option<&'a str>,
+    /// Canonical map of all non-temporary host-derived variables retained for isolated
+    /// `cargo metadata` / `cargo hax` subprocesses (`PATH`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN`,
+    /// `HAX_TOOLS_DIR`). Ensures any retained config change invalidates Layer 1 extract cache.
+    pub retained_cargo_env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -335,12 +339,61 @@ pub enum CacheStoreOutcome {
     VerifiedConcurrentWinner { verified_files: usize },
 }
 
+/// Pre-validate cache root path integrity & runtime overlap with ZERO directory creation.
+/// Used before workspace resolution so symlinks, invalid `..`, and runtime-bundle overlaps
+/// fail closed immediately while deferring `mkdir` until workspace/member overlap checks finish.
+pub fn precheck_cache_root_no_mkdir(
+    cache_root: &Path,
+    runtime_bundle_root: Option<&Path>,
+) -> Result<(), CacheIntegrityError> {
+    let (_, _, projected) =
+        resolve_and_check_cache_root_projected(cache_root, runtime_bundle_root, &[])?;
+    let _ = projected;
+    Ok(())
+}
+
 /// Validate and initialize the controlled cache root directory without following symlinks and
 /// refusing any overlap with a read-only frozen Lean runtime bundle BEFORE creating any directory.
 pub fn validate_cache_root(
     cache_root: &Path,
     runtime_bundle_root: Option<&Path>,
 ) -> Result<PathBuf, CacheIntegrityError> {
+    validate_cache_root_with_forbidden(cache_root, runtime_bundle_root, &[])
+}
+
+/// Validate and initialize the controlled cache root directory without following symlinks and
+/// refusing any bidirectional overlap with either the frozen Lean runtime bundle OR any
+/// forbidden directory (workspace root, target crate dir, reachable member dirs) BEFORE
+/// creating any directory.
+pub fn validate_cache_root_with_forbidden(
+    cache_root: &Path,
+    runtime_bundle_root: Option<&Path>,
+    forbidden_roots: &[(&str, &Path)],
+) -> Result<PathBuf, CacheIntegrityError> {
+    let (existing_prefix, missing_suffix, _projected) =
+        resolve_and_check_cache_root_projected(cache_root, runtime_bundle_root, forbidden_roots)?;
+    let abs_root = absolutize_cache_root(cache_root)?;
+    create_missing_dirs_no_symlinks(&existing_prefix, &missing_suffix)?;
+    ensure_real_directory(&abs_root, "root", false)?;
+    let canon_cache = fs::canonicalize(&abs_root).map_err(|e| {
+        CacheIntegrityError::new(
+            "root",
+            format!(
+                "failed to canonicalize cache dir {}: {e}",
+                cache_root.display()
+            ),
+        )
+    })?;
+    check_canonical_overlap(&canon_cache, runtime_bundle_root)?;
+    check_forbidden_overlaps(&canon_cache, forbidden_roots)?;
+    Ok(canon_cache)
+}
+
+fn resolve_and_check_cache_root_projected(
+    cache_root: &Path,
+    runtime_bundle_root: Option<&Path>,
+    forbidden_roots: &[(&str, &Path)],
+) -> Result<(PathBuf, Vec<OsString>, PathBuf), CacheIntegrityError> {
     if cache_root.as_os_str().is_empty() || cache_root.as_os_str().as_encoded_bytes().contains(&0) {
         return Err(CacheIntegrityError::new(
             "root",
@@ -362,19 +415,45 @@ pub fn validate_cache_root(
         projected.push(seg);
     }
     check_canonical_overlap(&projected, runtime_bundle_root)?;
-    create_missing_dirs_no_symlinks(&existing_prefix, &missing_suffix)?;
-    ensure_real_directory(&abs_root, "root", false)?;
-    let canon_cache = fs::canonicalize(&abs_root).map_err(|e| {
+    check_forbidden_overlaps(&projected, forbidden_roots)?;
+    Ok((existing_prefix, missing_suffix, projected))
+}
+
+fn check_forbidden_overlaps(
+    canon_cache: &Path,
+    forbidden_roots: &[(&str, &Path)],
+) -> Result<(), CacheIntegrityError> {
+    for &(label, root) in forbidden_roots {
+        check_canonical_overlap_labeled(canon_cache, root, label)?;
+    }
+    Ok(())
+}
+
+fn check_canonical_overlap_labeled(
+    canon_cache: &Path,
+    forbidden_root: &Path,
+    label: &str,
+) -> Result<(), CacheIntegrityError> {
+    let canon_forbidden = fs::canonicalize(forbidden_root).map_err(|e| {
         CacheIntegrityError::new(
             "root",
             format!(
-                "failed to canonicalize cache dir {}: {e}",
-                cache_root.display()
+                "failed to canonicalize {label} {} for cache overlap check: {e}",
+                forbidden_root.display()
             ),
         )
     })?;
-    check_canonical_overlap(&canon_cache, runtime_bundle_root)?;
-    Ok(canon_cache)
+    if canon_cache.starts_with(&canon_forbidden) || canon_forbidden.starts_with(canon_cache) {
+        return Err(CacheIntegrityError::new(
+            "root",
+            format!(
+                "cache directory {} overlaps with {label} {} (configure --cache-dir outside the workspace/package tree)",
+                canon_cache.display(),
+                canon_forbidden.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn absolutize_cache_root(cache_root: &Path) -> Result<PathBuf, CacheIntegrityError> {

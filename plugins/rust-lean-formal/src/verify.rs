@@ -2,8 +2,9 @@ use crate::axioms::{
     discover_printed_theorems, extract_counterexamples, verify_axioms, TheoremReport,
 };
 use crate::cache::{
-    validate_cache_root, CacheIntegrityError, CacheLayerReport, CacheReport, ExtractCacheKeyInput,
-    ExtractDepKeyEntry, VerificationScopeKeyInput, EXTRACT_CACHE_SCHEMA,
+    precheck_cache_root_no_mkdir, validate_cache_root_with_forbidden, CacheIntegrityError,
+    CacheLayerReport, CacheReport, ExtractCacheKeyInput, ExtractDepKeyEntry,
+    VerificationScopeKeyInput, EXTRACT_CACHE_SCHEMA,
 };
 use crate::cli::{ToolchainArgs, VerificationMode, VerifyArgs};
 use crate::comparator::{
@@ -28,7 +29,7 @@ use crate::extract::{
     prepare_isolated_crate_for_config, run_extraction_and_lean_with_cache,
     run_hax_extraction_with_cache, ExtractCacheContext, ExtractedLeanDecl, ExtractionResult,
 };
-use crate::process::tail_chars;
+use crate::process::{canonical_retained_cargo_env, tail_chars};
 use crate::runtime::{
     sha256_bytes, RuntimeBundleInspection, RuntimeProbeReport, RuntimeProfile,
     NATIVE_CLAMP_ADAPTER_LEAN,
@@ -148,6 +149,7 @@ struct VerifyContext<'a> {
     runtime_inspection: RuntimeBundleInspection,
     baseline_audit: Option<BaselineAudit>,
     inputs: InputDigests,
+    raw_cache_dir: Option<PathBuf>,
     cache_root: Option<PathBuf>,
     cache_report: CacheReport,
     started: Instant,
@@ -240,35 +242,38 @@ pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<V
         ));
     }
 
-    let (cache_root, mut cache_report) = match &toolchain.cache_dir {
+    // Pre-check cache root path integrity & frozen runtime overlap with ZERO mkdir.
+    // Actual cache directory creation is deferred until after workspace closure resolution so we
+    // also fail closed before mkdir on any overlap with workspace root, target crate, or members.
+    let (raw_cache_dir, mut cache_report) = match &toolchain.cache_dir {
         Some(raw_dir) => {
-            match validate_cache_root(raw_dir, runtime_inspection.bundle_root.as_deref()) {
-                Ok(canon) => (Some(canon.clone()), CacheReport::enabled(&canon)),
-                Err(cache_err) => {
-                    let mut bad_cache = CacheReport::enabled(raw_dir);
-                    bad_cache.extract = CacheLayerReport::corrupted(None, cache_err.to_string());
-                    let msg = cache_err.to_string();
-                    let diag = simple_diag(
-                        DiagnosticStage::Preflight,
-                        RootCauseCategory::CacheIntegrityError,
-                        msg.clone(),
-                    );
-                    return Ok(build_early_failure(
-                        &cfg,
-                        cfg.package.as_deref().unwrap_or("unknown"),
-                        inputs,
-                        bad_cache,
-                        doctor,
-                        runtime_inspection.report,
-                        baseline_audit,
-                        cfg.required_theorems.len(),
-                        vec![msg.clone()],
-                        vec![diag],
-                        msg,
-                        started,
-                    ));
-                }
+            if let Err(cache_err) =
+                precheck_cache_root_no_mkdir(raw_dir, runtime_inspection.bundle_root.as_deref())
+            {
+                let mut bad_cache = CacheReport::enabled(raw_dir);
+                bad_cache.extract = CacheLayerReport::corrupted(None, cache_err.to_string());
+                let msg = cache_err.to_string();
+                let diag = simple_diag(
+                    DiagnosticStage::Preflight,
+                    RootCauseCategory::CacheIntegrityError,
+                    msg.clone(),
+                );
+                return Ok(build_early_failure(
+                    &cfg,
+                    cfg.package.as_deref().unwrap_or("unknown"),
+                    inputs,
+                    bad_cache,
+                    doctor,
+                    runtime_inspection.report,
+                    baseline_audit,
+                    cfg.required_theorems.len(),
+                    vec![msg.clone()],
+                    vec![diag],
+                    msg,
+                    started,
+                ));
             }
+            (Some(raw_dir.clone()), CacheReport::enabled(raw_dir))
         }
         None => (None, CacheReport::disabled()),
     };
@@ -285,7 +290,8 @@ pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<V
         runtime_inspection,
         baseline_audit,
         inputs,
-        cache_root,
+        raw_cache_dir,
+        cache_root: None,
         cache_report,
         started,
     };
@@ -409,6 +415,16 @@ fn run_strict_or_critical(
     attach_workspace_inputs(&mut ctx.inputs, &isolated);
     let crate_name = isolated.crate_name.clone();
     let crate_ns = isolated.crate_ident.clone();
+
+    if let Err(cache_err) = finalize_cache_root_after_workspace(&mut ctx, &isolated) {
+        return Ok(build_extract_cache_failure_report(
+            ctx,
+            &crate_name,
+            cache_err,
+            contract.theorems.len(),
+            contract.coverage.enabled,
+        ));
+    }
 
     if let Some(starter_err) = check_starter_forbidden(spec_texts) {
         let diag = simple_diag(
@@ -1017,6 +1033,15 @@ fn run_lightweight(
     };
     attach_workspace_inputs(&mut ctx.inputs, &isolated);
     let crate_name = isolated.crate_name.clone();
+    if let Err(cache_err) = finalize_cache_root_after_workspace(&mut ctx, &isolated) {
+        return Ok(build_extract_cache_failure_report(
+            ctx,
+            &crate_name,
+            cache_err,
+            required_theorems.len(),
+            false,
+        ));
+    }
     let extract_key = compute_extract_key_if_cached(&ctx, &isolated)?;
     let extract_cache_ctx = match (&ctx.cache_root, &extract_key) {
         (Some(root), Some(key)) => Some(ExtractCacheContext {
@@ -1432,6 +1457,40 @@ fn build_workspace_prep_failure_report(
     )
 }
 
+fn finalize_cache_root_after_workspace(
+    ctx: &mut VerifyContext<'_>,
+    isolated: &IsolatedWorkspace,
+) -> std::result::Result<(), CacheIntegrityError> {
+    let Some(ref raw_dir) = ctx.raw_cache_dir else {
+        return Ok(());
+    };
+    let mut forbidden: Vec<(&str, &Path)> = vec![
+        ("workspace root", isolated.source_workspace_root.as_path()),
+        (
+            "target package directory",
+            isolated.source_crate_dir.as_path(),
+        ),
+    ];
+    for pkg in &isolated.packages {
+        forbidden.push(("workspace member directory", pkg.source_dir.as_path()));
+    }
+    match validate_cache_root_with_forbidden(
+        raw_dir,
+        ctx.runtime_inspection.bundle_root.as_deref(),
+        &forbidden,
+    ) {
+        Ok(canon) => {
+            ctx.cache_report.cache_dir = Some(canon.display().to_string());
+            ctx.cache_root = Some(canon);
+            Ok(())
+        }
+        Err(err) => {
+            ctx.cache_report.extract = CacheLayerReport::corrupted(None, err.to_string());
+            Err(err)
+        }
+    }
+}
+
 fn compute_extract_key_if_cached(
     ctx: &VerifyContext<'_>,
     isolated: &IsolatedWorkspace,
@@ -1450,6 +1509,7 @@ fn compute_extract_key_if_cached(
             resolved_features: &d.resolved_features,
         })
         .collect();
+    let retained_cargo_env = canonical_retained_cargo_env(&ctx.toolchain.cargo_env);
     let input = ExtractCacheKeyInput {
         schema: EXTRACT_CACHE_SCHEMA,
         plugin_version: env!("CARGO_PKG_VERSION"),
@@ -1479,6 +1539,7 @@ fn compute_extract_key_if_cached(
         runtime_bundle_sha256: ctx.inputs.runtime_bundle_sha256.as_deref(),
         native_clamp_adapter_enabled: ctx.inputs.native_clamp_adapter_enabled,
         native_clamp_adapter_sha256: ctx.inputs.native_clamp_adapter_sha256.as_deref(),
+        retained_cargo_env,
     };
     Ok(Some(input.compute_key()?))
 }

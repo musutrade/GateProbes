@@ -2,19 +2,17 @@ use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const ISOLATED_CARGO_ENV_WHITELIST: &[&str] = &[
-    "PATH",
-    "HOME",
-    "RUSTUP_HOME",
-    "RUSTUP_TOOLCHAIN",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-];
+/// Non-temporary host-derived variables that may be retained for `cargo metadata` / `cargo hax`.
+/// Every variable in this list is ALSO bound verbatim into `ExtractCacheKeyInput.retained_cargo_env`
+/// via `canonical_retained_cargo_env` so no observable host configuration change can ever hit a
+/// stale extraction cache entry. `HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `CARGO_HOME`, and
+/// `TMPDIR` are NEVER inherited from the host — they always point to isolated per-run temp dirs.
+const RETAINED_CARGO_ENV_KEYS: &[&str] = &["PATH", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"];
 
 #[derive(Debug, Clone)]
 pub struct CommandOutput {
@@ -46,8 +44,8 @@ pub fn run_with_timeout(
 }
 
 /// Execute a subprocess after `env_clear()`, injecting ONLY the explicit `env` map.
-/// Prevents arbitrary host environment variables (such as user flags, `BONUS`, or
-/// uncontrolled `RUSTFLAGS`/`CARGO_*` overrides) from leaking into deterministic
+/// Prevents arbitrary host environment variables (such as user flags, `BONUS`, `HOME`,
+/// `XDG_*`, or uncontrolled `RUSTFLAGS`/`CARGO_*` overrides) from leaking into deterministic
 /// metadata/extraction steps.
 pub fn run_with_clean_env_timeout(
     program: &Path,
@@ -59,8 +57,60 @@ pub fn run_with_clean_env_timeout(
     run_command_impl(program, args, cwd, env, true, timeout_secs)
 }
 
+/// Return the canonical map of all non-temporary host-derived variables retained for isolated
+/// `cargo metadata` / `cargo hax` subprocesses. Used BOTH to build the subprocess env AND as an
+/// explicit field of `ExtractCacheKeyInput` so every observable retained value is key-bound.
+pub fn canonical_retained_cargo_env(
+    base_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut retained = BTreeMap::new();
+    for &key in RETAINED_CARGO_ENV_KEYS {
+        if let Some(val) = base_env.get(key) {
+            if !val.is_empty() {
+                retained.insert(key.to_string(), val.clone());
+            }
+        }
+    }
+    if !retained.contains_key("RUSTUP_HOME") {
+        if let Some(home) = base_env.get("HOME") {
+            let candidate = Path::new(home).join(".rustup");
+            if candidate.is_dir() {
+                retained.insert(
+                    "RUSTUP_HOME".to_string(),
+                    candidate.to_string_lossy().into_owned(),
+                );
+            }
+        }
+    }
+    if let Some(hax_tools) = resolve_hax_tools_dir(base_env) {
+        retained.insert(
+            "HAX_TOOLS_DIR".to_string(),
+            hax_tools.to_string_lossy().into_owned(),
+        );
+    }
+    retained
+}
+
+fn resolve_hax_tools_dir(base_env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    if let Some(val) = base_env.get("HAX_TOOLS_DIR") {
+        let p = PathBuf::from(val);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let xdg_cache = base_env.get("XDG_CACHE_HOME")?;
+    let candidate = Path::new(xdg_cache).join("hax").join("tools");
+    candidate.is_dir().then_some(candidate)
+}
+
 /// Build a deterministic, minimal whitelist environment for `cargo metadata` and `cargo hax`
-/// subprocesses executed under `env_clear()`. Never hashes or records the host environment.
+/// subprocesses executed under `env_clear()`.
+/// - `HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `CARGO_HOME`, `TMPDIR` ALWAYS point to fresh
+///   isolated subdirs inside `temp_root` (completely decoupled from host user dirs).
+/// - If a frozen `hax/tools` directory is configured, ONLY `<temp_root>/_iso_xdg_cache/hax/tools`
+///   is symlinked to it so `cargo-hax` locates `charon`/`aeneas` without seeing host cache dirs.
+/// - Every remaining non-temp variable (`PATH`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN`) comes strictly
+///   from `canonical_retained_cargo_env(base_env)` and is bound into `ExtractCacheKeyInput`.
 pub fn build_isolated_cargo_env(
     base_env: &BTreeMap<String, String>,
     temp_root: &Path,
@@ -68,33 +118,41 @@ pub fn build_isolated_cargo_env(
     validated_cfgs: &[String],
 ) -> Result<BTreeMap<String, String>> {
     let iso_home = temp_root.join("_iso_home");
+    let iso_xdg_data = temp_root.join("_iso_xdg_data");
+    let iso_xdg_cache = temp_root.join("_iso_xdg_cache");
     let iso_cargo_home = temp_root.join("_iso_cargo_home");
     let iso_tmp = temp_root.join("_iso_tmp");
-    for dir in [&iso_home, &iso_cargo_home, &iso_tmp] {
+    for dir in [
+        &iso_home,
+        &iso_xdg_data,
+        &iso_xdg_cache,
+        &iso_cargo_home,
+        &iso_tmp,
+    ] {
         fs::create_dir_all(dir)
             .with_context(|| format!("failed to create isolated env dir {}", dir.display()))?;
     }
 
+    let retained = canonical_retained_cargo_env(base_env);
+    if let Some(hax_tools_str) = retained.get("HAX_TOOLS_DIR") {
+        link_isolated_hax_tools(&iso_xdg_cache, Path::new(hax_tools_str))?;
+    }
+
     let mut env = BTreeMap::new();
-    for &key in ISOLATED_CARGO_ENV_WHITELIST {
-        if let Some(val) = base_env.get(key) {
+    for &key in RETAINED_CARGO_ENV_KEYS {
+        if let Some(val) = retained.get(key) {
             env.insert(key.to_string(), val.clone());
         }
     }
-    if !env.contains_key("RUSTUP_HOME") {
-        if let Some(home) = base_env.get("HOME") {
-            let candidate = Path::new(home).join(".rustup");
-            if candidate.is_dir() {
-                env.insert(
-                    "RUSTUP_HOME".to_string(),
-                    candidate.to_string_lossy().into_owned(),
-                );
-            }
-        }
-    }
-    if !env.contains_key("HOME") {
-        env.insert("HOME".to_string(), iso_home.to_string_lossy().into_owned());
-    }
+    env.insert("HOME".to_string(), iso_home.to_string_lossy().into_owned());
+    env.insert(
+        "XDG_DATA_HOME".to_string(),
+        iso_xdg_data.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "XDG_CACHE_HOME".to_string(),
+        iso_xdg_cache.to_string_lossy().into_owned(),
+    );
     env.insert(
         "CARGO_HOME".to_string(),
         iso_cargo_home.to_string_lossy().into_owned(),
@@ -121,6 +179,40 @@ pub fn build_isolated_cargo_env(
         );
     }
     Ok(env)
+}
+
+#[cfg(unix)]
+fn link_isolated_hax_tools(iso_xdg_cache: &Path, hax_tools_src: &Path) -> Result<()> {
+    let hax_dir = iso_xdg_cache.join("hax");
+    fs::create_dir_all(&hax_dir)
+        .with_context(|| format!("failed to create {}", hax_dir.display()))?;
+    let link_path = hax_dir.join("tools");
+    if let Ok(meta) = fs::symlink_metadata(&link_path) {
+        if meta.file_type().is_symlink() {
+            if fs::read_link(&link_path).ok().as_deref() == Some(hax_tools_src) {
+                return Ok(());
+            }
+            fs::remove_file(&link_path)?;
+        } else {
+            bail!(
+                "unexpected non-symlink at isolated hax tools path {}",
+                link_path.display()
+            );
+        }
+    }
+    std::os::unix::fs::symlink(hax_tools_src, &link_path).with_context(|| {
+        format!(
+            "failed to symlink isolated hax tools {} -> {}",
+            link_path.display(),
+            hax_tools_src.display()
+        )
+    })?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn link_isolated_hax_tools(_iso_xdg_cache: &Path, _hax_tools_src: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn run_command_impl(
