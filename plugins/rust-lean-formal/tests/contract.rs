@@ -235,7 +235,13 @@ fn verify_fails_closed_when_tools_missing_and_emits_zero_verified_theorems() {
     let report: Value = serde_json::from_slice(&output.stdout).expect("valid JSON verify output");
     assert_eq!(report["schema"], "gateprobes-rust-lean/v1");
     assert_eq!(report["passed"], false);
+    assert_eq!(report["diagnostic_only"], true);
     assert_eq!(report["summary"]["verified_theorems"], 0);
+    assert_eq!(report["stages"]["lean_kernel"]["status"], "not_applicable");
+    assert_eq!(
+        report["stages"]["nanoda_kernel"]["status"],
+        "not_applicable"
+    );
 }
 
 #[test]
@@ -1131,6 +1137,11 @@ fn live_g0_corpus_scalar_positive_negative_float_control_and_minimal_symbol_gap(
     assert_eq!(flt_rep["stages"]["extract"]["status"], "failed");
     assert_eq!(flt_rep["stages"]["assemble"]["status"], "not_run");
     assert_eq!(flt_rep["stages"]["lean"]["status"], "not_run");
+    assert_eq!(flt_rep["stages"]["lean_kernel"]["status"], "not_applicable");
+    assert_eq!(
+        flt_rep["stages"]["nanoda_kernel"]["status"],
+        "not_applicable"
+    );
     assert!(flt_rep["structured_diagnostics"]
         .as_array()
         .unwrap()

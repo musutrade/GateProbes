@@ -378,8 +378,10 @@ fn build_strict_extract_or_assemble_failure(
     assembly_error: Option<String>,
     external_diags: Vec<StructuredDiagnostic>,
 ) -> VerifyReport {
+    let needs_lean_kernel = ctx.cfg.mode.is_strict_or_higher();
     let needs_nanoda = ctx.cfg.mode == VerificationMode::Critical;
-    let mut stages = StageBreakdown::not_run_all(needs_nanoda, contract.coverage.enabled);
+    let mut stages =
+        StageBreakdown::not_run_all(needs_lean_kernel, needs_nanoda, contract.coverage.enabled);
     let (errors, structured_diagnostics) = if let Some(asm_err) = assembly_error {
         stages.extract = StageOutcome::passed(extract_code, 1, None);
         stages.assemble = StageOutcome::failed(None, 1, 0, 1, Some(asm_err.clone()));
@@ -795,7 +797,7 @@ fn build_lightweight_report(
     result: ExtractionResult,
 ) -> VerifyReport {
     let extract_code = Some(result.extract_output.exit_code);
-    let mut stages = StageBreakdown::not_run_all(false, false);
+    let mut stages = StageBreakdown::not_run_all(false, false, false);
 
     if result.extract_output.timed_out || result.extract_output.exit_code != 0 {
         let msg = format_extract_failure(&result.extract_output);
@@ -1196,13 +1198,14 @@ fn build_early_failure(
     structured: Vec<StructuredDiagnostic>,
     diagnostics: String,
 ) -> VerifyReport {
+    let needs_lean_kernel = cfg.mode.is_strict_or_higher();
     let needs_nanoda = cfg.mode == VerificationMode::Critical;
     let needs_cov = cfg
         .contract
         .as_ref()
         .map(|c| c.coverage.enabled)
         .unwrap_or(false);
-    let stages = StageBreakdown::not_run_all(needs_nanoda, needs_cov);
+    let stages = StageBreakdown::not_run_all(needs_lean_kernel, needs_nanoda, needs_cov);
     build_report_from_parts(
         cfg,
         crate_name.to_string(),

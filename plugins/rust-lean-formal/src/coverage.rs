@@ -1046,6 +1046,48 @@ fn handle_mapped_fn(
         !mapped.is_empty() && mapped.iter().all(|t| input.proved_theorems.contains(t));
     let grounding = evaluate_mapping_grounding(name, mapped, input);
 
+    if grounding == "ungrounded_pending_arbitration" {
+        summary.ungrounded_mappings += 1;
+        let reason = if all_theorems_ok {
+            format!(
+                "new/unbaselined mapping for `{name}` -> {mapped:?} has no Lean-elaborated theorem-type constant reference or transitive Charon LLBC call-graph dependency; requires independent arbitration"
+            )
+        } else {
+            format!(
+                "mapping for `{name}` -> {mapped:?} could not establish Lean-elaborated theorem-type or LLBC call-graph grounding (e.g. Model/Challenge failed before elaboration) and mapped theorem(s) failed verification"
+            )
+        };
+        errors.push(reason.clone());
+        pending.push(PendingObligation {
+            function: name.to_string(),
+            file: file.clone(),
+            line,
+            col,
+            source: source.to_string(),
+            reason,
+            cfg_attrs: cfg_attrs.clone(),
+            mapped_theorems: mapped.to_vec(),
+        });
+        return FunctionCoverageRecord {
+            function: name.to_string(),
+            source: source.to_string(),
+            file,
+            line,
+            col,
+            is_public,
+            cfg_attrs,
+            mapped_theorems: mapped.to_vec(),
+            registration_status: "mapped_ungrounded".to_string(),
+            mapping_grounding: grounding,
+            theorem_verification_status: if all_theorems_ok {
+                "pending_arbitration"
+            } else {
+                "failed"
+            }
+            .to_string(),
+        };
+    }
+
     if !all_theorems_ok {
         summary.mapped_theorem_failed_functions += 1;
         pending.push(PendingObligation {
@@ -1070,37 +1112,6 @@ fn handle_mapped_fn(
             registration_status: "mapped".to_string(),
             mapping_grounding: grounding,
             theorem_verification_status: "failed".to_string(),
-        };
-    }
-
-    if grounding == "ungrounded_pending_arbitration" {
-        summary.ungrounded_mappings += 1;
-        let reason = format!(
-            "new/unbaselined mapping for `{name}` -> {mapped:?} has no Lean-elaborated theorem-type constant reference or transitive Charon LLBC call-graph dependency; requires independent arbitration"
-        );
-        errors.push(reason.clone());
-        pending.push(PendingObligation {
-            function: name.to_string(),
-            file: file.clone(),
-            line,
-            col,
-            source: source.to_string(),
-            reason,
-            cfg_attrs: cfg_attrs.clone(),
-            mapped_theorems: mapped.to_vec(),
-        });
-        return FunctionCoverageRecord {
-            function: name.to_string(),
-            source: source.to_string(),
-            file,
-            line,
-            col,
-            is_public,
-            cfg_attrs,
-            mapped_theorems: mapped.to_vec(),
-            registration_status: "mapped_ungrounded".to_string(),
-            mapping_grounding: grounding,
-            theorem_verification_status: "pending_arbitration".to_string(),
         };
     }
 
@@ -1619,9 +1630,39 @@ theorems = ["outer_ok"]
         assert!(!report.passed);
         assert!(report.errors.is_empty());
         assert_eq!(report.summary.mapped_theorem_failed_functions, 1);
-        assert_eq!(report.summary.unmapped_functions, 0);
         assert_eq!(report.summary.ungrounded_mappings, 0);
+        assert_eq!(report.summary.unmapped_functions, 0);
         assert_eq!(report.summary.syn_only_unextracted_functions, 0);
         assert_eq!(report.pending_obligations.len(), 1);
+
+        // Contrast: Model build failed before Challenge elaborated (empty elaborated_type_constants,
+        // no baseline) -> ungrounded_mappings=1 and mapped_theorem_failed_functions=0 (no double count).
+        let ungrounded_report = evaluate_obligation_coverage(&CoverageEvalInput {
+            contract: &contract,
+            baseline_contract: None,
+            syn_fns: &syn_fns,
+            llbc_fns: &llbc_fns,
+            llbc_path: None,
+            proved_theorems: &proved,
+            elaborated_type_constants: &BTreeMap::new(),
+        });
+        assert!(!ungrounded_report.passed);
+        assert!(!ungrounded_report.errors.is_empty());
+        assert_eq!(ungrounded_report.summary.ungrounded_mappings, 1);
+        assert_eq!(ungrounded_report.summary.mapped_theorem_failed_functions, 0);
+        assert_eq!(ungrounded_report.summary.unmapped_functions, 0);
+        assert_eq!(ungrounded_report.pending_obligations.len(), 1);
+        assert_eq!(
+            ungrounded_report.functions[0].registration_status,
+            "mapped_ungrounded"
+        );
+        assert_eq!(
+            ungrounded_report.functions[0].mapping_grounding,
+            "ungrounded_pending_arbitration"
+        );
+        assert_eq!(
+            ungrounded_report.functions[0].theorem_verification_status,
+            "failed"
+        );
     }
 }

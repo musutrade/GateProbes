@@ -98,12 +98,18 @@ pub struct StageBreakdown {
 }
 
 impl StageBreakdown {
-    pub fn not_run_all(needs_nanoda: bool, needs_coverage: bool) -> Self {
+    pub fn not_run_all(needs_lean_kernel: bool, needs_nanoda: bool, needs_coverage: bool) -> Self {
         Self {
             extract: StageOutcome::not_run(),
             assemble: StageOutcome::not_run(),
             lean: StageOutcome::not_run(),
-            lean_kernel: StageOutcome::not_run(),
+            lean_kernel: if needs_lean_kernel {
+                StageOutcome::not_run()
+            } else {
+                StageOutcome::not_applicable(
+                    "lightweight mode is diagnostic-only and does not run comparator/kernel verification",
+                )
+            },
             nanoda_kernel: if needs_nanoda {
                 StageOutcome::not_run()
             } else {
