@@ -1382,6 +1382,27 @@ fn precheck_single_manifest(
     Ok(extra_files)
 }
 
+fn reject_duplicate_legacy_dep_sections(
+    table_owner: &toml::Value,
+    prefix: &str,
+) -> Result<(), WorkspacePrepError> {
+    let scope = if prefix.is_empty() {
+        "manifest root"
+    } else {
+        prefix.trim_end_matches('.')
+    };
+    for (kebab, snake) in [
+        ("build-dependencies", "build_dependencies"),
+        ("dev-dependencies", "dev_dependencies"),
+    ] {
+        if table_owner.get(kebab).is_some() && table_owner.get(snake).is_some() {
+            let msg = format!("`{scope}` declares both `{kebab}` and legacy `{snake}`");
+            return Err(WorkspacePrepError::resolution(None, msg.clone(), msg));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn precheck_manifest_dep_sections(
     ws_root: &Path,
@@ -1394,14 +1415,7 @@ fn precheck_manifest_dep_sections(
     queue: &mut VecDeque<(PathBuf, bool)>,
     dep_edges: &mut BTreeMap<PathBuf, BTreeSet<PathBuf>>,
 ) -> Result<(), WorkspacePrepError> {
-    if table_owner.get("build-dependencies").is_some()
-        && table_owner.get("build_dependencies").is_some()
-    {
-        let msg = format!(
-            "`{prefix}` declares both `build-dependencies` and legacy `build_dependencies`"
-        );
-        return Err(WorkspacePrepError::resolution(None, msg.clone(), msg));
-    }
+    reject_duplicate_legacy_dep_sections(table_owner, prefix)?;
     for (section, strict_dep, track_cycle) in [
         ("dependencies", is_reachable, true),
         ("build-dependencies", is_reachable, true),
@@ -2655,7 +2669,7 @@ impl PathAttrWalker<'_> {
     ) -> Result<(), WorkspacePrepError> {
         let sp = item_mod.mod_token.span.start();
         self.visited_mod_spans.insert((sp.line, sp.column));
-        let mod_name = item_mod.ident.to_string();
+        let mod_name = ident_unraw(&item_mod.ident);
         let label = format!("{}::mod {mod_name} #[path]", self.source_file.display());
         let is_inline = item_mod.content.is_some();
         let path_attrs = extract_mod_path_attr_values(&item_mod.attrs, &label)?;
@@ -2745,6 +2759,65 @@ struct ModPathAttrs {
     conditional: Vec<String>,
 }
 
+/// Strip leading Rust raw-identifier prefix `r#` (per Rust Reference, `r#` is not part of the
+/// identifier itself).
+pub(crate) fn ident_unraw(ident: &syn::Ident) -> String {
+    let raw = ident.to_string();
+    raw.strip_prefix("r#").unwrap_or(&raw).to_string()
+}
+
+/// If `path` is a single unqualified segment with no generic arguments, return its unraw name.
+pub(crate) fn path_single_unraw_ident(path: &syn::Path) -> Option<String> {
+    if path.leading_colon.is_some() || path.segments.len() != 1 {
+        return None;
+    }
+    let seg = path.segments.first()?;
+    if !matches!(seg.arguments, syn::PathArguments::None) {
+        return None;
+    }
+    Some(ident_unraw(&seg.ident))
+}
+
+pub(crate) fn path_is_unraw_ident(path: &syn::Path, expected: &str) -> bool {
+    path_single_unraw_ident(path).as_deref() == Some(expected)
+}
+
+fn format_syn_path_compact(path: &syn::Path) -> String {
+    let prefix = if path.leading_colon.is_some() {
+        "::"
+    } else {
+        ""
+    };
+    let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    format!("{prefix}{}", segs.join("::"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ModPathAttrKind {
+    Path,
+    CfgAttr,
+    Ambiguous(String),
+    Other,
+}
+
+pub(crate) fn classify_mod_path_attr(path: &syn::Path) -> ModPathAttrKind {
+    if let Some(id) = path_single_unraw_ident(path) {
+        return match id.as_str() {
+            "path" => ModPathAttrKind::Path,
+            "cfg_attr" => ModPathAttrKind::CfgAttr,
+            _ => ModPathAttrKind::Other,
+        };
+    }
+    if path
+        .segments
+        .iter()
+        .any(|seg| matches!(ident_unraw(&seg.ident).as_str(), "path" | "cfg_attr"))
+    {
+        return ModPathAttrKind::Ambiguous(format_syn_path_compact(path));
+    }
+    ModPathAttrKind::Other
+}
+
 fn extract_mod_path_attr_values(
     attrs: &[syn::Attribute],
     label: &str,
@@ -2754,11 +2827,23 @@ fn extract_mod_path_attr_values(
         conditional: Vec::new(),
     };
     for attr in attrs {
-        if attr.path().is_ident("path") {
-            out.unconditional
-                .push(parse_path_meta_str(&attr.meta, label)?);
-        } else if attr.path().is_ident("cfg_attr") {
-            extract_cfg_attr_meta(&attr.meta, label, 0, &mut out.conditional)?;
+        match classify_mod_path_attr(attr.path()) {
+            ModPathAttrKind::Path => {
+                out.unconditional
+                    .push(parse_path_meta_str(&attr.meta, label)?);
+            }
+            ModPathAttrKind::CfgAttr => {
+                extract_cfg_attr_meta(&attr.meta, label, 0, &mut out.conditional)?;
+            }
+            ModPathAttrKind::Ambiguous(path_str) => {
+                return Err(WorkspacePrepError::escape(
+                    label,
+                    format!(
+                        "unsupported multi-segment or qualified path/cfg_attr attribute `#[{path_str}]` on `{label}`"
+                    ),
+                ));
+            }
+            ModPathAttrKind::Other => {}
         }
     }
     Ok(out)
@@ -2798,10 +2883,22 @@ fn extract_cfg_attr_meta(
         ));
     }
     for inner in items.iter().skip(1) {
-        if inner.path().is_ident("path") {
-            out.push(parse_path_meta_str(inner, label)?);
-        } else if inner.path().is_ident("cfg_attr") {
-            extract_cfg_attr_meta(inner, label, depth + 1, out)?;
+        match classify_mod_path_attr(inner.path()) {
+            ModPathAttrKind::Path => {
+                out.push(parse_path_meta_str(inner, label)?);
+            }
+            ModPathAttrKind::CfgAttr => {
+                extract_cfg_attr_meta(inner, label, depth + 1, out)?;
+            }
+            ModPathAttrKind::Ambiguous(path_str) => {
+                return Err(WorkspacePrepError::escape(
+                    label,
+                    format!(
+                        "unsupported multi-segment or qualified path/cfg_attr attribute `{path_str}` inside `#[cfg_attr]` on `{label}`"
+                    ),
+                ));
+            }
+            ModPathAttrKind::Other => {}
         }
     }
     Ok(())

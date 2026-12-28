@@ -4,6 +4,10 @@ use crate::contract::{
 };
 use crate::extract::ExtractedLeanDecl;
 use crate::runtime::{native_clamp_adapter_sha256, NATIVE_CLAMP_ADAPTER_ID};
+use crate::workspace::{
+    classify_mod_path_attr, ident_unraw, path_is_unraw_ident, path_single_unraw_ident,
+    ModPathAttrKind,
+};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::Value;
@@ -527,7 +531,7 @@ fn scan_items(
                         &s.attrs,
                         rel_file,
                         mod_prefix,
-                        &s.ident.to_string(),
+                        &ident_unraw(&s.ident),
                         derive_sites,
                     );
                 }
@@ -538,7 +542,7 @@ fn scan_items(
                         &e.attrs,
                         rel_file,
                         mod_prefix,
-                        &e.ident.to_string(),
+                        &ident_unraw(&e.ident),
                         derive_sites,
                     );
                 }
@@ -572,7 +576,7 @@ fn collect_derive_sites(
 ) {
     let target_type_path = format!("{}::{type_ident}", mod_prefix.join("::"));
     for attr in attrs {
-        if !attr.path().is_ident("derive") {
+        if !path_is_unraw_ident(attr.path(), "derive") {
             continue;
         }
         let derived_traits = parse_derived_trait_names(attr);
@@ -604,11 +608,11 @@ fn parse_derived_trait_names(attr: &Attribute) -> BTreeSet<String> {
         let full = path
             .segments
             .iter()
-            .map(|s| s.ident.to_string())
+            .map(|s| ident_unraw(&s.ident))
             .collect::<Vec<_>>()
             .join("::");
         if let Some(last) = path.segments.last() {
-            traits.insert(last.ident.to_string());
+            traits.insert(ident_unraw(&last.ident));
         }
         if !full.is_empty() {
             traits.insert(full);
@@ -647,7 +651,7 @@ fn record_free_fn(
         return Ok(());
     }
     let cfgs = merge_cfgs(inherited_cfgs, &func.attrs);
-    let fn_name = func.sig.ident.to_string();
+    let fn_name = ident_unraw(&func.sig.ident);
     let path = format!("{}::{fn_name}", mod_prefix.join("::"));
     let start = func.sig.fn_token.span().start();
     insert_unique_syn_fn(
@@ -695,7 +699,7 @@ fn record_impl_fns(
             continue;
         }
         let cfgs = merge_cfgs(&impl_cfgs, &method.attrs);
-        let fn_name = method.sig.ident.to_string();
+        let fn_name = ident_unraw(&method.sig.ident);
         let path = match &trait_path {
             Some(tr) => format!(
                 "{}::<{} as {tr}>::{fn_name}",
@@ -748,7 +752,7 @@ fn format_syn_trait_path(path: &syn::Path) -> String {
 }
 
 fn format_syn_path_segment(seg: &syn::PathSegment) -> String {
-    let ident = seg.ident.to_string();
+    let ident = ident_unraw(&seg.ident);
     match &seg.arguments {
         PathArguments::None => ident,
         PathArguments::AngleBracketed(ab) => {
@@ -770,7 +774,11 @@ fn format_generic_arg(arg: &GenericArgument) -> Option<String> {
     match arg {
         GenericArgument::Type(t) => Some(format_syn_type(t)),
         GenericArgument::Const(_) => Some("_".to_string()),
-        GenericArgument::AssocType(a) => Some(format!("{}={}", a.ident, format_syn_type(&a.ty))),
+        GenericArgument::AssocType(a) => Some(format!(
+            "{}={}",
+            ident_unraw(&a.ident),
+            format_syn_type(&a.ty)
+        )),
         _ => None,
     }
 }
@@ -835,7 +843,7 @@ fn scan_mod_item(
     if is_excluded_by_active_cfg(&item_mod.attrs, cfg_filter) {
         return Ok(());
     }
-    let mod_name = item_mod.ident.to_string();
+    let mod_name = ident_unraw(&item_mod.ident);
     let mut next_prefix = mod_prefix.to_vec();
     next_prefix.push(mod_name.clone());
     let next_cfgs = merge_cfgs(inherited_cfgs, &item_mod.attrs);
@@ -968,12 +976,21 @@ fn extract_active_path_attr(
 ) -> Result<Option<String>> {
     let mut found = None;
     for attr in attrs {
-        if attr.path().is_ident("path") {
-            found = Some(parse_syn_path_str(&attr.meta, mod_name)?);
-        } else if attr.path().is_ident("cfg_attr") {
-            if let Some(s) = extract_active_cfg_attr_path(&attr.meta, filter, mod_name, 0)? {
-                found = Some(s);
+        match classify_mod_path_attr(attr.path()) {
+            ModPathAttrKind::Path => {
+                found = Some(parse_syn_path_str(&attr.meta, mod_name)?);
             }
+            ModPathAttrKind::CfgAttr => {
+                if let Some(s) = extract_active_cfg_attr_path(&attr.meta, filter, mod_name, 0)? {
+                    found = Some(s);
+                }
+            }
+            ModPathAttrKind::Ambiguous(path_str) => {
+                bail!(
+                    "unsupported multi-segment or qualified path/cfg_attr attribute `#[{path_str}]` on module `{mod_name}`"
+                );
+            }
+            ModPathAttrKind::Other => {}
         }
     }
     Ok(found)
@@ -1007,12 +1024,22 @@ fn extract_path_from_inner_metas(
 ) -> Result<Option<String>> {
     let mut found = None;
     for inner in inner_items {
-        if inner.path().is_ident("path") {
-            found = Some(parse_syn_path_str(inner, mod_name)?);
-        } else if inner.path().is_ident("cfg_attr") {
-            if let Some(s) = extract_active_cfg_attr_path(inner, filter, mod_name, next_depth)? {
-                found = Some(s);
+        match classify_mod_path_attr(inner.path()) {
+            ModPathAttrKind::Path => {
+                found = Some(parse_syn_path_str(inner, mod_name)?);
             }
+            ModPathAttrKind::CfgAttr => {
+                if let Some(s) = extract_active_cfg_attr_path(inner, filter, mod_name, next_depth)?
+                {
+                    found = Some(s);
+                }
+            }
+            ModPathAttrKind::Ambiguous(path_str) => {
+                bail!(
+                    "unsupported multi-segment or qualified path/cfg_attr attribute `{path_str}` inside `#[cfg_attr]` on module `{mod_name}`"
+                );
+            }
+            ModPathAttrKind::Other => {}
         }
     }
     Ok(found)
@@ -1047,18 +1074,24 @@ fn metas_may_contain_path(
     depth: usize,
 ) -> Result<bool> {
     for inner in items {
-        if inner.path().is_ident("path") {
-            return Ok(true);
-        }
-        if inner.path().is_ident("cfg_attr") {
-            let nested = parse_cfg_attr_meta_items(inner, mod_name, depth)?;
-            if eval_cfg_meta(&nested[0], filter) == Some(false) {
-                continue;
+        match classify_mod_path_attr(inner.path()) {
+            ModPathAttrKind::Path => return Ok(true),
+            ModPathAttrKind::CfgAttr => {
+                let nested = parse_cfg_attr_meta_items(inner, mod_name, depth)?;
+                if eval_cfg_meta(&nested[0], filter) == Some(false) {
+                    continue;
+                }
+                let nested_inner: Vec<&syn::Meta> = nested.iter().skip(1).collect();
+                if metas_may_contain_path(&nested_inner, filter, mod_name, depth + 1)? {
+                    return Ok(true);
+                }
             }
-            let nested_inner: Vec<&syn::Meta> = nested.iter().skip(1).collect();
-            if metas_may_contain_path(&nested_inner, filter, mod_name, depth + 1)? {
-                return Ok(true);
+            ModPathAttrKind::Ambiguous(path_str) => {
+                bail!(
+                    "unsupported multi-segment or qualified path/cfg_attr attribute `{path_str}` inside `#[cfg_attr]` on module `{mod_name}`"
+                );
             }
+            ModPathAttrKind::Other => {}
         }
     }
     Ok(false)
@@ -1077,7 +1110,7 @@ fn parse_syn_path_str(meta: &syn::Meta, mod_name: &str) -> Result<String> {
 
 fn is_excluded_by_active_cfg(attrs: &[Attribute], filter: &ActiveCfgFilter) -> bool {
     for attr in attrs {
-        if !attr.path().is_ident("cfg") {
+        if !path_is_unraw_ident(attr.path(), "cfg") {
             continue;
         }
         if let Ok(meta) = attr.parse_args::<syn::Meta>() {
@@ -1092,7 +1125,7 @@ fn is_excluded_by_active_cfg(attrs: &[Attribute], filter: &ActiveCfgFilter) -> b
 fn eval_cfg_meta(meta: &syn::Meta, filter: &ActiveCfgFilter) -> Option<bool> {
     match meta {
         syn::Meta::Path(path) => {
-            let ident = path.get_ident()?.to_string();
+            let ident = path_single_unraw_ident(path)?;
             if ident == "test" {
                 Some(false)
             } else if filter.configured_cfg_keys.contains(&ident) {
@@ -1107,7 +1140,7 @@ fn eval_cfg_meta(meta: &syn::Meta, filter: &ActiveCfgFilter) -> Option<bool> {
 }
 
 fn eval_cfg_name_value(nv: &syn::MetaNameValue, filter: &ActiveCfgFilter) -> Option<bool> {
-    let key = nv.path.get_ident()?.to_string();
+    let key = path_single_unraw_ident(&nv.path)?;
     let syn::Expr::Lit(expr_lit) = &nv.value else {
         return None;
     };
@@ -1132,7 +1165,7 @@ fn eval_cfg_name_value(nv: &syn::MetaNameValue, filter: &ActiveCfgFilter) -> Opt
 }
 
 fn eval_cfg_list(list: &syn::MetaList, filter: &ActiveCfgFilter) -> Option<bool> {
-    let op = list.path.get_ident()?.to_string();
+    let op = path_single_unraw_ident(&list.path)?;
     let nested = list
         .parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
         .ok()?;
@@ -1177,21 +1210,19 @@ fn eval_cfg_any(
 fn merge_cfgs(inherited: &[String], attrs: &[Attribute]) -> Vec<String> {
     let mut out = inherited.to_vec();
     for attr in attrs {
-        if attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr") {
-            let text = attr_tokens_compact(attr);
-            if !text.is_empty() && text != "test" {
-                let formatted = format!(
-                    "#[{}({})]",
-                    attr.path()
-                        .get_ident()
-                        .map(|i| i.to_string())
-                        .unwrap_or_else(|| "cfg".to_string()),
-                    text
-                );
-                if !out.contains(&formatted) {
-                    out.push(formatted);
-                }
-            }
+        let Some(name) = path_single_unraw_ident(attr.path()) else {
+            continue;
+        };
+        if !matches!(name.as_str(), "cfg" | "cfg_attr") {
+            continue;
+        }
+        let text = attr_tokens_compact(attr);
+        if text.is_empty() || matches!(text.as_str(), "test" | "r#test") {
+            continue;
+        }
+        let formatted = format!("#[{name}({text})]");
+        if !out.contains(&formatted) {
+            out.push(formatted);
         }
     }
     out
@@ -7536,5 +7567,151 @@ theorems = ["t_ok"]
             scan_non_path.all_fns["crate_cfg_attr_path::policy::flag"].rel_file,
             "src/policy.rs"
         );
+    }
+
+    #[test]
+    fn raw_ident_attrs_cfg_path_and_mod_names_are_normalized() {
+        let dir = tempdir().unwrap();
+        let crate_dir = dir.path().join("crate_raw_ident");
+        fs::create_dir_all(crate_dir.join("src/mod")).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"crate_raw_ident\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("src/policy.rs"),
+            "pub fn flag() -> bool { false }\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("src/real.rs"),
+            "pub fn flag() -> bool { true }\n#[r#cfg(r#not(r#hax))]\npub fn hidden() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("src/type.rs"),
+            "#[r#derive(r#Clone)]\npub struct r#struct;\npub fn r#match() -> u32 { 7 }\n\
+             #[r#cfg(r#test)]\npub fn test_only() -> u32 { 0 }\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("src/mod/settings.inc"),
+            "pub fn val() -> u32 { 1 }\n",
+        )
+        .unwrap();
+
+        // 1) `#[cfg_attr(unix, r#path = "real.rs")]` must Fail-Close (unknown cfg)
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            "#[cfg_attr(unix, r#path = \"real.rs\")]\npub mod policy;\n",
+        )
+        .unwrap();
+        let err1 = scan_rust_crate_full_with_cfg(
+            &crate_dir,
+            "crate_raw_ident",
+            &CoverageConfig::default(),
+            &ActiveCfgFilter::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err1.contains("unevaluable cfg predicate"), "err1={err1}");
+
+        // 2) `#[r#cfg_attr(unix, r#path = "real.rs")]` must Fail-Close (unknown cfg)
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            "#[r#cfg_attr(unix, r#path = \"real.rs\")]\npub mod policy;\n",
+        )
+        .unwrap();
+        let err2 = scan_rust_crate_full_with_cfg(
+            &crate_dir,
+            "crate_raw_ident",
+            &CoverageConfig::default(),
+            &ActiveCfgFilter::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err2.contains("unevaluable cfg predicate"), "err2={err2}");
+
+        // 3) Multi-segment/qualified `#[foo::path = "real.rs"]` must Fail-Close
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            "#[foo::path = \"real.rs\"]\npub mod policy;\n",
+        )
+        .unwrap();
+        let err3 = scan_rust_crate_full_with_cfg(
+            &crate_dir,
+            "crate_raw_ident",
+            &CoverageConfig::default(),
+            &ActiveCfgFilter::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err3.contains("multi-segment or qualified path/cfg_attr"),
+            "err3={err3}"
+        );
+
+        // 4) Known `r#any()` skips `real.rs` and reads default `policy.rs`, while `mod r#type;`
+        //    and `mod r#mod { #[r#path = "settings.inc"] pub mod data; }` resolve cleanly without `r#`.
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            "#[r#cfg_attr(r#any(), r#path = \"real.rs\")]\npub mod policy;\n\
+             pub mod r#type;\n\
+             pub mod r#mod {\n\
+                 #[r#path = \"settings.inc\"]\n\
+                 pub mod data;\n\
+             }\n",
+        )
+        .unwrap();
+        let scan_any = scan_rust_crate_full_with_cfg(
+            &crate_dir,
+            "crate_raw_ident",
+            &CoverageConfig::default(),
+            &ActiveCfgFilter::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            scan_any.all_fns["crate_raw_ident::policy::flag"].rel_file,
+            "src/policy.rs"
+        );
+        assert!(!scan_any
+            .all_fns
+            .contains_key("crate_raw_ident::policy::hidden"));
+        assert!(scan_any
+            .all_fns
+            .contains_key("crate_raw_ident::type::match"));
+        assert!(!scan_any
+            .all_fns
+            .contains_key("crate_raw_ident::type::test_only"));
+        assert!(scan_any
+            .all_fns
+            .contains_key("crate_raw_ident::mod::data::val"));
+        assert!(scan_any
+            .derive_sites
+            .iter()
+            .any(|d| d.target_type_path == "crate_raw_ident::type::struct"
+                && d.derived_traits.contains("Clone")));
+
+        // 5) Known `r#all()` activates `r#path = "real.rs"` and discovers `hidden`
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            "#[r#cfg_attr(r#all(), r#path = \"real.rs\")]\npub mod policy;\n",
+        )
+        .unwrap();
+        let scan_all = scan_rust_crate_full_with_cfg(
+            &crate_dir,
+            "crate_raw_ident",
+            &CoverageConfig::default(),
+            &ActiveCfgFilter::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            scan_all.all_fns["crate_raw_ident::policy::flag"].rel_file,
+            "src/real.rs"
+        );
+        assert!(scan_all
+            .all_fns
+            .contains_key("crate_raw_ident::policy::hidden"));
     }
 }

@@ -5835,5 +5835,215 @@ build_helper = { path = "build_helper" }
         )
         .unwrap();
         assert!(leg_dev_ok.resolved_features_by_pkg["leaf"].is_empty());
+
+        // Coexisting `[target.'cfg(unix)'.dev_dependencies]` + `[target.'cfg(unix)'.dev-dependencies]`
+        // must be symmetrically rejected Fail-Closed
+        fs::write(
+            leg.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nleaf = { path = \"../leaf\", default-features = false }\n\
+             [build_dependencies]\nleaf = { path = \"../leaf\", default-features = false }\n\
+             [target.'cfg(unix)'.dev_dependencies]\nleaf = { path = \"../leaf\" }\n\
+             [target.'cfg(unix)'.dev-dependencies]\nleaf = { path = \"../leaf\", features = [\"extra\"] }\n",
+        )
+        .unwrap();
+        let both_target_dev_err = prepare_isolated_workspace(
+            &leg.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            both_target_dev_err.category,
+            RootCauseCategory::WorkspaceResolutionError
+        );
+        assert!(
+            both_target_dev_err.message.contains("dev-dependencies")
+                && both_target_dev_err.message.contains("dev_dependencies"),
+            "unexpected error: {}",
+            both_target_dev_err.message
+        );
+
+        // Top-level coexisting `[dev-dependencies]` + `[dev_dependencies]` must also be rejected
+        fs::write(
+            leg.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nleaf = { path = \"../leaf\", default-features = false }\n\
+             [dev-dependencies]\nleaf = { path = \"../leaf\" }\n\
+             [dev_dependencies]\nleaf = { path = \"../leaf\", features = [\"extra\"] }\n",
+        )
+        .unwrap();
+        let both_root_dev_err = prepare_isolated_workspace(
+            &leg.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            both_root_dev_err.category,
+            RootCauseCategory::WorkspaceResolutionError
+        );
+        assert!(
+            both_root_dev_err.message.contains("dev-dependencies")
+                && both_root_dev_err.message.contains("dev_dependencies"),
+            "unexpected error: {}",
+            both_root_dev_err.message
+        );
+
+        // Standalone top-level `[dev_dependencies]` remains allowed
+        fs::write(
+            leg.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nleaf = { path = \"../leaf\", default-features = false }\n\
+             [dev_dependencies]\nleaf = { path = \"../leaf\", features = [\"extra\"] }\n",
+        )
+        .unwrap();
+        let root_legacy_dev_ok = prepare_isolated_workspace(
+            &leg.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        assert!(root_legacy_dev_ok.resolved_features_by_pkg["leaf"].is_empty());
+    }
+
+    #[test]
+    fn workspace_rework5_raw_ident_path_and_mod_dir_resolution() {
+        use crate::workspace::{prepare_isolated_workspace, WorkspaceBuildOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("raw_mod_pkg");
+        fs::create_dir_all(pkg.join("src/type/inner")).unwrap();
+        fs::create_dir_all(pkg.join("proofs/mod")).unwrap();
+        fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"raw_mod_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             build = \"proofs/build.rs\"\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("proofs/build.rs"),
+            "mod r#mod {\n\
+                 #[path = \"settings.inc\"]\n\
+                 pub mod data;\n\
+             }\n\
+             #[r#path = \"generic_nested.inc\"]\n\
+             mod raw_path_mod;\n\
+             fn main() {\n\
+                 if r#mod::data::N + raw_path_mod::M == 2 {\n\
+                     println!(\"cargo::rustc-cfg=raw_ok\");\n\
+                 }\n\
+             }\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("proofs/mod/settings.inc"),
+            "pub const N: usize = 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("proofs/generic_nested.inc"),
+            "pub const M: usize = 1;\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("src/lib.rs"), "pub mod r#type;\n").unwrap();
+        fs::write(
+            pkg.join("src/type.rs"),
+            "pub mod inner {\n\
+                 #[r#path = \"settings.inc\"]\n\
+                 pub mod data;\n\
+             }\n\
+             pub fn f() -> u32 { inner::data::v() }\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("src/type/inner/settings.inc"),
+            "pub fn v() -> u32 { 1 }\n",
+        )
+        .unwrap();
+
+        let iso1 = prepare_isolated_workspace(
+            &pkg.join("Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        assert!(iso1
+            .rust_sources_sha256
+            .contains_key("proofs/mod/settings.inc"));
+        assert!(iso1
+            .rust_sources_sha256
+            .contains_key("proofs/generic_nested.inc"));
+        assert!(iso1
+            .rust_sources_sha256
+            .contains_key("src/type/inner/settings.inc"));
+
+        // Mutating `proofs/mod/settings.inc` must change closure digest
+        let sha_mod_1 = iso1.rust_sources_sha256["proofs/mod/settings.inc"].clone();
+        let sha_raw_1 = iso1.rust_sources_sha256["proofs/generic_nested.inc"].clone();
+        let sha_type_1 = iso1.rust_sources_sha256["src/type/inner/settings.inc"].clone();
+        fs::write(
+            pkg.join("proofs/mod/settings.inc"),
+            "pub const N: usize = 2;\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("proofs/generic_nested.inc"),
+            "pub const M: usize = 2;\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("src/type/inner/settings.inc"),
+            "pub fn v() -> u32 { 2 }\n",
+        )
+        .unwrap();
+        let iso2 = prepare_isolated_workspace(
+            &pkg.join("Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        assert_ne!(
+            sha_mod_1,
+            iso2.rust_sources_sha256["proofs/mod/settings.inc"]
+        );
+        assert_ne!(
+            sha_raw_1,
+            iso2.rust_sources_sha256["proofs/generic_nested.inc"]
+        );
+        assert_ne!(
+            sha_type_1,
+            iso2.rust_sources_sha256["src/type/inner/settings.inc"]
+        );
+
+        // Multi-segment `#[foo::path = "generic_nested.inc"]` must Fail-Close
+        fs::write(
+            pkg.join("proofs/build.rs"),
+            "#[foo::path = \"generic_nested.inc\"]\nmod bad;\nfn main() {}\n",
+        )
+        .unwrap();
+        let multi_err = prepare_isolated_workspace(
+            &pkg.join("Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            multi_err.category,
+            RootCauseCategory::WorkspaceBoundaryEscape
+        );
+        assert!(
+            multi_err
+                .message
+                .contains("multi-segment or qualified path/cfg_attr"),
+            "unexpected error: {}",
+            multi_err.message
+        );
     }
 }
