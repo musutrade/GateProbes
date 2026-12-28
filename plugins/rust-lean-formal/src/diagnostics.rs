@@ -742,8 +742,15 @@ pub fn detect_external_template_axioms(extraction_dir: &Path) -> Result<Vec<Stru
     collect_all_lean_files_strict(extraction_dir, &mut lean_files)?;
     if let Some(parent) = extraction_dir.parent() {
         let assumptions = parent.join("Assumptions");
-        if assumptions.exists() {
-            collect_all_lean_files_strict(&assumptions, &mut lean_files)?;
+        if let Some(meta) = path_metadata_optional(&assumptions)? {
+            if meta.is_dir() {
+                collect_all_lean_files_strict(&assumptions, &mut lean_files)?;
+            } else {
+                anyhow::bail!(
+                    "expected Lean Assumptions path {} to be a directory",
+                    assumptions.display()
+                );
+            }
         }
     }
     lean_files.sort();
@@ -766,6 +773,16 @@ pub fn detect_external_template_axioms(extraction_dir: &Path) -> Result<Vec<Stru
         collect_external_decl_diags(&label, &content, &mut diags);
     }
     Ok(diags)
+}
+
+fn path_metadata_optional(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => {
+            Err(err).with_context(|| format!("failed to access metadata for {}", path.display()))
+        }
+    }
 }
 
 fn collect_all_lean_files_strict(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -954,6 +971,8 @@ fn strip_lean_comments_and_strings_preserving_lines(src: &str) -> String {
 fn skip_nested_block_comment(chars: &[char], start: usize, out: &mut String) -> usize {
     let mut depth = 1usize;
     let mut idx = start + 2;
+    // Emit a lexical space separator so `axiom/-comment-/ext` never glues into `axiomext`.
+    out.push(' ');
     while idx < chars.len() && depth > 0 {
         if chars[idx] == '/' && chars.get(idx + 1) == Some(&'-') {
             depth += 1;
@@ -968,6 +987,7 @@ fn skip_nested_block_comment(chars: &[char], start: usize, out: &mut String) -> 
             idx += 1;
         }
     }
+    out.push(' ');
     idx
 }
 
@@ -1146,5 +1166,38 @@ mod tests {
 
         // Non-existent directory must fail closed (Err), never silently return empty Vec
         assert!(detect_external_template_axioms(&dir.path().join("Missing")).is_err());
+
+        // Block comment inside `axiom/-注释-/ext : Nat` must NOT glue into `axiomext`
+        let dir_cmt = tempdir().unwrap();
+        let ext_cmt = dir_cmt.path().join("Pkg/Extraction");
+        fs::create_dir_all(&ext_cmt).unwrap();
+        fs::write(
+            ext_cmt.join("FunsExternal_Template.lean"),
+            "axiom/-注释-/ext : Nat\n",
+        )
+        .unwrap();
+        let cmt_diags = detect_external_template_axioms(&ext_cmt).unwrap();
+        assert_eq!(cmt_diags.len(), 1);
+        assert_eq!(cmt_diags[0].symbol.as_deref(), Some("ext"));
+
+        // Metadata EACCES on sibling `Assumptions` path must propagate as Err (never swallowed by `exists()`)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_perm = tempdir().unwrap();
+            let pkg_dir = dir_perm.path().join("Pkg");
+            let ext_p = pkg_dir.join("Extraction");
+            fs::create_dir_all(&ext_p).unwrap();
+            fs::create_dir_all(pkg_dir.join("Assumptions")).unwrap();
+            fs::write(ext_p.join("Funs.lean"), "def ok_fn := 1\n").unwrap();
+            // Make `Pkg` non-searchable (0o644) while passing `ext_p` triggers EACCES on `Pkg/Assumptions`
+            fs::set_permissions(&pkg_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let res = detect_external_template_axioms(&ext_p);
+            let _ = fs::set_permissions(&pkg_dir, fs::Permissions::from_mode(0o755));
+            assert!(
+                res.is_err(),
+                "permission error accessing Assumptions metadata must propagate Fail-Closed"
+            );
+        }
     }
 }

@@ -627,6 +627,16 @@ pub fn assemble_extraction_from_lean_root_with_derives(
     Ok((assembled, Vec::new()))
 }
 
+fn path_metadata_optional(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => {
+            Err(err).with_context(|| format!("failed to access metadata for {}", path.display()))
+        }
+    }
+}
+
 fn resolve_unique_extraction_dir(lean_root: &Path) -> Result<(String, PathBuf)> {
     let entries = fs::read_dir(lean_root)
         .with_context(|| format!("cargo-hax did not generate {}", lean_root.display()))?;
@@ -639,7 +649,9 @@ fn resolve_unique_extraction_dir(lean_root: &Path) -> Result<(String, PathBuf)> 
             )
         })?;
         let path = entry.path();
-        if !path.is_dir() {
+        let meta = fs::metadata(&path)
+            .with_context(|| format!("failed to stat extraction entry {}", path.display()))?;
+        if !meta.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -648,8 +660,10 @@ fn resolve_unique_extraction_dir(lean_root: &Path) -> Result<(String, PathBuf)> 
             continue;
         }
         let ext = path.join("Extraction");
-        if ext.is_dir() && dir_has_non_template_lean(&ext)? {
-            candidates.push((name, ext));
+        if let Some(ext_meta) = path_metadata_optional(&ext)? {
+            if ext_meta.is_dir() && dir_has_non_template_lean(&ext)? {
+                candidates.push((name, ext));
+            }
         }
     }
     candidates.sort_by(|a, b| a.1.cmp(&b.1));
@@ -683,18 +697,20 @@ fn dir_has_non_template_lean(dir: &Path) -> Result<bool> {
             )
         })?;
         let path = entry.path();
-        if path.is_dir() && dir_has_non_template_lean(&path)? {
+        let meta = fs::metadata(&path)
+            .with_context(|| format!("failed to stat extracted Lean path {}", path.display()))?;
+        if meta.is_dir() && dir_has_non_template_lean(&path)? {
             return Ok(true);
         }
-        if is_non_template_lean_file(&path) {
+        if meta.is_file() && is_non_template_lean_name(&path) {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn is_non_template_lean_file(path: &Path) -> bool {
-    if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("lean") {
+fn is_non_template_lean_name(path: &Path) -> bool {
+    if path.extension().and_then(|e| e.to_str()) != Some("lean") {
         return false;
     }
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -758,9 +774,15 @@ fn discover_and_parse_modules(
                 continue;
             }
             let dep_path = lean_path_from_module_name(lean_root, dep);
-            if !dep_path.is_file() {
+            let Some(dep_meta) = path_metadata_optional(&dep_path)? else {
                 bail!(
                     "missing dependency module `{dep}` imported by `{mod_name}` (expected {})",
+                    dep_path.display()
+                );
+            };
+            if !dep_meta.is_file() {
+                bail!(
+                    "dependency module path `{dep}` imported by `{mod_name}` is not a regular file ({})",
                     dep_path.display()
                 );
             }
@@ -779,9 +801,11 @@ fn collect_lean_files_rec(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         let entry = entry
             .with_context(|| format!("failed to read directory entry under {}", dir.display()))?;
         let path = entry.path();
-        if path.is_dir() {
+        let meta = fs::metadata(&path)
+            .with_context(|| format!("failed to stat Lean module path {}", path.display()))?;
+        if meta.is_dir() {
             collect_lean_files_rec(&path, out)?;
-        } else if is_non_template_lean_file(&path) {
+        } else if meta.is_file() && is_non_template_lean_name(&path) {
             out.push(path);
         }
     }
@@ -883,6 +907,7 @@ struct ModuleParseState {
     in_mutual: bool,
     seen_body_item: bool,
     pending_prefix: Vec<String>,
+    pending_attr_depth: usize,
     active_decl: Option<ActiveDecl>,
     block_comment_depth: usize,
 }
@@ -906,6 +931,7 @@ impl ModuleParseState {
             in_mutual: false,
             seen_body_item: false,
             pending_prefix: Vec::new(),
+            pending_attr_depth: 0,
             active_decl: None,
             block_comment_depth: 0,
         }
@@ -951,6 +977,9 @@ fn parse_lean_module(module_name: &str, source: &str) -> Result<ParsedLeanModule
     if st.block_comment_depth > 0 {
         bail!("unterminated block comment `/-` in module `{module_name}`");
     }
+    if st.pending_attr_depth > 0 {
+        bail!("unterminated attribute `@[` in module `{module_name}`");
+    }
     ensure_no_unconsumed_pending(&mut st, "EOF")?;
     if !st.scope_stack.is_empty() {
         bail!(
@@ -987,6 +1016,12 @@ fn process_lean_line(st: &mut ModuleParseState, line: &str) -> Result<()> {
 
     let indent = leading_indent(line);
     let col0 = indent == 0;
+    if st.pending_attr_depth > 0 {
+        handle_pending_attr_continuation(st, line, indent)?;
+        st.block_comment_depth = delta_after;
+        return Ok(());
+    }
+
     if col0 && handle_col0_header_or_import(st, trimmed) {
         st.block_comment_depth = delta_after;
         return Ok(());
@@ -999,7 +1034,7 @@ fn process_lean_line(st: &mut ModuleParseState, line: &str) -> Result<()> {
     }
 
     if is_doc_or_attr_start(trimmed) && can_start_prefix(st, indent) {
-        handle_prefix_start(st, line);
+        handle_prefix_start(st, line, trimmed);
         st.block_comment_depth = delta_after;
         return Ok(());
     }
@@ -1033,13 +1068,81 @@ fn can_start_prefix(st: &ModuleParseState, indent: usize) -> bool {
             .unwrap_or(true)
 }
 
-fn handle_prefix_start(st: &mut ModuleParseState, line: &str) {
+fn handle_prefix_start(st: &mut ModuleParseState, line: &str, trimmed: &str) {
     if st.in_mutual {
         append_to_active_or_pending(st, line);
-    } else {
-        st.flush_active_decl();
-        st.pending_prefix.push(line.to_string());
+        return;
     }
+    st.flush_active_decl();
+    st.pending_prefix.push(line.to_string());
+    if trimmed.starts_with("@[") && strip_leading_attributes(trimmed).is_none() {
+        st.pending_attr_depth = update_attr_bracket_depth(trimmed, 0);
+    }
+}
+
+fn handle_pending_attr_continuation(
+    st: &mut ModuleParseState,
+    line: &str,
+    indent: usize,
+) -> Result<()> {
+    let (new_depth, tail_opt) = split_closing_attr_line(line, st.pending_attr_depth);
+    st.pending_attr_depth = new_depth;
+    if new_depth > 0 {
+        st.pending_prefix.push(line.to_string());
+        return Ok(());
+    }
+    let tail = tail_opt.unwrap_or("").trim();
+    if tail.is_empty() {
+        st.pending_prefix.push(line.to_string());
+        return Ok(());
+    }
+    if !st.in_mutual && is_decl_start_after_attrs(tail) {
+        start_new_decl(st, line, tail, indent);
+        return Ok(());
+    }
+    if tail.starts_with("@[") {
+        st.pending_prefix.push(line.to_string());
+        if strip_leading_attributes(tail).is_none() {
+            st.pending_attr_depth = update_attr_bracket_depth(tail, 0);
+        }
+        return Ok(());
+    }
+    bail!(
+        "unexpected trailing content after multi-line attribute close in module `{}`: `{tail}`",
+        st.module_name
+    )
+}
+
+fn split_closing_attr_line(line: &str, mut depth: usize) -> (usize, Option<&str>) {
+    let bytes = line.as_bytes();
+    let mut in_string = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if in_string {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => in_string = true,
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return (0, Some(&line[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (depth, None)
 }
 
 fn start_new_decl(st: &mut ModuleParseState, line: &str, trimmed: &str, indent: usize) {
@@ -1093,10 +1196,16 @@ fn strip_comments_from_line(line: &str, depth: &mut usize, out: &mut String) {
             break;
         }
         if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'-') {
+            if *depth == 0 {
+                out.push(' ');
+            }
             *depth += 1;
             i += 2;
         } else if *depth > 0 && bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'/') {
             *depth -= 1;
+            if *depth == 0 {
+                out.push(' ');
+            }
             i += 2;
         } else if *depth == 0 {
             out.push(bytes[i] as char);
@@ -1510,10 +1619,14 @@ fn extract_doc_metadata(
 
 fn extract_decl_name(block: &str) -> Option<String> {
     let lines: Vec<&str> = block.lines().collect();
-    let header_idx = find_decl_header_index(&lines)?;
+    let (header_idx, first_slice) = find_decl_header(&lines)?;
     let mut tokens = Vec::new();
-    for line in &lines[header_idx..] {
-        let t = line.trim();
+    for (offset, line) in lines[header_idx..].iter().enumerate() {
+        let t = if offset == 0 {
+            first_slice.trim()
+        } else {
+            line.trim()
+        };
         if t.is_empty() || t.starts_with("--") {
             continue;
         }
@@ -1540,17 +1653,19 @@ fn extract_decl_name(block: &str) -> Option<String> {
     }
 }
 
-fn find_decl_header_index(lines: &[&str]) -> Option<usize> {
+fn find_decl_header<'a>(lines: &[&'a str]) -> Option<(usize, &'a str)> {
     let mut comment_depth = 0usize;
     let mut attr_depth = 0usize;
-    for (idx, line) in lines.iter().enumerate() {
+    for (idx, &line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if comment_depth > 0 {
             comment_depth = update_block_comment_depth(line, comment_depth);
             continue;
         }
         if attr_depth > 0 {
-            attr_depth = update_attr_bracket_depth(line, attr_depth);
+            if let Some(hdr) = advance_multiline_attr_header(line, &mut attr_depth) {
+                return Some((idx, hdr));
+            }
             continue;
         }
         if trimmed.is_empty() || trimmed.starts_with("--") {
@@ -1561,17 +1676,41 @@ fn find_decl_header_index(lines: &[&str]) -> Option<usize> {
             continue;
         }
         if trimmed.starts_with("@[") {
-            if let Some(after) = strip_leading_attributes(trimmed) {
-                if !after.is_empty() {
-                    return Some(idx);
-                }
-                continue;
+            if let Some(hdr) = start_attr_header_line(line, trimmed, &mut attr_depth) {
+                return Some((idx, hdr));
             }
-            attr_depth = update_attr_bracket_depth(line, 0);
             continue;
         }
-        return Some(idx);
+        return Some((idx, trimmed));
     }
+    None
+}
+
+fn advance_multiline_attr_header<'a>(line: &'a str, attr_depth: &mut usize) -> Option<&'a str> {
+    let (next_depth, tail_opt) = split_closing_attr_line(line, *attr_depth);
+    *attr_depth = next_depth;
+    if *attr_depth > 0 {
+        return None;
+    }
+    let tail = tail_opt.unwrap_or("").trim();
+    if let Some(after) = strip_leading_attributes(tail) {
+        return (!after.is_empty()).then_some(after);
+    }
+    if tail.starts_with("@[") {
+        *attr_depth = update_attr_bracket_depth(tail, 0);
+    }
+    None
+}
+
+fn start_attr_header_line<'a>(
+    line: &'a str,
+    trimmed: &'a str,
+    attr_depth: &mut usize,
+) -> Option<&'a str> {
+    if let Some(after) = strip_leading_attributes(trimmed) {
+        return (!after.is_empty()).then_some(after);
+    }
+    *attr_depth = update_attr_bracket_depth(line, 0);
     None
 }
 
@@ -1853,11 +1992,28 @@ fn is_verified_derive_helper_decl(
 }
 
 fn strip_minimal_aeneas_attributes(block: &str) -> String {
-    block
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("@[discriminant "))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut kept = Vec::new();
+    for line in block.lines() {
+        if let Some(cleaned) = strip_discriminant_attr_from_line(line) {
+            kept.push(cleaned);
+        }
+    }
+    kept.join("\n")
+}
+
+fn strip_discriminant_attr_from_line(line: &str) -> Option<String> {
+    let indent_len = leading_indent(line);
+    let trimmed = &line[indent_len..];
+    let Some(after_open) = trimmed.strip_prefix("@[discriminant ") else {
+        return Some(line.to_string());
+    };
+    let end_idx = find_matching_attr_close(after_open)?;
+    let rest = after_open[end_idx + 1..].trim_start();
+    if rest.is_empty() {
+        None
+    } else {
+        Some(format!("{}{rest}", &line[..indent_len]))
+    }
 }
 
 /// Clean a single Lean module string using the blank-line-safe, scope-preserving parser.
@@ -2636,6 +2792,52 @@ end demo
                 .unwrap_err()
                 .to_string();
         assert!(err_ind_dup.contains("ambiguous duplicate Lean declaration `pkg.a`"));
+
+        // 6. Multi-line attribute closing line trailing decl (`] def f := 2`):
+        //    duplicate FQN caught AND unique form preserved!
+        let dir6 = tempfile::tempdir().unwrap();
+        let lr6 = dir6.path().join("proofs/lean");
+        fs::create_dir_all(lr6.join("Pkg/Extraction")).unwrap();
+        fs::write(
+            lr6.join("Pkg/Extraction/Funs.lean"),
+            "namespace pkg\ndef f := 1\n@[inline\n] def f := 2\ndef g := 3\nend pkg\n",
+        )
+        .unwrap();
+        let err_ml_dup =
+            assemble_extraction_from_lean_root(&lr6, "pkg", RuntimeProfile::AeneasCore, false, &[])
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err_ml_dup.contains("ambiguous duplicate Lean declaration `pkg.f`"),
+            "expected duplicate FQN from multi-line attr closing tail, got: {err_ml_dup}"
+        );
+
+        fs::write(
+            lr6.join("Pkg/Extraction/Funs.lean"),
+            "namespace pkg\n@[inline,\n  reducible] def only_ml := 2\ndef g := 3\nend pkg\n",
+        )
+        .unwrap();
+        let (asm6, diags6) =
+            assemble_extraction_from_lean_root(&lr6, "pkg", RuntimeProfile::AeneasCore, false, &[])
+                .unwrap();
+        assert!(diags6.is_empty());
+        let fqns6: Vec<&str> = asm6
+            .declarations
+            .iter()
+            .map(|d| d.lean_fqn.as_str())
+            .collect();
+        assert!(fqns6.contains(&"pkg.only_ml"), "got {fqns6:?}");
+        assert!(fqns6.contains(&"pkg.g"), "got {fqns6:?}");
+
+        // 7. Minimal prelude inline `@[discriminant isize] inductive Verdict where` strips ONLY
+        //    the attribute prefix and preserves the declaration header!
+        let inline_disc = "namespace demo\n@[discriminant isize] inductive Verdict where\n| Pass : Verdict\nend demo\n";
+        let cleaned_inline = clean_extracted_module(inline_disc, "demo", true, &[]);
+        assert!(
+            cleaned_inline.contains("inductive Verdict where"),
+            "inline discriminant stripping must preserve declaration header: {cleaned_inline}"
+        );
+        assert!(!cleaned_inline.contains("@[discriminant"));
     }
 
     #[test]
@@ -2757,6 +2959,59 @@ end demo
             err_cyc.contains("cyclic Lean module dependency detected"),
             "expected cycle error, got: {err_cyc}"
         );
+
+        // 6. Block comment between `axiom` and identifier (`axiom/-注释-/ext : Nat`) in
+        //    FunsExternal_Template.lean coexisting with valid Funs.lean -> Fail-Closed!
+        let dir6 = tempfile::tempdir().unwrap();
+        let lr6 = dir6.path().join("proofs/lean");
+        fs::create_dir_all(lr6.join("Pkg/Extraction")).unwrap();
+        fs::write(
+            lr6.join("Pkg/Extraction/Funs.lean"),
+            "namespace pkg\ndef ok_fn := 1\nend pkg\n",
+        )
+        .unwrap();
+        fs::write(
+            lr6.join("Pkg/Extraction/FunsExternal_Template.lean"),
+            "module\naxiom/-注释-/ext : Nat\n",
+        )
+        .unwrap();
+        let (_asm6, diags6) =
+            assemble_extraction_from_lean_root(&lr6, "pkg", RuntimeProfile::AeneasCore, false, &[])
+                .unwrap();
+        assert_eq!(diags6.len(), 1);
+        assert_eq!(
+            diags6[0].category,
+            crate::diagnostics::RootCauseCategory::MissingExternalDef
+        );
+        assert_eq!(diags6[0].symbol.as_deref(), Some("ext"));
+
+        // 7. Inaccessible package dir metadata (`chmod 000` on Pkg so `Pkg/Extraction` stat returns EACCES) -> Err!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir7 = tempfile::tempdir().unwrap();
+            let lr7 = dir7.path().join("proofs/lean");
+            let pkg_dir = lr7.join("Pkg");
+            fs::create_dir_all(pkg_dir.join("Extraction")).unwrap();
+            fs::write(
+                pkg_dir.join("Extraction/Funs.lean"),
+                "namespace pkg\ndef ok_fn := 1\nend pkg\n",
+            )
+            .unwrap();
+            fs::set_permissions(&pkg_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let res = assemble_extraction_from_lean_root(
+                &lr7,
+                "pkg",
+                RuntimeProfile::AeneasCore,
+                false,
+                &[],
+            );
+            let _ = fs::set_permissions(&pkg_dir, fs::Permissions::from_mode(0o755));
+            assert!(
+                res.is_err(),
+                "EACCES on Pkg/Extraction metadata must propagate as Err instead of being swallowed"
+            );
+        }
     }
 
     #[test]

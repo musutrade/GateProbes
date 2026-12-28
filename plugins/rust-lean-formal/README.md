@@ -92,7 +92,9 @@ gateprobes-rust-lean verify \
   `Challenge.lean`-only isolated `GATE_TYPE_CONSTS` parsing. Hardens
   `baseline_approved` so baseline-registered functions always require direct
   elaborated type constant binding (never relaxing to `transitive_llbc_call`
-  when extra theorems are appended).
+  when extra theorems are appended). Known `syn` normalization limitation:
+  `const` generic arguments and array lengths (`[T; N]`) normalize to `_`
+  (any resulting key collision fails closed at `syn` scan time).
 
 ## Trust boundaries & anti-downgrade policy
 
