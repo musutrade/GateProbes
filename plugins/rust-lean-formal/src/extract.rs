@@ -1219,32 +1219,41 @@ fn strip_comments_only(src: &str) -> String {
     out
 }
 
+fn flush_comment_span(line: &str, span_start: &mut Option<usize>, end: usize, out: &mut String) {
+    if let Some(start) = span_start.take() {
+        out.push_str(&line[start..end]);
+    }
+}
+
 fn strip_comments_from_line(line: &str, depth: &mut usize, out: &mut String) {
     let bytes = line.as_bytes();
     let mut i = 0;
+    let mut span_start = (*depth == 0).then_some(0);
     while i < bytes.len() {
-        if *depth == 0 && bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            break;
+        let pair = (bytes[i], bytes.get(i + 1).copied());
+        if *depth == 0 && pair == (b'-', Some(b'-')) {
+            flush_comment_span(line, &mut span_start, i, out);
+            return;
         }
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'-') {
+        if pair == (b'/', Some(b'-')) {
             if *depth == 0 {
+                flush_comment_span(line, &mut span_start, i, out);
                 out.push(' ');
             }
             *depth += 1;
             i += 2;
-        } else if *depth > 0 && bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'/') {
+        } else if *depth > 0 && pair == (b'-', Some(b'/')) {
             *depth -= 1;
             if *depth == 0 {
                 out.push(' ');
+                span_start = Some(i + 2);
             }
             i += 2;
-        } else if *depth == 0 {
-            out.push(bytes[i] as char);
-            i += 1;
         } else {
             i += 1;
         }
     }
+    flush_comment_span(line, &mut span_start, bytes.len(), out);
 }
 
 fn append_comment_continuation(st: &mut ModuleParseState, line: &str) {
@@ -1637,9 +1646,8 @@ fn extract_doc_metadata(
 
 fn extract_decl_name(block: &str) -> Option<String> {
     let lines: Vec<&str> = block.lines().collect();
-    let (header_idx, first_slice) = find_decl_header(&lines)?;
+    let (header_idx, first_slice, mut comment_depth) = find_decl_header(&lines)?;
     let mut tokens = Vec::new();
-    let mut comment_depth = 0usize;
     for (offset, line) in lines[header_idx..].iter().enumerate() {
         let cleaned = if offset == 0 {
             first_slice.clone()
@@ -1677,7 +1685,7 @@ fn extract_decl_name(block: &str) -> Option<String> {
 
 fn is_unnamed_allowed_decl(block: &str) -> bool {
     let lines: Vec<&str> = block.lines().collect();
-    let Some((_, header)) = find_decl_header(&lines) else {
+    let Some((_, header, _)) = find_decl_header(&lines) else {
         return false;
     };
     let rest =
@@ -1689,14 +1697,14 @@ fn is_unnamed_allowed_decl(block: &str) -> bool {
         || rest.starts_with("instance:")
 }
 
-fn find_decl_header(lines: &[&str]) -> Option<(usize, String)> {
+fn find_decl_header(lines: &[&str]) -> Option<(usize, String, usize)> {
     let mut comment_depth = 0usize;
     let mut attr_depth = 0usize;
     for (idx, &line) in lines.iter().enumerate() {
         if comment_depth > 0 {
             if let Some(hdr) = strip_header_after_comment(line, &mut comment_depth, &mut attr_depth)
             {
-                return Some((idx, hdr));
+                return Some((idx, hdr, comment_depth));
             }
             continue;
         }
@@ -1704,7 +1712,7 @@ fn find_decl_header(lines: &[&str]) -> Option<(usize, String)> {
             if let Some(hdr) =
                 advance_multiline_attr_header(line, &mut attr_depth, &mut comment_depth)
             {
-                return Some((idx, hdr));
+                return Some((idx, hdr, comment_depth));
             }
             continue;
         }
@@ -1715,13 +1723,13 @@ fn find_decl_header(lines: &[&str]) -> Option<(usize, String)> {
         if trimmed.starts_with("@[") {
             if let Some(hdr) = parse_attr_header_tail(trimmed, &mut attr_depth, &mut comment_depth)
             {
-                return Some((idx, hdr));
+                return Some((idx, hdr, comment_depth));
             }
             continue;
         }
         if let Some(hdr) = strip_header_after_comment(trimmed, &mut comment_depth, &mut attr_depth)
         {
-            return Some((idx, hdr));
+            return Some((idx, hdr, comment_depth));
         }
     }
     None
@@ -1739,7 +1747,12 @@ fn strip_header_after_comment(
         return None;
     }
     if trimmed.starts_with("@[") {
-        return parse_attr_header_tail(trimmed, attr_depth, comment_depth);
+        let (rest, open_depth) = peel_complete_attributes(trimmed);
+        if let Some(d) = open_depth {
+            *attr_depth = d;
+            return None;
+        }
+        return (!rest.is_empty()).then(|| rest.to_string());
     }
     Some(trimmed.to_string())
 }
@@ -3062,6 +3075,117 @@ end demo
             .collect();
         assert!(fqns10_sl.contains(&"pkg.f"), "got {fqns10_sl:?}");
         assert!(fqns10_sl.contains(&"pkg.h"), "got {fqns10_sl:?}");
+
+        // 11. Multi-line block comment starting on the declaration keyword line MUST carry over
+        //     `comment_depth` into `extract_decl_name` (never mistaking comment text `continued`
+        //     for the decl name!): duplicate `pkg.f` rejected both unfiltered and with
+        //     `only_defs=["f"]`, and unique `pkg.h` registered accurately!
+        let dir11 = tempfile::tempdir().unwrap();
+        let lr11 = dir11.path().join("proofs/lean");
+        fs::create_dir_all(lr11.join("Pkg/Extraction")).unwrap();
+
+        fs::write(
+            lr11.join("Pkg/Extraction/Funs.lean"),
+            "namespace pkg\ndef f := 1\n@[inline] def /- note\n  continued -/\n  f := 2\nend pkg\n",
+        )
+        .unwrap();
+        let err_kw_cmt_unfiltered = assemble_extraction_from_lean_root(
+            &lr11,
+            "pkg",
+            RuntimeProfile::AeneasCore,
+            false,
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_kw_cmt_unfiltered.contains("ambiguous duplicate Lean declaration `pkg.f`"),
+            "expected duplicate pkg.f with multi-line comment on keyword line (unfiltered), got: {err_kw_cmt_unfiltered}"
+        );
+        let err_kw_cmt_filtered = assemble_extraction_from_lean_root(
+            &lr11,
+            "pkg",
+            RuntimeProfile::AeneasCore,
+            false,
+            &["f".to_string()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_kw_cmt_filtered.contains("ambiguous duplicate Lean declaration `pkg.f`"),
+            "expected duplicate pkg.f with multi-line comment on keyword line (only_defs=[\"f\"]), got: {err_kw_cmt_filtered}"
+        );
+
+        fs::write(
+            lr11.join("Pkg/Extraction/Funs.lean"),
+            "namespace pkg\ndef f := 1\n@[inline] def /- note\n  continued -/\n  h := 2\nend pkg\n",
+        )
+        .unwrap();
+        let (asm11_ok, diags11_ok) = assemble_extraction_from_lean_root(
+            &lr11,
+            "pkg",
+            RuntimeProfile::AeneasCore,
+            false,
+            &["h".to_string()],
+        )
+        .unwrap();
+        assert!(diags11_ok.is_empty());
+        let fqns11_ok: Vec<&str> = asm11_ok
+            .declarations
+            .iter()
+            .map(|d| d.lean_fqn.as_str())
+            .collect();
+        assert_eq!(fqns11_ok, vec!["pkg.h"]);
+
+        // 12. UTF-8 non-ASCII Lean identifiers (`def café := 1`, with and without comments) MUST
+        //     be preserved intact by `strip_comments_from_line` (`&str` slicing, no byte-to-char
+        //     corruption): exact FQN `pkg.café`, accurate `only_defs=["g", "café"]`, and duplicate
+        //     `pkg.café` rejected!
+        let dir12 = tempfile::tempdir().unwrap();
+        let lr12 = dir12.path().join("proofs/lean");
+        fs::create_dir_all(lr12.join("Pkg/Extraction")).unwrap();
+
+        fs::write(
+            lr12.join("Pkg/Extraction/Funs.lean"),
+            "namespace pkg\ndef g := 0\ndef /- 注释 -/ café := 1\nend pkg\n",
+        )
+        .unwrap();
+        let (asm12_ok, diags12_ok) = assemble_extraction_from_lean_root(
+            &lr12,
+            "pkg",
+            RuntimeProfile::AeneasCore,
+            false,
+            &["g".to_string(), "café".to_string()],
+        )
+        .unwrap();
+        assert!(diags12_ok.is_empty());
+        let fqns12_ok: Vec<&str> = asm12_ok
+            .declarations
+            .iter()
+            .map(|d| d.lean_fqn.as_str())
+            .collect();
+        assert!(fqns12_ok.contains(&"pkg.g"), "got {fqns12_ok:?}");
+        assert!(fqns12_ok.contains(&"pkg.café"), "got {fqns12_ok:?}");
+        assert_eq!(fqns12_ok.len(), 2);
+
+        fs::write(
+            lr12.join("Pkg/Extraction/Funs.lean"),
+            "namespace pkg\ndef café := 1\n@[inline] def /- 注释 -/ café := 2\nend pkg\n",
+        )
+        .unwrap();
+        let err_utf8_dup = assemble_extraction_from_lean_root(
+            &lr12,
+            "pkg",
+            RuntimeProfile::AeneasCore,
+            false,
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_utf8_dup.contains("ambiguous duplicate Lean declaration `pkg.café`"),
+            "expected duplicate UTF-8 FQN pkg.café rejection, got: {err_utf8_dup}"
+        );
     }
 
     #[test]
