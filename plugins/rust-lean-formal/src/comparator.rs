@@ -186,11 +186,12 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         timeout_secs: input.contract.lean_timeout_secs,
     };
 
-    let (build_ok, build_out) =
+    let build =
         compile_and_export_in_sandbox(&sandbox, lean, &leanexport, judge_dir, input.contract)?;
-    if !build_ok {
+    if !build.build_ok {
         return Ok(evaluate_comparator_output_with_build(
-            build_out,
+            build.output,
+            &build.challenge_output,
             false,
             input.contract,
             input.mode,
@@ -215,16 +216,23 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         &input.toolchain.env,
         input.contract.lean_timeout_secs,
     )?;
-    let merged = merge_command_outputs(build_out, cmp_out);
+    let merged = merge_command_outputs(build.output, cmp_out);
 
     Ok(evaluate_comparator_output_with_build(
         merged,
+        &build.challenge_output,
         true,
         input.contract,
         input.mode,
         input.runtime_profile,
         model_lean_sha256,
     ))
+}
+
+struct SandboxBuildOutput {
+    build_ok: bool,
+    output: CommandOutput,
+    challenge_output: String,
 }
 
 fn resolve_readonly_runtime_mount<'a>(
@@ -255,9 +263,10 @@ fn compile_and_export_in_sandbox(
     leanexport: &Path,
     judge_dir: &Path,
     contract: &ResolvedContract,
-) -> Result<(bool, CommandOutput)> {
+) -> Result<SandboxBuildOutput> {
     let mut combined_stdout = String::new();
     let mut combined_stderr = String::new();
+    let mut challenge_output = String::new();
 
     for (src, olean) in [
         ("Model.lean", "/tmp/gp-work/out/Model.olean"),
@@ -272,17 +281,23 @@ fn compile_and_export_in_sandbox(
             src.to_string(),
         ];
         let out = run_in_readonly_runtime_sandbox(sandbox, lean, &args, None)?;
+        // Strictly isolate `GATE_TYPE_CONSTS` extraction to the controlled `Challenge.lean`
+        // elaboration step so `Solution.lean` or comparator logs can NEVER forge/overwrite it.
+        if src == "Challenge.lean" {
+            challenge_output = out.combined();
+        }
         append_output(&mut combined_stdout, &mut combined_stderr, &out);
         if out.timed_out || out.exit_code != 0 {
-            return Ok((
-                false,
-                CommandOutput {
+            return Ok(SandboxBuildOutput {
+                build_ok: false,
+                output: CommandOutput {
                     exit_code: out.exit_code,
                     stdout: combined_stdout,
                     stderr: combined_stderr,
                     timed_out: out.timed_out,
                 },
-            ));
+                challenge_output,
+            });
         }
     }
 
@@ -296,15 +311,16 @@ fn compile_and_export_in_sandbox(
         let out = run_in_readonly_runtime_sandbox(sandbox, leanexport, &args, None)?;
         if out.timed_out || out.exit_code != 0 {
             append_output(&mut combined_stdout, &mut combined_stderr, &out);
-            return Ok((
-                false,
-                CommandOutput {
+            return Ok(SandboxBuildOutput {
+                build_ok: false,
+                output: CommandOutput {
                     exit_code: out.exit_code,
                     stdout: combined_stdout,
                     stderr: combined_stderr,
                     timed_out: out.timed_out,
                 },
-            ));
+                challenge_output,
+            });
         }
         fs::write(judge_dir.join(dest_file), out.stdout.as_bytes())?;
         if !out.stderr.trim().is_empty() {
@@ -312,15 +328,16 @@ fn compile_and_export_in_sandbox(
         }
     }
 
-    Ok((
-        true,
-        CommandOutput {
+    Ok(SandboxBuildOutput {
+        build_ok: true,
+        output: CommandOutput {
             exit_code: 0,
             stdout: combined_stdout,
             stderr: combined_stderr,
             timed_out: false,
         },
-    ))
+        challenge_output,
+    })
 }
 
 fn build_export_targets(contract: &ResolvedContract) -> Vec<String> {
@@ -542,6 +559,25 @@ fn evaluate_comparator_output(
     runtime_profile: RuntimeProfile,
     model_lean_sha256: String,
 ) -> ComparatorOutcome {
+    evaluate_comparator_output_with_challenge(
+        out,
+        "",
+        contract,
+        mode,
+        runtime_profile,
+        model_lean_sha256,
+    )
+}
+
+#[cfg(test)]
+fn evaluate_comparator_output_with_challenge(
+    out: CommandOutput,
+    challenge_output: &str,
+    contract: &ResolvedContract,
+    mode: VerificationMode,
+    runtime_profile: RuntimeProfile,
+    model_lean_sha256: String,
+) -> ComparatorOutcome {
     let combined = out.combined();
     let inferred_build_ok = combined.contains("Running Lean default kernel on solution")
         || combined.contains("Running nanoda kernel on solution")
@@ -552,6 +588,7 @@ fn evaluate_comparator_output(
         || combined.contains("not found in environment");
     evaluate_comparator_output_with_build(
         out,
+        challenge_output,
         inferred_build_ok,
         contract,
         mode,
@@ -562,6 +599,7 @@ fn evaluate_comparator_output(
 
 fn evaluate_comparator_output_with_build(
     out: CommandOutput,
+    challenge_output: &str,
     lean_build_passed: bool,
     contract: &ResolvedContract,
     mode: VerificationMode,
@@ -590,7 +628,13 @@ fn evaluate_comparator_output_with_build(
 
     let mut errors = collect_comparator_errors(&out, &combined, lean_ok, nanoda_ok, solution_okay);
     let printed_axioms = parse_printed_axioms(&combined);
-    let elaborated_type_constants = parse_gate_type_constants(&combined);
+    let elaborated_type_constants = match parse_gate_type_constants(challenge_output) {
+        Ok(map) => map,
+        Err(err) => {
+            errors.push(err.to_string());
+            BTreeMap::new()
+        }
+    };
     let all_accepted = errors.is_empty();
 
     let mut theorems = Vec::new();
@@ -643,13 +687,21 @@ fn evaluate_comparator_output_with_build(
     }
 }
 
-/// Parse `GATE_TYPE_CONSTS <theorem> [c1, c2, ...]` info lines emitted during Challenge elaboration.
-pub fn parse_gate_type_constants(output: &str) -> BTreeMap<String, BTreeSet<String>> {
+/// Parse `GATE_TYPE_CONSTS <theorem> [c1, c2, ...]` info lines emitted ONLY during controlled
+/// `Challenge.lean` elaboration. Rejects duplicate theorem keys fail-closed and ignores any
+/// non-Challenge output (since callers pass only the isolated `Challenge.lean` compile log).
+pub fn parse_gate_type_constants(
+    challenge_output: &str,
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let mut map = BTreeMap::new();
-    for line in output.lines() {
+    for line in challenge_output.lines() {
         let Some(pos) = line.find("GATE_TYPE_CONSTS ") else {
             continue;
         };
+        let prefix = &line[..pos];
+        if !prefix.trim().is_empty() && !prefix.contains("Challenge.lean:") {
+            continue;
+        }
         let rest = &line[pos + "GATE_TYPE_CONSTS ".len()..];
         let Some((name_part, bracket_part)) = rest.split_once(" [") else {
             continue;
@@ -667,9 +719,14 @@ pub fn parse_gate_type_constants(output: &str) -> BTreeMap<String, BTreeSet<Stri
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
+        if map.contains_key(theorem) {
+            bail!(
+                "duplicate `GATE_TYPE_CONSTS` entry for theorem `{theorem}` in Challenge elaboration output"
+            );
+        }
         map.insert(theorem.to_string(), consts);
     }
-    map
+    Ok(map)
 }
 
 fn collect_comparator_errors(
@@ -772,8 +829,106 @@ mod tests {
 
         let parsed = parse_gate_type_constants(
             "info: Challenge.lean:9:0: GATE_TYPE_CONSTS t_ok [UInt32, Eq, demo_crate.id]\n",
-        );
+        )
+        .unwrap();
         assert!(parsed["t_ok"].contains("demo_crate.id"));
+    }
+
+    #[test]
+    fn isolates_gate_type_consts_to_challenge_and_rejects_duplicate_challenge_keys() {
+        let contract = ResolvedContract {
+            contract_path: PathBuf::from("formal-contract.toml"),
+            base_dir: PathBuf::from("."),
+            contract_sha256: "abc".into(),
+            mode: VerificationMode::Critical,
+            manifest: PathBuf::from("Cargo.toml"),
+            manifest_rel: "Cargo.toml".into(),
+            package: None,
+            include_namespaces: None,
+            charon_args: None,
+            aeneas_args: None,
+            prelude: None,
+            helpers: Vec::new(),
+            specs: Vec::new(),
+            keep_trait_impls: false,
+            extract_defs: Vec::new(),
+            hax_timeout_secs: 60,
+            lean_timeout_secs: 60,
+            runtime: crate::runtime::ResolvedRuntimeConfig::default(),
+            allowed_axioms: BTreeSet::new(),
+            coverage: CoverageConfig::default(),
+            theorems: vec![TheoremChallenge {
+                name: "t_ok".into(),
+                open_namespaces: vec!["demo".into()],
+                statement: "theorem t_ok : True".into(),
+            }],
+            obligations: BTreeMap::new(),
+            waivers: BTreeMap::new(),
+        };
+
+        // Mixed logs: Solution tries to spoof GATE_TYPE_CONSTS for `t_ok`, while Challenge emitted real consts.
+        let challenge_log =
+            "info: Challenge.lean:12:0: GATE_TYPE_CONSTS t_ok [demo.real_target, Eq]\n";
+        let merged_with_forged_solution = CommandOutput {
+            exit_code: 0,
+            stdout: concat!(
+                "info: Challenge.lean:12:0: GATE_TYPE_CONSTS t_ok [demo.real_target, Eq]\n",
+                "info: Solution.lean:4:0: GATE_TYPE_CONSTS t_ok [demo.forged_target, demo.extra]\n",
+                "Running nanoda kernel on solution\n",
+                "nanoda kernel accepts the solution\n",
+                "Running Lean default kernel on solution\n",
+                "Lean default kernel accepts the solution\n",
+                "Your solution is okay!\n",
+            )
+            .to_string(),
+            stderr: String::new(),
+            timed_out: false,
+        };
+        let outcome = evaluate_comparator_output_with_challenge(
+            merged_with_forged_solution,
+            challenge_log,
+            &contract,
+            VerificationMode::Critical,
+            RuntimeProfile::AeneasCore,
+            "msha".into(),
+        );
+        assert!(outcome.report.errors.is_empty());
+        assert!(outcome.elaborated_type_constants["t_ok"].contains("demo.real_target"));
+        assert!(!outcome.elaborated_type_constants["t_ok"].contains("demo.forged_target"));
+
+        // Even if someone feeds a Solution.lean line directly into parse_gate_type_constants, it is ignored
+        let direct = parse_gate_type_constants(
+            "info: Challenge.lean:12:0: GATE_TYPE_CONSTS t_ok [demo.real_target]\ninfo: Solution.lean:4:0: GATE_TYPE_CONSTS t_ok [demo.forged_target]\n",
+        )
+        .unwrap();
+        assert!(direct["t_ok"].contains("demo.real_target"));
+        assert!(!direct["t_ok"].contains("demo.forged_target"));
+
+        // Duplicate key within Challenge output itself -> Fail-Closed Err
+        let dup_challenge = concat!(
+            "info: Challenge.lean:12:0: GATE_TYPE_CONSTS t_ok [demo.first]\n",
+            "info: Challenge.lean:15:0: GATE_TYPE_CONSTS t_ok [demo.second]\n",
+        );
+        assert!(parse_gate_type_constants(dup_challenge)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate `GATE_TYPE_CONSTS`"));
+
+        let dup_outcome = evaluate_comparator_output_with_challenge(
+            CommandOutput {
+                exit_code: 0,
+                stdout: "Running nanoda kernel on solution\nnanoda kernel accepts the solution\nRunning Lean default kernel on solution\nLean default kernel accepts the solution\nYour solution is okay!\n".into(),
+                stderr: String::new(),
+                timed_out: false,
+            },
+            dup_challenge,
+            &contract,
+            VerificationMode::Critical,
+            RuntimeProfile::AeneasCore,
+            "msha".into(),
+        );
+        assert!(!dup_outcome.report.errors.is_empty());
+        assert!(dup_outcome.theorems.iter().all(|t| !t.verified));
     }
 
     #[test]

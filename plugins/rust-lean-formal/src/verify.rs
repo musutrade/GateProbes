@@ -727,7 +727,7 @@ fn run_coverage_phase(
         isolated_crate_dir,
         crate_ns,
         &syn_scan.all_fns,
-        &syn_scan.derive_spans,
+        &syn_scan.derive_sites,
     ) {
         Ok(res) => res,
         Err(err) => {
@@ -737,14 +737,21 @@ fn run_coverage_phase(
         }
     };
     let lean_const_by_function =
-        build_lean_const_map(&llbc.functions, &syn_scan.all_fns, extracted_decls);
+        match build_lean_const_map(&llbc.functions, &syn_scan.all_fns, extracted_decls) {
+            Ok(map) => map,
+            Err(err) => {
+                return Some(failed_coverage_report(format!(
+                    "Lean constant alignment failed: {err}"
+                )));
+            }
+        };
     Some(evaluate_obligation_coverage(&CoverageEvalInput {
         contract,
         baseline_contract,
         syn_fns: &syn_scan.filtered_fns,
         llbc_fns: &llbc.functions,
         llbc_path: Some(&llbc.llbc_path),
-        skipped_derived_helper_impls: llbc.skipped_derived_helper_impls,
+        skipped_derived_helper_impls: &llbc.skipped_derived_helper_impls,
         lean_const_by_function: &lean_const_by_function,
         proved_theorems,
         elaborated_type_constants,
@@ -759,6 +766,7 @@ fn failed_coverage_report(error: String) -> CoverageReport {
         llbc_path: None,
         summary: Default::default(),
         functions: Vec::new(),
+        skipped_derived_helper_impls: Vec::new(),
         pending_obligations: Vec::new(),
         errors: vec![error],
     }

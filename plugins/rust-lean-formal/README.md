@@ -68,24 +68,31 @@ gateprobes-rust-lean verify \
 - **Dependency-ordered multi-module assembly**: Replaces blind first-`Extraction/`
   selection and blank-line block splitting with a structural Lean module parser
   and topological dependency assembler across `Types.lean`, `Funs.lean`,
-  `FunsExternal.lean`, `Assumptions/*.lean`, and multi-module outputs. Preserves
-  real `import`, `open`, `set_option`, `noncomputable section`, `namespace`
-  scopes, and internal blank lines inside declarations. Fails closed at
-  `stages.assemble` on multiple candidate `Extraction/` directories, missing
-  imported modules, cyclic module dependencies, ambiguous duplicate FQNs, or
-  any unproved `axiom`/`opaque`/`sorry`/`admit` stub in `FunsExternal*` /
-  `TypesExternal*` / `Assumptions/*`.
+  `FunsExternal.lean`, `Assumptions/**/*.lean`, and multi-module outputs.
+  Preserves real `import`, `open`, `set_option`, `noncomputable section`,
+  `namespace` scopes, inline `@[...]`/indented declarations, and internal blank
+  lines inside declarations. Fails closed at `stages.assemble` on multiple
+  candidate `Extraction/` directories, missing imported modules, cyclic module
+  dependencies, ambiguous duplicate FQNs, unconsumed dangling attributes/content,
+  filesystem read failures, or any single-/multi-line unproved
+  `axiom`/`opaque`/`sorry`/`admit` stub anywhere under `Extraction/**/*.lean`
+  (including nested `*_Template.lean`) or `Assumptions/**/*.lean`.
 - **Business trait impl vs derive separation & 3-way alignment**: Scans both
-  inherent `impl`s and explicit business `trait impl`s (`crate::mod::<Self as Trait>::method`)
-  in `syn` and Charon `.llbc` without blind `Impl::Trait` or `impl_def`/`*.Insts.*`
-  skipping. Excludes only compiler-generated closure impls and `#[derive(...)]`
-  helper impls (verified against `syn` `#[derive(...)]` spans, reported in
-  `coverage.summary.skipped_derived_helper_impls`). Aligns every business trait
-  impl 1-to-1 across `syn`, `.llbc`, and exact Lean elaborated type constants
-  (`*.Insts.<Trait>.<method>`, stored in `coverage.functions[].lean_const`) so
-  same-name methods across types or traits never collide. Hardens
-  `baseline_approved` so baseline registration alone (or mere call reachability)
-  cannot bypass direct elaborated type constant binding.
+  inherent `impl`s and explicit business `trait impl`s (`crate::mod::<Self as Trait>::method`,
+  preserving qualified `Self` paths, generics, and non-path types such as `&T`,
+  and rejecting duplicate normalized `syn` keys) in `syn` and Charon `.llbc`
+  without blind `Impl::Trait` or prefix-based `*.Insts.*` skipping. Excludes
+  only compiler-generated closure impls and `#[derive(...)]` helper impls
+  verified by exact `(file, span, target_type, derived_traits)` provenance
+  (reported in both `coverage.summary.skipped_derived_helper_impls` and the
+  itemized `coverage.skipped_derived_helper_impls` array). Aligns every business
+  trait impl 1-to-1 across `syn`, `.llbc`, and exact Lean elaborated type
+  constants (`*.Insts.<Trait>.<method>`, stored in `coverage.functions[].lean_const`)
+  with mandatory Rust doc identity verification, reverse uniqueness, and
+  `Challenge.lean`-only isolated `GATE_TYPE_CONSTS` parsing. Hardens
+  `baseline_approved` so baseline-registered functions always require direct
+  elaborated type constant binding (never relaxing to `transitive_llbc_call`
+  when extra theorems are appended).
 
 ## Trust boundaries & anti-downgrade policy
 

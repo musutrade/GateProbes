@@ -2025,6 +2025,18 @@ theorems = ["eval_b_exact"]
             .unwrap()
             >= 4
     );
+    let skipped_list = pos_rep["coverage"]["skipped_derived_helper_impls"]
+        .as_array()
+        .expect("itemized skipped_derived_helper_impls array");
+    assert_eq!(
+        skipped_list.len() as u64,
+        pos_rep["coverage"]["summary"]["skipped_derived_helper_impls"]
+            .as_u64()
+            .unwrap()
+    );
+    assert!(skipped_list
+        .iter()
+        .all(|item| item["reason"] == "derive_macro" && item["trait_path"].is_string()));
 
     // 2. Missing trait impl obligation -> REJECT (unmapped_functions = 1)
     let miss_dir = tempdir().unwrap();
@@ -2097,9 +2109,15 @@ theorems = ["eval_b_exact"]
     assert_eq!(cfg_rep["passed"], false);
     assert_eq!(cfg_rep["summary"]["unextracted_functions"], 1);
 
-    // 5. Business logic moved to excluded file -> REJECT (llbc_only + unmapped)
+    // 5. Real business logic (`PolicyB as Evaluator`) moved into an `exclude_paths` file -> REJECT (llbc_only + unmapped)
     let moved_dir = tempdir().unwrap();
-    let moved_rs = format!("pub mod moved;\n{base_rs}");
+    let moved_rs = format!(
+        "pub mod moved;\n{}",
+        base_rs.replace(
+            "fn evaluate(&self, x: u32) -> u32 { if x <= self.cap { x } else { self.cap } }",
+            "fn evaluate(&self, x: u32) -> u32 { moved::cap_eval(self.cap, x) }",
+        )
+    );
     let moved_contract = base_contract.replace(
         "visibility = \"all\"",
         "visibility = \"all\"\nexclude_paths = [\"src/moved.rs\"]",
@@ -2107,7 +2125,7 @@ theorems = ["eval_b_exact"]
     setup(moved_dir.path(), &moved_rs, &moved_contract);
     fs::write(
         moved_dir.path().join("src/moved.rs"),
-        "pub fn sneaked(x: u32) -> u32 { x }\n",
+        "pub fn cap_eval(cap: u32, x: u32) -> u32 { if x <= cap { x } else { cap } }\n",
     )
     .unwrap();
     let moved_out = Command::new(bin_path())

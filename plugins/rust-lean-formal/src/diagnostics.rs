@@ -1,7 +1,8 @@
 use crate::process::CommandOutput;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -304,7 +305,8 @@ pub fn parse_aeneas_source_span(line: &str) -> Option<SourceSpan> {
 }
 
 fn parse_line_range(file: &str, range: &str) -> Option<SourceSpan> {
-    let (start_s, end_s) = range.split_once('-')?;
+    let range_tok = range.split_whitespace().next()?;
+    let (start_s, end_s) = range_tok.split_once('-')?;
     let (line, col) = parse_line_col(start_s)?;
     let (end_line, end_col) = parse_line_col(end_s)?;
     Some(SourceSpan {
@@ -642,67 +644,88 @@ pub fn detect_forbidden_lean_constructs(
     stage: DiagnosticStage,
 ) -> Vec<StructuredDiagnostic> {
     let stripped = strip_lean_comments_and_strings_preserving_lines(source);
+    let attr_stripped = strip_lean_attributes_preserving_lines(&stripped);
     let mut diags = Vec::new();
-    for (idx, line) in stripped.lines().enumerate() {
-        for kw in [
-            "sorry",
-            "sorryAx",
-            "admit",
-            "axiom",
-            "opaque",
-            "native_decide",
-        ] {
-            if line_has_forbidden_keyword(line, kw) {
-                diags.push(StructuredDiagnostic {
-                    stage,
-                    category: RootCauseCategory::ForbiddenConstruct,
-                    message: format!(
-                        "forbidden Lean construct `{kw}` found in `{file_label}` at line {}",
-                        idx + 1
-                    ),
-                    span: Some(SourceSpan {
-                        file: file_label.to_string(),
-                        line: Some(idx + 1),
-                        col: None,
-                        end_line: None,
-                        end_col: None,
-                    }),
-                    exit_code: None,
-                    symbol: Some(kw.to_string()),
-                });
+    for (idx, (raw_line, decl_line)) in stripped.lines().zip(attr_stripped.lines()).enumerate() {
+        for kw in ["sorry", "sorryAx", "admit", "native_decide"] {
+            if line_has_word_construct(raw_line, kw) {
+                diags.push(forbidden_diag(file_label, idx + 1, stage, kw));
+            }
+        }
+        for kw in ["axiom", "opaque"] {
+            if line_has_decl_construct(decl_line, kw) {
+                diags.push(forbidden_diag(file_label, idx + 1, stage, kw));
             }
         }
     }
     diags
 }
 
-fn line_has_forbidden_keyword(line: &str, kw: &str) -> bool {
+fn forbidden_diag(
+    file_label: &str,
+    line_num: usize,
+    stage: DiagnosticStage,
+    kw: &str,
+) -> StructuredDiagnostic {
+    StructuredDiagnostic {
+        stage,
+        category: RootCauseCategory::ForbiddenConstruct,
+        message: format!(
+            "forbidden Lean construct `{kw}` found in `{file_label}` at line {line_num}"
+        ),
+        span: Some(SourceSpan {
+            file: file_label.to_string(),
+            line: Some(line_num),
+            col: None,
+            end_line: None,
+            end_col: None,
+        }),
+        exit_code: None,
+        symbol: Some(kw.to_string()),
+    }
+}
+
+fn line_has_word_construct(line: &str, kw: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty() && !trimmed.starts_with("#print axioms") && contains_lean_word(trimmed, kw)
+}
+
+fn line_has_decl_construct(line: &str, kw: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with("#print axioms") {
         return false;
     }
-    if matches!(kw, "axiom" | "opaque") {
-        return has_decl_keyword(trimmed, kw);
+    has_decl_keyword(trimmed, kw)
+}
+
+fn strip_decl_modifiers_loop(mut rest: &str) -> &str {
+    loop {
+        let mut changed = false;
+        for modifier in [
+            "private ",
+            "protected ",
+            "noncomputable ",
+            "unsafe ",
+            "partial ",
+            "public ",
+            "meta ",
+            "local ",
+            "scoped ",
+        ] {
+            if let Some(after) = rest.strip_prefix(modifier) {
+                rest = after.trim_start();
+                changed = true;
+            }
+        }
+        if !changed {
+            return rest;
+        }
     }
-    contains_lean_word(trimmed, kw)
 }
 
 fn has_decl_keyword(trimmed: &str, kw: &str) -> bool {
-    let mut rest = trimmed;
-    for modifier in [
-        "private ",
-        "protected ",
-        "noncomputable ",
-        "unsafe ",
-        "partial ",
-        "public ",
-        "meta ",
-    ] {
-        if let Some(after) = rest.strip_prefix(modifier) {
-            rest = after.trim_start();
-        }
-    }
-    rest.starts_with(&format!("{kw} "))
+    let rest = strip_decl_modifiers_loop(trimmed);
+    rest == kw || rest.starts_with(&format!("{kw} "))
 }
 
 fn contains_lean_word(text: &str, word: &str) -> bool {
@@ -710,109 +733,200 @@ fn contains_lean_word(text: &str, word: &str) -> bool {
         .any(|tok| tok == word)
 }
 
-/// Inspect Aeneas-generated `FunsExternal*` / `TypesExternal*` template files for unproved
-/// `axiom` or `opaque` external declarations and fail closed so template stubs are never
-/// counted as verified.
-pub fn detect_external_template_axioms(extraction_dir: &Path) -> Vec<StructuredDiagnostic> {
-    let mut candidates = vec![
-        extraction_dir.join("FunsExternal_Template.lean"),
-        extraction_dir.join("FunsExternal.lean"),
-        extraction_dir.join("TypesExternal_Template.lean"),
-        extraction_dir.join("TypesExternal.lean"),
-    ];
+/// Recursively inspect EVERY `.lean` file under `extraction_dir` (including nested
+/// `*_Template.lean` files BEFORE template filtering) and any sibling `Assumptions/**/*.lean`
+/// directory for unproved `axiom`, `opaque`, `sorry`, or `admit` declarations—including
+/// multi-line/wrapped or attribute-prefixed forms. Propagates filesystem/read errors fail-closed.
+pub fn detect_external_template_axioms(extraction_dir: &Path) -> Result<Vec<StructuredDiagnostic>> {
+    let mut lean_files = Vec::new();
+    collect_all_lean_files_strict(extraction_dir, &mut lean_files)?;
     if let Some(parent) = extraction_dir.parent() {
         let assumptions = parent.join("Assumptions");
-        candidates.push(assumptions.join("FunsExternal.lean"));
-        candidates.push(assumptions.join("TypesExternal.lean"));
-    }
-    let mut diags = Vec::new();
-    for path in candidates {
-        if !path.is_file() {
-            continue;
+        if assumptions.exists() {
+            collect_all_lean_files_strict(&assumptions, &mut lean_files)?;
         }
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let label = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("FunsExternal.lean");
-        collect_external_decl_diags(label, &content, &mut diags);
     }
-    diags
+    lean_files.sort();
+    lean_files.dedup();
+
+    let label_root = extraction_dir.parent().unwrap_or(extraction_dir);
+    let mut diags = Vec::new();
+    for path in lean_files {
+        let content = fs::read_to_string(&path).with_context(|| {
+            format!(
+                "failed to read extracted Lean file {} during external stub audit",
+                path.display()
+            )
+        })?;
+        let label = path
+            .strip_prefix(label_root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        collect_external_decl_diags(&label, &content, &mut diags);
+    }
+    Ok(diags)
+}
+
+fn collect_all_lean_files_strict(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let entries = fs::read_dir(dir)
+        .with_context(|| format!("failed to read Lean extraction directory {}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "failed to read directory entry under Lean extraction directory {}",
+                dir.display()
+            )
+        })?;
+        let path = entry.path();
+        let meta = fs::metadata(&path)
+            .with_context(|| format!("failed to stat extracted Lean path {}", path.display()))?;
+        if meta.is_dir() {
+            collect_all_lean_files_strict(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("lean") {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 fn collect_external_decl_diags(label: &str, content: &str, diags: &mut Vec<StructuredDiagnostic>) {
     let stripped = strip_lean_comments_and_strings_preserving_lines(content);
-    for (idx, line) in stripped.lines().enumerate() {
-        let trimmed = line.trim();
-        if let Some(symbol) = extract_external_decl_symbol(trimmed) {
-            diags.push(StructuredDiagnostic {
-                stage: DiagnosticStage::Assemble,
-                category: RootCauseCategory::MissingExternalDef,
-                message: format!(
-                    "external template `{label}` declares unproved external symbol `{symbol}` at line {}; external stubs cannot be treated as verified",
-                    idx + 1
-                ),
-                span: Some(SourceSpan {
-                    file: label.to_string(),
-                    line: Some(idx + 1),
-                    col: None,
-                    end_line: None,
-                    end_col: None,
-                }),
-                exit_code: None,
-                symbol: Some(symbol),
-            });
-        } else if !trimmed.starts_with("#print axioms")
-            && (contains_lean_word(trimmed, "sorry") || contains_lean_word(trimmed, "admit"))
-        {
-            let kw = if contains_lean_word(trimmed, "sorry") {
-                "sorry"
-            } else {
-                "admit"
-            };
-            diags.push(StructuredDiagnostic {
-                stage: DiagnosticStage::Assemble,
-                category: RootCauseCategory::MissingExternalDef,
-                message: format!(
-                    "external template `{label}` contains unproved `{kw}` hole at line {}; external stubs cannot be treated as verified",
-                    idx + 1
-                ),
-                span: Some(SourceSpan {
-                    file: label.to_string(),
-                    line: Some(idx + 1),
-                    col: None,
-                    end_line: None,
-                    end_col: None,
-                }),
-                exit_code: None,
-                symbol: Some(kw.to_string()),
-            });
+    let attr_stripped = strip_lean_attributes_preserving_lines(&stripped);
+    let mut pending_kw: Option<(&'static str, usize)> = None;
+
+    for (idx, (raw_line, decl_line)) in stripped.lines().zip(attr_stripped.lines()).enumerate() {
+        let line_num = idx + 1;
+        let decl_trimmed = decl_line.trim();
+        let raw_trimmed = raw_line.trim();
+
+        if let Some((_kw, kw_line)) = pending_kw {
+            if let Some(sym) = first_lean_decl_token(decl_trimmed) {
+                diags.push(external_decl_diag(label, kw_line, sym));
+                pending_kw = None;
+            }
         }
+
+        if pending_kw.is_none() {
+            if let Some((kw, sym_opt)) = parse_external_decl_start(decl_trimmed) {
+                if let Some(sym) = sym_opt {
+                    diags.push(external_decl_diag(label, line_num, sym));
+                } else {
+                    pending_kw = Some((kw, line_num));
+                }
+            }
+        }
+
+        if !raw_trimmed.starts_with("#print axioms") {
+            if let Some(hole) = find_hole_keyword(raw_trimmed) {
+                diags.push(external_hole_diag(label, line_num, hole));
+            }
+        }
+    }
+
+    if let Some((kw, kw_line)) = pending_kw {
+        diags.push(external_decl_diag(label, kw_line, kw.to_string()));
     }
 }
 
-fn extract_external_decl_symbol(trimmed: &str) -> Option<String> {
-    let mut rest = trimmed;
-    for modifier in [
-        "private ",
-        "protected ",
-        "noncomputable ",
-        "public ",
-        "meta ",
-    ] {
-        if let Some(after) = rest.strip_prefix(modifier) {
-            rest = after.trim_start();
+fn find_hole_keyword(trimmed: &str) -> Option<&'static str> {
+    if contains_lean_word(trimmed, "sorry") {
+        Some("sorry")
+    } else if contains_lean_word(trimmed, "admit") {
+        Some("admit")
+    } else {
+        None
+    }
+}
+
+fn external_decl_diag(label: &str, line_num: usize, symbol: String) -> StructuredDiagnostic {
+    StructuredDiagnostic {
+        stage: DiagnosticStage::Assemble,
+        category: RootCauseCategory::MissingExternalDef,
+        message: format!(
+            "extracted Lean file `{label}` declares unproved external symbol `{symbol}` at line {line_num}; external stubs cannot be treated as verified"
+        ),
+        span: Some(SourceSpan {
+            file: label.to_string(),
+            line: Some(line_num),
+            col: None,
+            end_line: None,
+            end_col: None,
+        }),
+        exit_code: None,
+        symbol: Some(symbol),
+    }
+}
+
+fn external_hole_diag(label: &str, line_num: usize, kw: &str) -> StructuredDiagnostic {
+    StructuredDiagnostic {
+        stage: DiagnosticStage::Assemble,
+        category: RootCauseCategory::MissingExternalDef,
+        message: format!(
+            "extracted Lean file `{label}` contains unproved `{kw}` hole at line {line_num}; external stubs cannot be treated as verified"
+        ),
+        span: Some(SourceSpan {
+            file: label.to_string(),
+            line: Some(line_num),
+            col: None,
+            end_line: None,
+            end_col: None,
+        }),
+        exit_code: None,
+        symbol: Some(kw.to_string()),
+    }
+}
+
+fn parse_external_decl_start(trimmed: &str) -> Option<(&'static str, Option<String>)> {
+    let rest = strip_decl_modifiers_loop(trimmed);
+    for kw in ["axiom", "opaque"] {
+        if rest == kw {
+            return Some((kw, None));
+        }
+        if let Some(after) = rest.strip_prefix(&format!("{kw} ")) {
+            return Some((kw, first_lean_decl_token(after)));
         }
     }
-    let after_kw = rest
-        .strip_prefix("axiom ")
-        .or_else(|| rest.strip_prefix("opaque "))?;
-    let name = after_kw
+    None
+}
+
+fn first_lean_decl_token(s: &str) -> Option<String> {
+    let tok = s
+        .trim_start()
         .split(|c: char| c.is_whitespace() || c == '(' || c == '{' || c == ':')
         .next()?;
-    (!name.is_empty()).then(|| name.to_string())
+    (!tok.is_empty()).then(|| tok.to_string())
+}
+
+fn strip_lean_attributes_preserving_lines(stripped: &str) -> String {
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut out = String::with_capacity(stripped.len());
+    let mut idx = 0;
+    while idx < chars.len() {
+        if chars[idx] == '@' && chars.get(idx + 1) == Some(&'[') {
+            idx = skip_balanced_attr(&chars, idx + 2, &mut out);
+        } else {
+            out.push(chars[idx]);
+            idx += 1;
+        }
+    }
+    out
+}
+
+fn skip_balanced_attr(chars: &[char], mut idx: usize, out: &mut String) -> usize {
+    let mut depth = 1usize;
+    out.push(' ');
+    while idx < chars.len() && depth > 0 {
+        match chars[idx] {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            '\n' => out.push('\n'),
+            _ => {}
+        }
+        idx += 1;
+    }
+    out.push(' ');
+    idx
 }
 
 fn strip_lean_comments_and_strings_preserving_lines(src: &str) -> String {
@@ -986,5 +1100,51 @@ mod tests {
         assert_eq!(d_sorry[0].symbol.as_deref(), Some("sorry"));
         assert_eq!(d_admit.len(), 1);
         assert_eq!(d_admit[0].symbol.as_deref(), Some("admit"));
+
+        // Multi-line & attribute-prefixed axiom/opaque detected
+        let multiline_ax = "@[extern \"c_fn\"]\nprivate axiom\n  ext_val : Nat\n";
+        let d_ax =
+            detect_forbidden_lean_constructs("Model.lean", multiline_ax, DiagnosticStage::Assemble);
+        assert!(d_ax.iter().any(|d| d.symbol.as_deref() == Some("axiom")));
+
+        let inline_op = "@[reducible] opaque hidden_op : Nat\n";
+        let d_op =
+            detect_forbidden_lean_constructs("Solution.lean", inline_op, DiagnosticStage::Lean);
+        assert!(d_op.iter().any(|d| d.symbol.as_deref() == Some("opaque")));
+    }
+
+    #[test]
+    fn external_template_audit_scans_recursively_handles_multiline_and_propagates_read_errors() {
+        let dir = tempdir().unwrap();
+        let ext = dir.path().join("Pkg/Extraction");
+        let nested = ext.join("nested");
+        let assump = dir.path().join("Pkg/Assumptions");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&assump).unwrap();
+
+        fs::write(
+            ext.join("FunsExternal_Template.lean"),
+            "@[extern \"ext\"]\naxiom\n  wrapped_ext : Nat\n",
+        )
+        .unwrap();
+        fs::write(
+            nested.join("Sub_Template.lean"),
+            "private opaque\n  nested_op : Nat\n",
+        )
+        .unwrap();
+        fs::write(
+            assump.join("CustomOther.lean"),
+            "def stub : Nat := by sorry\n",
+        )
+        .unwrap();
+
+        let diags = detect_external_template_axioms(&ext).unwrap();
+        let syms: Vec<Option<&str>> = diags.iter().map(|d| d.symbol.as_deref()).collect();
+        assert!(syms.contains(&Some("wrapped_ext")), "got {syms:?}");
+        assert!(syms.contains(&Some("nested_op")), "got {syms:?}");
+        assert!(syms.contains(&Some("sorry")), "got {syms:?}");
+
+        // Non-existent directory must fail closed (Err), never silently return empty Vec
+        assert!(detect_external_template_axioms(&dir.path().join("Missing")).is_err());
     }
 }

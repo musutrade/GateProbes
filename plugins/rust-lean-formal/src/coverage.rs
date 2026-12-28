@@ -9,8 +9,12 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::{Attribute, ImplItem, Item, ItemFn, ItemMod, Type, Visibility};
+use syn::{
+    Attribute, GenericArgument, ImplItem, Item, ItemFn, ItemMod, PathArguments, Token, Type,
+    Visibility,
+};
 
 const STANDARD_DERIVE_TRAITS: &[&str] = &[
     "core::clone::Clone",
@@ -50,11 +54,86 @@ pub struct SynFunctionInfo {
     pub cfg_attrs: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeriveSite {
+    pub rel_file: String,
+    pub start_line: usize,
+    pub start_col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub target_type_path: String,
+    pub target_type_short: String,
+    pub derived_traits: BTreeSet<String>,
+}
+
+impl DeriveSite {
+    pub fn matches_span(&self, file: &str, line: usize, col: Option<usize>) -> bool {
+        if self.rel_file != file || line < self.start_line || line > self.end_line {
+            return false;
+        }
+        if let Some(c) = col {
+            if line == self.start_line && c < self.start_col {
+                return false;
+            }
+            if line == self.end_line && c > self.end_col {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn matches_target_type(&self, candidate_ty: &str) -> bool {
+        let trimmed = candidate_ty.trim();
+        if trimmed.starts_with('&') || trimmed.starts_with('*') || trimmed.starts_with('[') {
+            return false;
+        }
+        let base = trimmed.split('<').next().unwrap_or(trimmed).trim();
+        base == self.target_type_path
+            || base == self.target_type_short
+            || base.ends_with(&format!("::{}", self.target_type_short))
+    }
+
+    pub fn matches_derived_trait(&self, trait_full_path: &str) -> bool {
+        if !STANDARD_DERIVE_TRAITS.contains(&trait_full_path) {
+            return false;
+        }
+        let short = trait_full_path
+            .rsplit("::")
+            .next()
+            .unwrap_or(trait_full_path);
+        if self.derived_traits.contains(short) || self.derived_traits.contains(trait_full_path) {
+            return true;
+        }
+        // rustc synthesizes `core::marker::StructuralPartialEq` alongside `#[derive(PartialEq)]`
+        if short == "StructuralPartialEq" && self.derived_traits.contains("PartialEq") {
+            return true;
+        }
+        self.derived_traits
+            .iter()
+            .any(|dt| dt.rsplit("::").next() == Some(short))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SkippedDerivedHelperImpl {
+    pub reason: String,
+    pub trait_path: String,
+    pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub col: Option<usize>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SynCrateScan {
     pub filtered_fns: BTreeMap<String, SynFunctionInfo>,
     pub all_fns: BTreeMap<String, SynFunctionInfo>,
-    pub derive_spans: BTreeSet<(String, usize)>,
+    pub derive_sites: Vec<DeriveSite>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,7 +149,7 @@ pub struct LlbcFunctionInfo {
 pub struct LlbcParseResult {
     pub llbc_path: PathBuf,
     pub functions: BTreeMap<String, LlbcFunctionInfo>,
-    pub skipped_derived_helper_impls: usize,
+    pub skipped_derived_helper_impls: Vec<SkippedDerivedHelperImpl>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,6 +210,8 @@ pub struct CoverageReport {
     pub llbc_path: Option<String>,
     pub summary: CoverageSummary,
     pub functions: Vec<FunctionCoverageRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_derived_helper_impls: Vec<SkippedDerivedHelperImpl>,
     pub pending_obligations: Vec<PendingObligation>,
     pub errors: Vec<String>,
 }
@@ -145,6 +226,7 @@ enum LlbcImplKind {
 #[derive(Debug)]
 struct LlbcTraitImplMeta {
     trait_decl_id: usize,
+    self_type_path: Option<String>,
     method_fun_ids: Vec<Option<usize>>,
 }
 
@@ -173,6 +255,38 @@ pub fn scan_rust_crate_functions(
     Ok(scan_rust_crate_full(crate_root, crate_ident, coverage_cfg)?.filtered_fns)
 }
 
+pub fn scan_crate_derive_sites(crate_root: &Path, crate_ident: &str) -> Result<Vec<DeriveSite>> {
+    Ok(scan_rust_crate_full(crate_root, crate_ident, &CoverageConfig::default())?.derive_sites)
+}
+
+pub fn derive_site_matches_doc(
+    sites: &[DeriveSite],
+    file: &str,
+    line: usize,
+    col: Option<usize>,
+    rust_doc_path: &str,
+) -> bool {
+    let Some((trait_path, target_ty)) = parse_impl_doc_trait_and_target(rust_doc_path) else {
+        return false;
+    };
+    sites.iter().any(|site| {
+        site.matches_span(file, line, col)
+            && site.matches_target_type(target_ty)
+            && site.matches_derived_trait(trait_path)
+    })
+}
+
+fn parse_impl_doc_trait_and_target(doc: &str) -> Option<(&str, &str)> {
+    let start = doc.find("{impl ")?;
+    let rest = &doc[start + "{impl ".len()..];
+    let end = rest.find('}')?;
+    let inside = &rest[..end];
+    let (trait_part, target_part) = inside.split_once(" for ")?;
+    let trait_path = trait_part.trim().split('<').next()?.trim();
+    let target_ty = target_part.trim();
+    (!trait_path.is_empty() && !target_ty.is_empty()).then_some((trait_path, target_ty))
+}
+
 pub fn scan_rust_crate_full(
     crate_root: &Path,
     crate_ident: &str,
@@ -180,7 +294,7 @@ pub fn scan_rust_crate_full(
 ) -> Result<SynCrateScan> {
     let entry_files = resolve_crate_entry_files(crate_root)?;
     let mut all_fns = BTreeMap::new();
-    let mut derive_spans = BTreeSet::new();
+    let mut derive_sites = Vec::new();
     for entry in entry_files {
         let mod_prefix = vec![crate_ident.to_string()];
         scan_rust_file(
@@ -189,14 +303,14 @@ pub fn scan_rust_crate_full(
             &mod_prefix,
             &[],
             &mut all_fns,
-            &mut derive_spans,
+            &mut derive_sites,
         )?;
     }
     let filtered_fns = filter_syn_functions(all_fns.clone(), coverage_cfg);
     Ok(SynCrateScan {
         filtered_fns,
         all_fns,
-        derive_spans,
+        derive_sites,
     })
 }
 
@@ -237,7 +351,7 @@ fn scan_rust_file(
     mod_prefix: &[String],
     inherited_cfgs: &[String],
     out: &mut BTreeMap<String, SynFunctionInfo>,
-    derive_spans: &mut BTreeSet<(String, usize)>,
+    derive_sites: &mut Vec<DeriveSite>,
 ) -> Result<()> {
     let src = fs::read_to_string(file_path)
         .with_context(|| format!("failed to read Rust source {}", file_path.display()))?;
@@ -257,7 +371,7 @@ fn scan_rust_file(
         mod_prefix,
         inherited_cfgs,
         out,
-        derive_spans,
+        derive_sites,
     )
 }
 
@@ -270,24 +384,36 @@ fn scan_items(
     mod_prefix: &[String],
     inherited_cfgs: &[String],
     out: &mut BTreeMap<String, SynFunctionInfo>,
-    derive_spans: &mut BTreeSet<(String, usize)>,
+    derive_sites: &mut Vec<DeriveSite>,
 ) -> Result<()> {
     for item in items {
         match item {
             Item::Fn(func) => {
-                record_free_fn(func, rel_file, mod_prefix, inherited_cfgs, out);
+                record_free_fn(func, rel_file, mod_prefix, inherited_cfgs, out)?;
             }
             Item::Impl(item_impl) => {
-                record_impl_fns(item_impl, rel_file, mod_prefix, inherited_cfgs, out);
+                record_impl_fns(item_impl, rel_file, mod_prefix, inherited_cfgs, out)?;
             }
             Item::Struct(s) => {
                 if !has_cfg_test(&s.attrs) {
-                    collect_derive_attr_spans(&s.attrs, rel_file, derive_spans);
+                    collect_derive_sites(
+                        &s.attrs,
+                        rel_file,
+                        mod_prefix,
+                        &s.ident.to_string(),
+                        derive_sites,
+                    );
                 }
             }
             Item::Enum(e) => {
                 if !has_cfg_test(&e.attrs) {
-                    collect_derive_attr_spans(&e.attrs, rel_file, derive_spans);
+                    collect_derive_sites(
+                        &e.attrs,
+                        rel_file,
+                        mod_prefix,
+                        &e.ident.to_string(),
+                        derive_sites,
+                    );
                 }
             }
             Item::Mod(item_mod) => {
@@ -299,7 +425,7 @@ fn scan_items(
                     mod_prefix,
                     inherited_cfgs,
                     out,
-                    derive_spans,
+                    derive_sites,
                 )?;
             }
             _ => {}
@@ -308,20 +434,76 @@ fn scan_items(
     Ok(())
 }
 
-fn collect_derive_attr_spans(
+fn collect_derive_sites(
     attrs: &[Attribute],
     rel_file: &str,
-    derive_spans: &mut BTreeSet<(String, usize)>,
+    mod_prefix: &[String],
+    type_ident: &str,
+    derive_sites: &mut Vec<DeriveSite>,
 ) {
+    let target_type_path = format!("{}::{type_ident}", mod_prefix.join("::"));
     for attr in attrs {
-        if attr.path().is_ident("derive") {
-            let start = attr.span().start().line;
-            let end = attr.span().end().line;
-            for line in start..=end {
-                derive_spans.insert((rel_file.to_string(), line));
-            }
+        if !attr.path().is_ident("derive") {
+            continue;
+        }
+        let derived_traits = parse_derived_trait_names(attr);
+        if derived_traits.is_empty() {
+            continue;
+        }
+        let start = attr.span().start();
+        let end = attr.span().end();
+        derive_sites.push(DeriveSite {
+            rel_file: rel_file.to_string(),
+            start_line: start.line,
+            start_col: start.column,
+            end_line: end.line,
+            end_col: end.column,
+            target_type_path: target_type_path.clone(),
+            target_type_short: type_ident.to_string(),
+            derived_traits,
+        });
+    }
+}
+
+fn parse_derived_trait_names(attr: &Attribute) -> BTreeSet<String> {
+    let mut traits = BTreeSet::new();
+    let Ok(parsed) = attr.parse_args_with(Punctuated::<syn::Path, Token![,]>::parse_terminated)
+    else {
+        return traits;
+    };
+    for path in parsed {
+        let full = path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("::");
+        if let Some(last) = path.segments.last() {
+            traits.insert(last.ident.to_string());
+        }
+        if !full.is_empty() {
+            traits.insert(full);
         }
     }
+    traits
+}
+
+fn insert_unique_syn_fn(
+    out: &mut BTreeMap<String, SynFunctionInfo>,
+    info: SynFunctionInfo,
+) -> Result<()> {
+    if let Some(prev) = out.get(&info.path) {
+        bail!(
+            "ambiguous duplicate Rust syn function/impl key `{}` at `{}:{}` (previously defined at `{}:{}`)",
+            info.path,
+            info.rel_file,
+            info.line,
+            prev.rel_file,
+            prev.line
+        );
+    }
+    out.insert(info.path.clone(), info);
+    Ok(())
 }
 
 fn record_free_fn(
@@ -330,16 +512,16 @@ fn record_free_fn(
     mod_prefix: &[String],
     inherited_cfgs: &[String],
     out: &mut BTreeMap<String, SynFunctionInfo>,
-) {
+) -> Result<()> {
     if has_cfg_test(&func.attrs) {
-        return;
+        return Ok(());
     }
     let cfgs = merge_cfgs(inherited_cfgs, &func.attrs);
     let fn_name = func.sig.ident.to_string();
     let path = format!("{}::{fn_name}", mod_prefix.join("::"));
     let start = func.sig.fn_token.span().start();
-    out.insert(
-        path.clone(),
+    insert_unique_syn_fn(
+        out,
         SynFunctionInfo {
             path,
             rel_file: rel_file.to_string(),
@@ -353,7 +535,7 @@ fn record_free_fn(
             is_public: matches!(func.vis, Visibility::Public(_)),
             cfg_attrs: cfgs,
         },
-    );
+    )
 }
 
 fn record_impl_fns(
@@ -362,13 +544,11 @@ fn record_impl_fns(
     mod_prefix: &[String],
     inherited_cfgs: &[String],
     out: &mut BTreeMap<String, SynFunctionInfo>,
-) {
+) -> Result<()> {
     if has_cfg_test(&item_impl.attrs) {
-        return;
+        return Ok(());
     }
-    let Some(ty_name) = extract_impl_type_name(&item_impl.self_ty) else {
-        return;
-    };
+    let ty_name = format_syn_type(&item_impl.self_ty);
     let trait_path = item_impl
         .trait_
         .as_ref()
@@ -399,8 +579,8 @@ fn record_impl_fns(
         } else {
             matches!(method.vis, Visibility::Public(_))
         };
-        out.insert(
-            path.clone(),
+        insert_unique_syn_fn(
+            out,
             SynFunctionInfo {
                 path,
                 rel_file: rel_file.to_string(),
@@ -414,32 +594,98 @@ fn record_impl_fns(
                 is_public,
                 cfg_attrs: cfgs,
             },
-        );
+        )?;
     }
+    Ok(())
 }
 
 fn format_syn_trait_path(path: &syn::Path) -> String {
     let segs: Vec<String> = path
         .segments
         .iter()
-        .map(|s| s.ident.to_string())
-        .filter(|s| !matches!(s.as_str(), "self" | "super" | "crate"))
+        .filter(|s| !matches!(s.ident.to_string().as_str(), "self" | "super" | "crate"))
+        .map(format_syn_path_segment)
         .collect();
     if segs.is_empty() {
         path.segments
             .last()
-            .map(|s| s.ident.to_string())
+            .map(format_syn_path_segment)
             .unwrap_or_default()
     } else {
         segs.join("::")
     }
 }
 
-fn extract_impl_type_name(ty: &Type) -> Option<String> {
-    if let Type::Path(tp) = ty {
-        return tp.path.segments.last().map(|s| s.ident.to_string());
+fn format_syn_path_segment(seg: &syn::PathSegment) -> String {
+    let ident = seg.ident.to_string();
+    match &seg.arguments {
+        PathArguments::None => ident,
+        PathArguments::AngleBracketed(ab) => {
+            let args: Vec<String> = ab.args.iter().filter_map(format_generic_arg).collect();
+            if args.is_empty() {
+                ident
+            } else {
+                format!("{ident}<{}>", args.join(", "))
+            }
+        }
+        PathArguments::Parenthesized(p) => {
+            let ins: Vec<String> = p.inputs.iter().map(format_syn_type).collect();
+            format!("{ident}({})", ins.join(", "))
+        }
     }
-    None
+}
+
+fn format_generic_arg(arg: &GenericArgument) -> Option<String> {
+    match arg {
+        GenericArgument::Type(t) => Some(format_syn_type(t)),
+        GenericArgument::Const(_) => Some("_".to_string()),
+        GenericArgument::AssocType(a) => Some(format!("{}={}", a.ident, format_syn_type(&a.ty))),
+        _ => None,
+    }
+}
+
+fn format_syn_type(ty: &Type) -> String {
+    match ty {
+        Type::Path(tp) => format_syn_type_path(tp),
+        Type::Reference(r) => {
+            if r.mutability.is_some() {
+                format!("&mut {}", format_syn_type(&r.elem))
+            } else {
+                format!("&{}", format_syn_type(&r.elem))
+            }
+        }
+        Type::Slice(s) => format!("[{}]", format_syn_type(&s.elem)),
+        Type::Array(a) => format!("[{}; _]", format_syn_type(&a.elem)),
+        Type::Tuple(t) => {
+            let elems: Vec<String> = t.elems.iter().map(format_syn_type).collect();
+            format!("({})", elems.join(", "))
+        }
+        Type::Ptr(p) => {
+            let kw = if p.mutability.is_some() {
+                "mut"
+            } else {
+                "const"
+            };
+            format!("*{kw} {}", format_syn_type(&p.elem))
+        }
+        Type::Paren(p) => format_syn_type(&p.elem),
+        Type::Group(g) => format_syn_type(&g.elem),
+        _ => "<unsupported_self_ty>".to_string(),
+    }
+}
+
+fn format_syn_type_path(tp: &syn::TypePath) -> String {
+    let segs: Vec<String> = tp
+        .path
+        .segments
+        .iter()
+        .map(format_syn_path_segment)
+        .collect();
+    let joined = segs.join("::");
+    match &tp.qself {
+        Some(qs) => format!("<{} as {joined}>", format_syn_type(&qs.ty)),
+        None => joined,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -451,7 +697,7 @@ fn scan_mod_item(
     mod_prefix: &[String],
     inherited_cfgs: &[String],
     out: &mut BTreeMap<String, SynFunctionInfo>,
-    derive_spans: &mut BTreeSet<(String, usize)>,
+    derive_sites: &mut Vec<DeriveSite>,
 ) -> Result<()> {
     if has_cfg_test(&item_mod.attrs) {
         return Ok(());
@@ -469,7 +715,7 @@ fn scan_mod_item(
             &next_prefix,
             &next_cfgs,
             out,
-            derive_spans,
+            derive_sites,
         );
     }
 
@@ -481,7 +727,7 @@ fn scan_mod_item(
         &next_prefix,
         &next_cfgs,
         out,
-        derive_spans,
+        derive_sites,
     )
 }
 
@@ -648,9 +894,7 @@ pub fn parse_charon_llbc_functions(
     crate_ident: &str,
     syn_fns: &BTreeMap<String, SynFunctionInfo>,
 ) -> Result<(PathBuf, BTreeMap<String, LlbcFunctionInfo>)> {
-    let empty_derives = BTreeSet::new();
-    let parsed =
-        parse_charon_llbc_with_context(isolated_crate_dir, crate_ident, syn_fns, &empty_derives)?;
+    let parsed = parse_charon_llbc_with_context(isolated_crate_dir, crate_ident, syn_fns, &[])?;
     Ok((parsed.llbc_path, parsed.functions))
 }
 
@@ -658,7 +902,7 @@ pub fn parse_charon_llbc_with_context(
     isolated_crate_dir: &Path,
     crate_ident: &str,
     all_syn_fns: &BTreeMap<String, SynFunctionInfo>,
-    derive_spans: &BTreeSet<(String, usize)>,
+    derive_sites: &[DeriveSite],
 ) -> Result<LlbcParseResult> {
     let llbc_path = find_llbc_file(isolated_crate_dir, crate_ident)?;
     let raw = fs::read_to_string(&llbc_path)
@@ -671,8 +915,11 @@ pub fn parse_charon_llbc_with_context(
         .get("translated")
         .context("LLBC missing `translated` object")?;
     let file_table = parse_llbc_file_table(translated)?;
+    let mut dedup_table = BTreeMap::new();
+    collect_llbc_dedup_values(translated, &mut dedup_table);
+    let type_decls = parse_llbc_type_decls(translated);
     let trait_decls = parse_llbc_trait_decls(translated);
-    let trait_impls = parse_llbc_trait_impls(translated);
+    let trait_impls = parse_llbc_trait_impls(translated, &dedup_table, &type_decls);
     let fun_decls = translated
         .get("fun_decls")
         .and_then(Value::as_array)
@@ -687,7 +934,7 @@ pub fn parse_charon_llbc_with_context(
     let (functions, skipped_derived_helper_impls) = resolve_and_link_llbc_decls(
         &raw_decls,
         all_syn_fns,
-        derive_spans,
+        derive_sites,
         &trait_decls,
         &trait_impls,
     )?;
@@ -696,6 +943,63 @@ pub fn parse_charon_llbc_with_context(
         functions,
         skipped_derived_helper_impls,
     })
+}
+
+fn collect_llbc_dedup_values<'a>(val: &'a Value, out: &mut BTreeMap<u64, &'a Value>) {
+    match val {
+        Value::Object(map) => {
+            if let Some(arr) = map.get("Value").and_then(Value::as_array) {
+                if arr.len() == 2 {
+                    if let Some(id) = arr[0].as_u64() {
+                        out.insert(id, &arr[1]);
+                    }
+                }
+            }
+            for child in map.values() {
+                collect_llbc_dedup_values(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_llbc_dedup_values(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_llbc_type_decls(translated: &Value) -> BTreeMap<usize, String> {
+    let mut map = BTreeMap::new();
+    let Some(decls) = translated.get("type_decls").and_then(Value::as_array) else {
+        return map;
+    };
+    for (idx, td) in decls.iter().enumerate() {
+        let Some(name_elems) = td
+            .get("item_meta")
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let parts = collect_llbc_ident_parts(name_elems);
+        if !parts.is_empty() {
+            map.insert(idx, parts.join("::"));
+        }
+    }
+    map
+}
+
+fn collect_llbc_ident_parts(name_elems: &[Value]) -> Vec<String> {
+    name_elems
+        .iter()
+        .filter_map(|e| {
+            e.get("Ident")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
 }
 
 fn parse_llbc_trait_decls(translated: &Value) -> BTreeMap<usize, String> {
@@ -711,16 +1015,7 @@ fn parse_llbc_trait_decls(translated: &Value) -> BTreeMap<usize, String> {
         else {
             continue;
         };
-        let parts: Vec<String> = name_elems
-            .iter()
-            .filter_map(|e| {
-                e.get("Ident")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .collect();
+        let parts = collect_llbc_ident_parts(name_elems);
         if !parts.is_empty() {
             map.insert(idx, parts.join("::"));
         }
@@ -728,42 +1023,101 @@ fn parse_llbc_trait_decls(translated: &Value) -> BTreeMap<usize, String> {
     map
 }
 
-fn parse_llbc_trait_impls(translated: &Value) -> BTreeMap<usize, LlbcTraitImplMeta> {
+fn parse_llbc_trait_impls(
+    translated: &Value,
+    dedup_table: &BTreeMap<u64, &Value>,
+    type_decls: &BTreeMap<usize, String>,
+) -> BTreeMap<usize, LlbcTraitImplMeta> {
     let mut map = BTreeMap::new();
     let Some(impls) = translated.get("trait_impls").and_then(Value::as_array) else {
         return map;
     };
     for (idx, ti) in impls.iter().enumerate() {
-        let Some(td_id) = ti
-            .get("impl_trait")
-            .and_then(|t| t.get("id"))
-            .and_then(Value::as_u64)
-        else {
+        let Some(impl_trait) = ti.get("impl_trait") else {
             continue;
         };
-        let method_fun_ids = ti
-            .get("methods")
+        let Some(td_id) = impl_trait.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let self_type_path = impl_trait
+            .get("generics")
+            .and_then(|g| g.get("types"))
             .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .map(|m| {
-                        m.get("skip_binder")
-                            .and_then(|sb| sb.get("id"))
-                            .and_then(Value::as_u64)
-                            .map(|v| v as usize)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+            .and_then(|arr| arr.first())
+            .and_then(|ty_val| format_llbc_type_value(ty_val, dedup_table, type_decls, 0));
+        let method_fun_ids = extract_trait_impl_method_ids(ti);
         map.insert(
             idx,
             LlbcTraitImplMeta {
                 trait_decl_id: td_id as usize,
+                self_type_path,
                 method_fun_ids,
             },
         );
     }
     map
+}
+
+fn extract_trait_impl_method_ids(ti: &Value) -> Vec<Option<usize>> {
+    ti.get("methods")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|m| {
+                    m.get("skip_binder")
+                        .and_then(|sb| sb.get("id"))
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn resolve_dedup_value<'a>(val: &'a Value, dedup_table: &'a BTreeMap<u64, &'a Value>) -> &'a Value {
+    if let Some(id) = val.get("Deduplicated").and_then(Value::as_u64) {
+        if let Some(target) = dedup_table.get(&id) {
+            return target;
+        }
+    }
+    if let Some(arr) = val.get("Value").and_then(Value::as_array) {
+        if arr.len() == 2 {
+            return &arr[1];
+        }
+    }
+    val
+}
+
+fn format_llbc_type_value(
+    raw: &Value,
+    dedup_table: &BTreeMap<u64, &Value>,
+    type_decls: &BTreeMap<usize, String>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    let val = resolve_dedup_value(raw, dedup_table);
+    if let Some(adt) = val.get("Adt") {
+        let id = adt.get("id").and_then(Value::as_u64)? as usize;
+        return type_decls.get(&id).cloned();
+    }
+    if let Some(r) = val.get("Ref").and_then(Value::as_array) {
+        let inner = r
+            .get(1)
+            .and_then(|t| format_llbc_type_value(t, dedup_table, type_decls, depth + 1))
+            .unwrap_or_else(|| "_".to_string());
+        let is_mut = r.get(2).and_then(Value::as_str) == Some("Mut");
+        return Some(if is_mut {
+            format!("&mut {inner}")
+        } else {
+            format!("&{inner}")
+        });
+    }
+    if let Some(lit) = val.get("Literal").and_then(Value::as_str) {
+        return Some(lit.to_string());
+    }
+    None
 }
 
 fn validate_llbc_envelope(parsed: &Value, crate_ident: &str, llbc_path: &Path) -> Result<()> {
@@ -1017,30 +1371,39 @@ fn extract_callee_from_regular(
     }
 }
 
+enum ResolvedLlbcOutcome {
+    Keep(String),
+    SkipDerived(SkippedDerivedHelperImpl),
+}
+
 fn resolve_and_link_llbc_decls(
     raw_decls: &[RawLlbcDecl],
     all_syn_fns: &BTreeMap<String, SynFunctionInfo>,
-    derive_spans: &BTreeSet<(String, usize)>,
+    derive_sites: &[DeriveSite],
     trait_decls: &BTreeMap<usize, String>,
     trait_impls: &BTreeMap<usize, LlbcTraitImplMeta>,
-) -> Result<(BTreeMap<String, LlbcFunctionInfo>, usize)> {
+) -> Result<(
+    BTreeMap<String, LlbcFunctionInfo>,
+    Vec<SkippedDerivedHelperImpl>,
+)> {
     let mut index_to_path: BTreeMap<usize, String> = BTreeMap::new();
     let mut seen_paths = BTreeSet::new();
-    let mut skipped_derived = 0usize;
+    let mut skipped_derived = Vec::new();
 
     for raw in raw_decls {
-        let Some(resolved_path) =
-            resolve_single_llbc_path(raw, all_syn_fns, derive_spans, trait_decls, trait_impls)?
-        else {
-            skipped_derived += 1;
-            continue;
-        };
-        if !seen_paths.insert(resolved_path.clone()) {
-            bail!(
-                "duplicate resolved Charon LLBC function path `{resolved_path}` (ambiguous inherent/trait impl or overload)"
-            );
+        match resolve_single_llbc_path(raw, all_syn_fns, derive_sites, trait_decls, trait_impls)? {
+            ResolvedLlbcOutcome::SkipDerived(item) => {
+                skipped_derived.push(item);
+            }
+            ResolvedLlbcOutcome::Keep(resolved_path) => {
+                if !seen_paths.insert(resolved_path.clone()) {
+                    bail!(
+                        "duplicate resolved Charon LLBC function path `{resolved_path}` (ambiguous inherent/trait impl or overload)"
+                    );
+                }
+                index_to_path.insert(raw.decl_index, resolved_path);
+            }
         }
-        index_to_path.insert(raw.decl_index, resolved_path);
     }
 
     let mut out = BTreeMap::new();
@@ -1071,18 +1434,20 @@ fn resolve_and_link_llbc_decls(
 fn resolve_single_llbc_path(
     raw: &RawLlbcDecl,
     all_syn_fns: &BTreeMap<String, SynFunctionInfo>,
-    derive_spans: &BTreeSet<(String, usize)>,
+    derive_sites: &[DeriveSite],
     trait_decls: &BTreeMap<usize, String>,
     trait_impls: &BTreeMap<usize, LlbcTraitImplMeta>,
-) -> Result<Option<String>> {
+) -> Result<ResolvedLlbcOutcome> {
     match raw.impl_kind {
-        LlbcImplKind::Free => Ok(Some(raw.path_parts.join("::"))),
-        LlbcImplKind::Inherent => resolve_inherent_llbc_path(raw, all_syn_fns).map(Some),
+        LlbcImplKind::Free => Ok(ResolvedLlbcOutcome::Keep(raw.path_parts.join("::"))),
+        LlbcImplKind::Inherent => {
+            resolve_inherent_llbc_path(raw, all_syn_fns).map(ResolvedLlbcOutcome::Keep)
+        }
         LlbcImplKind::Trait(ti_id) => resolve_trait_llbc_path(
             raw,
             ti_id,
             all_syn_fns,
-            derive_spans,
+            derive_sites,
             trait_decls,
             trait_impls,
         ),
@@ -1140,43 +1505,26 @@ fn resolve_trait_llbc_path(
     raw: &RawLlbcDecl,
     ti_id: usize,
     all_syn_fns: &BTreeMap<String, SynFunctionInfo>,
-    derive_spans: &BTreeSet<(String, usize)>,
+    derive_sites: &[DeriveSite],
     trait_decls: &BTreeMap<usize, String>,
     trait_impls: &BTreeMap<usize, LlbcTraitImplMeta>,
-) -> Result<Option<String>> {
-    let trait_full_path = trait_impls
-        .get(&ti_id)
+) -> Result<ResolvedLlbcOutcome> {
+    let impl_meta = trait_impls.get(&ti_id);
+    let trait_full_path = impl_meta
         .and_then(|meta| trait_decls.get(&meta.trait_decl_id))
         .map(String::as_str);
+    let impl_self_type = impl_meta.and_then(|meta| meta.self_type_path.as_deref());
 
-    if let (Some(rel_file), Some(line)) = (raw.rel_file.as_deref(), raw.line) {
-        let mut matches: Vec<&SynFunctionInfo> = all_syn_fns
-            .values()
-            .filter(|s| {
-                s.is_trait_impl
-                    && s.fn_name == raw.method_name
-                    && s.rel_file == rel_file
-                    && s.line == line
-                    && trait_paths_compatible(s.trait_path.as_deref(), trait_full_path)
-            })
-            .collect();
-        if matches.len() > 1 {
-            if let Some(col) = raw.col {
-                matches.retain(|s| s.col >= col && s.col <= col.saturating_add(16));
-            }
-        }
-        match matches.len() {
-            1 => return Ok(Some(matches[0].path.clone())),
-            n if n > 1 => bail!(
-                "ambiguous LLBC trait impl method `{}` at `{rel_file}:{line}` matched {n} `syn` trait impl methods",
-                raw.method_name
-            ),
-            _ => {}
-        }
+    if let Some(matched) =
+        match_syn_trait_method(raw, trait_full_path, impl_self_type, all_syn_fns)?
+    {
+        return Ok(ResolvedLlbcOutcome::Keep(matched));
     }
 
-    if is_compiler_or_derive_helper_impl(raw, trait_full_path, derive_spans) {
-        return Ok(None);
+    if let Some(skipped) =
+        classify_compiler_or_derive_helper_impl(raw, trait_full_path, impl_self_type, derive_sites)
+    {
+        return Ok(ResolvedLlbcOutcome::SkipDerived(skipped));
     }
 
     // Fail-closed: any unmatched local non-derive trait impl MUST remain visible as an unmapped
@@ -1187,48 +1535,140 @@ fn resolve_trait_llbc_path(
         raw.path_parts.join("::")
     };
     let trait_label = trait_full_path.unwrap_or("UnknownTrait");
-    Ok(Some(format!(
-        "{prefix}::<impl#{ti_id} as {trait_label}>::{}",
+    let self_label = impl_self_type.unwrap_or("impl");
+    Ok(ResolvedLlbcOutcome::Keep(format!(
+        "{prefix}::<{self_label}#{ti_id} as {trait_label}>::{}",
         raw.method_name
     )))
+}
+
+fn match_syn_trait_method(
+    raw: &RawLlbcDecl,
+    trait_full_path: Option<&str>,
+    impl_self_type: Option<&str>,
+    all_syn_fns: &BTreeMap<String, SynFunctionInfo>,
+) -> Result<Option<String>> {
+    let (Some(rel_file), Some(line)) = (raw.rel_file.as_deref(), raw.line) else {
+        return Ok(None);
+    };
+    let mut matches: Vec<&SynFunctionInfo> = all_syn_fns
+        .values()
+        .filter(|s| {
+            s.is_trait_impl
+                && s.fn_name == raw.method_name
+                && s.rel_file == rel_file
+                && s.line == line
+                && trait_paths_compatible(s.trait_path.as_deref(), trait_full_path)
+        })
+        .collect();
+    if matches.len() > 1 {
+        if let Some(st) = impl_self_type {
+            let narrowed: Vec<&SynFunctionInfo> = matches
+                .iter()
+                .copied()
+                .filter(|s| syn_self_type_compatible(s.self_type.as_deref(), st))
+                .collect();
+            if !narrowed.is_empty() {
+                matches = narrowed;
+            }
+        }
+    }
+    if matches.len() > 1 {
+        if let Some(col) = raw.col {
+            matches.retain(|s| s.col >= col && s.col <= col.saturating_add(16));
+        }
+    }
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(Some(matches[0].path.clone())),
+        n => bail!(
+            "ambiguous LLBC trait impl method `{}` at `{rel_file}:{line}` matched {n} `syn` trait impl methods",
+            raw.method_name
+        ),
+    }
+}
+
+fn syn_self_type_compatible(syn_self: Option<&str>, llbc_self: &str) -> bool {
+    let Some(ss) = syn_self else {
+        return true;
+    };
+    let ss_base = ss.split('<').next().unwrap_or(ss).trim();
+    let llbc_base = llbc_self.split('<').next().unwrap_or(llbc_self).trim();
+    if ss_base == llbc_base {
+        return true;
+    }
+    let ss_ref = ss_base.starts_with('&');
+    let llbc_ref = llbc_base.starts_with('&');
+    if ss_ref != llbc_ref {
+        return false;
+    }
+    let ss_inner = ss_base.trim_start_matches("&mut ").trim_start_matches('&');
+    let llbc_inner = llbc_base
+        .trim_start_matches("&mut ")
+        .trim_start_matches('&');
+    llbc_inner == ss_inner || llbc_inner.ends_with(&format!("::{ss_inner}"))
 }
 
 fn trait_paths_compatible(syn_trait: Option<&str>, llbc_trait: Option<&str>) -> bool {
     let (Some(syn_tr), Some(llbc_tr)) = (syn_trait, llbc_trait) else {
         return true;
     };
-    if syn_tr == llbc_tr {
+    let syn_base = syn_tr.split('<').next().unwrap_or(syn_tr).trim();
+    let llbc_base = llbc_tr.split('<').next().unwrap_or(llbc_tr).trim();
+    if syn_base == llbc_base {
         return true;
     }
-    let syn_segs: Vec<&str> = syn_tr.split("::").collect();
-    let llbc_segs: Vec<&str> = llbc_tr.split("::").collect();
+    let syn_segs: Vec<&str> = syn_base.split("::").collect();
+    let llbc_segs: Vec<&str> = llbc_base.split("::").collect();
     if syn_segs.len() > llbc_segs.len() {
         return false;
     }
     llbc_segs[llbc_segs.len() - syn_segs.len()..] == syn_segs[..]
 }
 
-fn is_compiler_or_derive_helper_impl(
+fn classify_compiler_or_derive_helper_impl(
     raw: &RawLlbcDecl,
     trait_full_path: Option<&str>,
-    derive_spans: &BTreeSet<(String, usize)>,
-) -> bool {
-    let Some(tr) = trait_full_path else {
-        return false;
-    };
-    if COMPILER_CLOSURE_TRAITS.contains(&tr) {
-        return raw.has_closure_segment
-            || matches!(raw.method_name.as_str(), "call_once" | "call_mut" | "call");
+    impl_self_type: Option<&str>,
+    derive_sites: &[DeriveSite],
+) -> Option<SkippedDerivedHelperImpl> {
+    let tr = trait_full_path?;
+    if COMPILER_CLOSURE_TRAITS.contains(&tr)
+        && (raw.has_closure_segment
+            || matches!(raw.method_name.as_str(), "call_once" | "call_mut" | "call"))
+    {
+        return Some(SkippedDerivedHelperImpl {
+            reason: "compiler_closure".to_string(),
+            trait_path: tr.to_string(),
+            method: raw.method_name.clone(),
+            self_type: impl_self_type.map(str::to_string),
+            file: raw.rel_file.clone(),
+            line: raw.line,
+            col: raw.col,
+        });
     }
     if !STANDARD_DERIVE_TRAITS.contains(&tr) {
-        return false;
+        return None;
     }
-    if let (Some(file), Some(line)) = (raw.rel_file.as_deref(), raw.line) {
-        if derive_spans.contains(&(file.to_string(), line)) {
-            return true;
-        }
-    }
-    derive_spans.is_empty() && raw.method_name == "assert_fields_are_eq"
+    let (file, line) = (raw.rel_file.as_deref()?, raw.line?);
+    let matched_site = derive_sites.iter().find(|site| {
+        site.matches_span(file, line, raw.col)
+            && site.matches_derived_trait(tr)
+            && impl_self_type
+                .map(|st| site.matches_target_type(st))
+                .unwrap_or(true)
+    })?;
+    Some(SkippedDerivedHelperImpl {
+        reason: "derive_macro".to_string(),
+        trait_path: tr.to_string(),
+        method: raw.method_name.clone(),
+        self_type: impl_self_type
+            .map(str::to_string)
+            .or_else(|| Some(matched_site.target_type_path.clone())),
+        file: Some(file.to_string()),
+        line: Some(line),
+        col: raw.col,
+    })
 }
 
 fn find_llbc_file(crate_dir: &Path, crate_ident: &str) -> Result<PathBuf> {
@@ -1267,7 +1707,7 @@ pub struct CoverageEvalInput<'a> {
     pub syn_fns: &'a BTreeMap<String, SynFunctionInfo>,
     pub llbc_fns: &'a BTreeMap<String, LlbcFunctionInfo>,
     pub llbc_path: Option<&'a Path>,
-    pub skipped_derived_helper_impls: usize,
+    pub skipped_derived_helper_impls: &'a [SkippedDerivedHelperImpl],
     pub lean_const_by_function: &'a BTreeMap<String, String>,
     pub proved_theorems: &'a BTreeSet<String>,
     pub elaborated_type_constants: &'a BTreeMap<String, BTreeSet<String>>,
@@ -1275,34 +1715,46 @@ pub struct CoverageEvalInput<'a> {
 
 /// Align every discovered Charon LLBC function/impl strictly 1-to-1 to its exact Lean
 /// fully-qualified constant name extracted from the assembled Lean modules.
-/// Never fuzzy-matches by short method name: trait impls MUST match uniquely by source span,
-/// method suffix, and self/trait identity (`SelfType`, `Trait`, `method`).
+/// Never fuzzy-matches by short method name, never blindly accepts missing Rust doc identity,
+/// and enforces strict reverse uniqueness (rejecting any many-to-one or ambiguous binding).
 pub fn build_lean_const_map(
     llbc_fns: &BTreeMap<String, LlbcFunctionInfo>,
     all_syn_fns: &BTreeMap<String, SynFunctionInfo>,
     extracted_decls: &[ExtractedLeanDecl],
-) -> BTreeMap<String, String> {
+) -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
+    let mut reverse_seen: BTreeMap<String, String> = BTreeMap::new();
     for (func_path, llbc) in llbc_fns {
         let syn_info = all_syn_fns.get(func_path);
         let is_trait_impl =
             syn_info.map(|s| s.is_trait_impl).unwrap_or(false) || func_path.contains(" as ");
-        if is_trait_impl {
-            if let Some(fqn) =
-                match_trait_impl_lean_const(func_path, llbc, syn_info, extracted_decls)
-            {
-                map.insert(func_path.clone(), fqn);
+        let resolved = if is_trait_impl {
+            match_trait_impl_lean_const(func_path, llbc, syn_info, extracted_decls)?
+        } else {
+            match_non_trait_lean_const(func_path, llbc, extracted_decls)?
+        };
+        if let Some(fqn) = resolved {
+            if let Some(prev_fn) = reverse_seen.insert(fqn.clone(), func_path.clone()) {
+                bail!(
+                    "ambiguous many-to-one Lean constant binding: `{prev_fn}` and `{func_path}` both resolved to `{fqn}`"
+                );
             }
-            continue;
-        }
-        let expected = func_path.replace("::", ".");
-        if extracted_decls.is_empty() || extracted_decls.iter().any(|d| d.lean_fqn == expected) {
-            map.insert(func_path.clone(), expected);
-        } else if let Some(fqn) = match_by_exact_span(llbc, func_path, extracted_decls) {
             map.insert(func_path.clone(), fqn);
         }
     }
-    map
+    Ok(map)
+}
+
+fn match_non_trait_lean_const(
+    func_path: &str,
+    llbc: &LlbcFunctionInfo,
+    extracted_decls: &[ExtractedLeanDecl],
+) -> Result<Option<String>> {
+    let expected = func_path.replace("::", ".");
+    if extracted_decls.is_empty() || extracted_decls.iter().any(|d| d.lean_fqn == expected) {
+        return Ok(Some(expected));
+    }
+    match_by_exact_span(llbc, func_path, extracted_decls)
 }
 
 fn match_trait_impl_lean_const(
@@ -1310,54 +1762,72 @@ fn match_trait_impl_lean_const(
     llbc: &LlbcFunctionInfo,
     syn_info: Option<&SynFunctionInfo>,
     decls: &[ExtractedLeanDecl],
-) -> Option<String> {
-    let method_name = func_path.rsplit("::").next()?;
+) -> Result<Option<String>> {
+    let Some(method_name) = func_path.rsplit("::").next() else {
+        return Ok(None);
+    };
     let method_suffix = format!(".{method_name}");
-    let (file, line) = (llbc.rel_file.as_deref()?, llbc.line?);
+    let (Some(file), Some(line)) = (llbc.rel_file.as_deref(), llbc.line) else {
+        return Ok(None);
+    };
     let self_ty = syn_info.and_then(|s| s.self_type.as_deref());
-    let trait_short = syn_info
-        .and_then(|s| s.trait_path.as_deref())
-        .and_then(|p| p.rsplit("::").next());
+    let trait_path = syn_info.and_then(|s| s.trait_path.as_deref());
 
-    let mut matches: Vec<&ExtractedLeanDecl> = decls
+    let span_candidates: Vec<&ExtractedLeanDecl> = decls
         .iter()
         .filter(|d| {
             d.lean_fqn.ends_with(&method_suffix)
                 && d.lean_fqn.contains(".Insts.")
                 && d.source_file.as_deref() == Some(file)
                 && d.source_line == Some(line)
-                && doc_matches_trait_identity(d.rust_doc_path.as_deref(), self_ty, trait_short)
+                && col_compatible(llbc.col, d.source_col)
         })
         .collect();
-    if matches.len() > 1 {
-        if let Some(col) = llbc.col {
-            matches.retain(|d| d.source_col == Some(col));
-        }
+
+    if let Some(missing) = span_candidates.iter().find(|d| d.rust_doc_path.is_none()) {
+        bail!(
+            "extracted Lean trait impl `{}` matching `{func_path}` at `{file}:{line}` lacks Rust doc identity; refusing unverified binding",
+            missing.lean_fqn
+        );
     }
-    (matches.len() == 1).then(|| matches[0].lean_fqn.clone())
+
+    let matches: Vec<&ExtractedLeanDecl> = span_candidates
+        .into_iter()
+        .filter(|d| {
+            d.rust_doc_path
+                .as_deref()
+                .map(|doc| doc_matches_trait_identity(doc, self_ty, trait_path))
+                .unwrap_or(false)
+        })
+        .collect();
+
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(Some(matches[0].lean_fqn.clone())),
+        n => bail!(
+            "ambiguous Lean constant mapping for trait impl `{func_path}` at `{file}:{line}`: matched {n} declarations"
+        ),
+    }
 }
 
-fn doc_matches_trait_identity(
-    rust_doc_path: Option<&str>,
-    self_ty: Option<&str>,
-    trait_short: Option<&str>,
-) -> bool {
-    let Some(doc) = rust_doc_path else {
-        return true;
+fn col_compatible(llbc_col: Option<usize>, lean_col: Option<usize>) -> bool {
+    match (llbc_col, lean_col) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+fn doc_matches_trait_identity(doc: &str, self_ty: Option<&str>, trait_path: Option<&str>) -> bool {
+    let Some((doc_trait, doc_self)) = parse_impl_doc_trait_and_target(doc) else {
+        return false;
     };
     if let Some(ty) = self_ty {
-        let has_for_ty = doc.contains(&format!("for {ty}"))
-            || doc.contains(&format!("::{ty}}}"))
-            || doc.contains(&format!("::{ty}<"));
-        if !has_for_ty {
+        if !syn_self_type_compatible(Some(ty), doc_self) {
             return false;
         }
     }
-    if let Some(tr) = trait_short {
-        let has_trait = doc.contains(&format!("impl {tr} "))
-            || doc.contains(&format!("::{tr} "))
-            || doc.contains(&format!("::{tr}<"));
-        if !has_trait {
+    if let Some(tr) = trait_path {
+        if !trait_paths_compatible(Some(tr), Some(doc_trait)) {
             return false;
         }
     }
@@ -1368,19 +1838,30 @@ fn match_by_exact_span(
     llbc: &LlbcFunctionInfo,
     func_path: &str,
     decls: &[ExtractedLeanDecl],
-) -> Option<String> {
-    let method_name = func_path.rsplit("::").next()?;
+) -> Result<Option<String>> {
+    let Some(method_name) = func_path.rsplit("::").next() else {
+        return Ok(None);
+    };
     let method_suffix = format!(".{method_name}");
-    let (file, line) = (llbc.rel_file.as_deref()?, llbc.line?);
+    let (Some(file), Some(line)) = (llbc.rel_file.as_deref(), llbc.line) else {
+        return Ok(None);
+    };
     let matches: Vec<&ExtractedLeanDecl> = decls
         .iter()
         .filter(|d| {
             (d.lean_fqn == method_name || d.lean_fqn.ends_with(&method_suffix))
                 && d.source_file.as_deref() == Some(file)
                 && d.source_line == Some(line)
+                && col_compatible(llbc.col, d.source_col)
         })
         .collect();
-    (matches.len() == 1).then(|| matches[0].lean_fqn.clone())
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(Some(matches[0].lean_fqn.clone())),
+        n => bail!(
+            "ambiguous Lean constant span mapping for `{func_path}` at `{file}:{line}`: matched {n} declarations"
+        ),
+    }
 }
 
 /// Cross-check `syn` functions, Charon `.llbc` functions & call graph, contract obligations/waivers,
@@ -1409,7 +1890,7 @@ pub fn evaluate_obligation_coverage(input: &CoverageEvalInput<'_>) -> CoverageRe
     let mut summary = CoverageSummary {
         discovered_syn_functions: input.syn_fns.len(),
         discovered_llbc_functions: input.llbc_fns.len(),
-        skipped_derived_helper_impls: input.skipped_derived_helper_impls,
+        skipped_derived_helper_impls: input.skipped_derived_helper_impls.len(),
         ..CoverageSummary::default()
     };
     let mut records = Vec::new();
@@ -1447,6 +1928,7 @@ pub fn evaluate_obligation_coverage(input: &CoverageEvalInput<'_>) -> CoverageRe
         llbc_path: input.llbc_path.map(|p| p.display().to_string()),
         summary,
         functions: records,
+        skipped_derived_helper_impls: input.skipped_derived_helper_impls.to_vec(),
         pending_obligations: pending,
         errors,
     }
@@ -1676,6 +2158,29 @@ fn evaluate_mapping_grounding(
     mapped_theorems: &[String],
     input: &CoverageEvalInput<'_>,
 ) -> String {
+    // Hardened baseline path: for ANY function registered in `baseline.obligations`, EVERY
+    // baseline-registered theorem and every mapped theorem MUST directly bind to this target
+    // function/impl's real Lean elaborated type constant. Appending extra theorems in the
+    // candidate NEVER relaxes a baseline function to fall back to `transitive_llbc_call`.
+    if let Some(base_thms) = input
+        .baseline_contract
+        .and_then(|base| base.obligations.get(func_path))
+    {
+        let base_all_direct = !base_thms.is_empty()
+            && base_thms
+                .iter()
+                .all(|thm| theorem_directly_references_fn(thm, func_path, input));
+        let cand_all_direct = !mapped_theorems.is_empty()
+            && mapped_theorems
+                .iter()
+                .all(|thm| theorem_directly_references_fn(thm, func_path, input));
+        return if base_all_direct && cand_all_direct {
+            "baseline_approved".to_string()
+        } else {
+            "ungrounded_pending_arbitration".to_string()
+        };
+    }
+
     let mut has_direct = false;
     let mut has_transitive = false;
 
@@ -1697,16 +2202,6 @@ fn evaluate_mapping_grounding(
         }
     }
 
-    // Hardened baseline path: baseline registration alone (or mere call reachability without
-    // direct elaborated type constant binding) NEVER bypasses elaborated-constant grounding.
-    if is_baseline_approved_mapping(func_path, mapped_theorems, input.baseline_contract) {
-        return if has_direct {
-            "baseline_approved".to_string()
-        } else {
-            "ungrounded_pending_arbitration".to_string()
-        };
-    }
-
     if has_direct {
         "direct_elaborated_type_reference".to_string()
     } else if has_transitive {
@@ -1716,22 +2211,20 @@ fn evaluate_mapping_grounding(
     }
 }
 
-fn is_baseline_approved_mapping(
+fn theorem_directly_references_fn(
+    thm_name: &str,
     func_path: &str,
-    mapped_theorems: &[String],
-    baseline: Option<&ResolvedContract>,
+    input: &CoverageEvalInput<'_>,
 ) -> bool {
-    let Some(base) = baseline else {
+    let Some(elaborated_consts) = input.elaborated_type_constants.get(thm_name) else {
         return false;
     };
-    let Some(base_thms) = base.obligations.get(func_path) else {
-        return false;
-    };
-    let base_set: BTreeSet<&str> = base_thms.iter().map(String::as_str).collect();
-    !mapped_theorems.is_empty()
-        && mapped_theorems
-            .iter()
-            .all(|t| base_set.contains(t.as_str()))
+    let referenced_fns = find_elaborated_local_fns(
+        elaborated_consts,
+        input.llbc_fns,
+        input.lean_const_by_function,
+    );
+    referenced_fns.contains(func_path)
 }
 
 fn find_elaborated_local_fns(
@@ -2107,7 +2600,7 @@ theorems = ["outer_ok"]
             syn_fns: &syn_fns,
             llbc_fns: &llbc_fns,
             llbc_path: None,
-            skipped_derived_helper_impls: 0,
+            skipped_derived_helper_impls: &[],
             lean_const_by_function: &lean_consts,
             proved_theorems: &proved,
             elaborated_type_constants: &elaborated,
@@ -2203,7 +2696,7 @@ theorems = ["outer_ok"]
             syn_fns: &syn_fns,
             llbc_fns: &llbc_fns,
             llbc_path: None,
-            skipped_derived_helper_impls: 0,
+            skipped_derived_helper_impls: &[],
             lean_const_by_function: &lean_consts,
             proved_theorems: &proved,
             elaborated_type_constants: &elaborated,
@@ -2224,7 +2717,7 @@ theorems = ["outer_ok"]
             syn_fns: &syn_fns,
             llbc_fns: &llbc_fns,
             llbc_path: None,
-            skipped_derived_helper_impls: 0,
+            skipped_derived_helper_impls: &[],
             lean_const_by_function: &lean_consts,
             proved_theorems: &proved,
             elaborated_type_constants: &BTreeMap::new(),
@@ -2286,8 +2779,20 @@ impl Scorer for PolicyB {
 
         let syn_scan =
             scan_rust_crate_full(dir.path(), "tr_demo", &CoverageConfig::default()).unwrap();
-        assert!(syn_scan.derive_spans.contains(&("src/lib.rs".into(), 1)));
-        assert!(syn_scan.derive_spans.contains(&("src/lib.rs".into(), 3)));
+        assert!(syn_scan
+            .derive_sites
+            .iter()
+            .any(|s| s.rel_file == "src/lib.rs"
+                && s.start_line == 1
+                && s.target_type_short == "PolicyA"
+                && s.derived_traits.contains("Clone")));
+        assert!(syn_scan
+            .derive_sites
+            .iter()
+            .any(|s| s.rel_file == "src/lib.rs"
+                && s.start_line == 3
+                && s.target_type_short == "PolicyB"
+                && s.derived_traits.contains("Clone")));
         assert!(syn_scan
             .filtered_fns
             .contains_key("tr_demo::<PolicyA as Evaluator>::evaluate"));
@@ -2311,16 +2816,20 @@ impl Scorer for PolicyB {
   "translated": {
     "crate_name": "tr_demo",
     "files": [{"id": 0, "name": {"Local": "src/lib.rs"}}],
+    "type_decls": [
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["tr_demo", 0]}, {"Ident": ["PolicyA", 0]}]}},
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["tr_demo", 0]}, {"Ident": ["PolicyB", 0]}]}}
+    ],
     "trait_decls": [
       {"item_meta": {"is_local": false, "name": [{"Ident": ["core", 0]}, {"Ident": ["clone", 0]}, {"Ident": ["Clone", 0]}]}},
       {"item_meta": {"is_local": true, "name": [{"Ident": ["tr_demo", 0]}, {"Ident": ["Evaluator", 0]}]}},
       {"item_meta": {"is_local": true, "name": [{"Ident": ["tr_demo", 0]}, {"Ident": ["Scorer", 0]}]}}
     ],
     "trait_impls": [
-      {"impl_trait": {"id": 0}, "methods": []},
-      {"impl_trait": {"id": 1}, "methods": []},
-      {"impl_trait": {"id": 2}, "methods": []},
-      {"impl_trait": {"id": 1}, "methods": []}
+      {"impl_trait": {"id": 0, "generics": {"types": [{"Adt": {"id": 0}}]}}, "methods": []},
+      {"impl_trait": {"id": 1, "generics": {"types": [{"Adt": {"id": 0}}]}}, "methods": []},
+      {"impl_trait": {"id": 2, "generics": {"types": [{"Adt": {"id": 0}}]}}, "methods": []},
+      {"impl_trait": {"id": 1, "generics": {"types": [{"Adt": {"id": 1}}]}}, "methods": []}
     ],
     "fun_decls": [
       {"item_meta": {"is_local": true, "name": [{"Ident": ["tr_demo", 0]}, {"Impl": {"Trait": 0}}, {"Ident": ["clone", 0]}], "span": {"Untagged": {"data": {"file_id": 0, "beg": {"line": 1, "col": 9}}}}}},
@@ -2337,10 +2846,18 @@ impl Scorer for PolicyB {
             dir.path(),
             "tr_demo",
             &syn_scan.all_fns,
-            &syn_scan.derive_spans,
+            &syn_scan.derive_sites,
         )
         .unwrap();
-        assert_eq!(llbc.skipped_derived_helper_impls, 1);
+        assert_eq!(llbc.skipped_derived_helper_impls.len(), 1);
+        assert_eq!(
+            llbc.skipped_derived_helper_impls[0].trait_path,
+            "core::clone::Clone"
+        );
+        assert_eq!(
+            llbc.skipped_derived_helper_impls[0].self_type.as_deref(),
+            Some("tr_demo::PolicyA")
+        );
         assert_eq!(llbc.functions.len(), 3);
         assert!(llbc
             .functions
@@ -2385,7 +2902,7 @@ impl Scorer for PolicyB {
             },
         ];
         let lean_consts =
-            build_lean_const_map(&llbc.functions, &syn_scan.all_fns, &extracted_decls);
+            build_lean_const_map(&llbc.functions, &syn_scan.all_fns, &extracted_decls).unwrap();
         assert_eq!(
             lean_consts["tr_demo::<PolicyA as Evaluator>::evaluate"],
             "tr_demo.PolicyA.Insts.Tr_demoEvaluator.evaluate"
@@ -2432,13 +2949,14 @@ theorems = ["thm_eval_a"]
             syn_fns: &syn_scan.filtered_fns,
             llbc_fns: &llbc.functions,
             llbc_path: Some(&llbc.llbc_path),
-            skipped_derived_helper_impls: llbc.skipped_derived_helper_impls,
+            skipped_derived_helper_impls: &llbc.skipped_derived_helper_impls,
             lean_const_by_function: &lean_consts,
             proved_theorems: &proved,
             elaborated_type_constants: &elaborated,
         });
         assert!(!rep.passed);
         assert_eq!(rep.summary.skipped_derived_helper_impls, 1);
+        assert_eq!(rep.skipped_derived_helper_impls.len(), 1);
         // PolicyA as Evaluator -> baseline_approved (direct elaborated match!)
         let eval_a = rep
             .functions
@@ -2555,7 +3073,7 @@ theorems = ["outer_ok"]
             syn_fns: &syn_fns,
             llbc_fns: &llbc_fns,
             llbc_path: None,
-            skipped_derived_helper_impls: 0,
+            skipped_derived_helper_impls: &[],
             lean_const_by_function: &lean_consts,
             proved_theorems: &proved,
             elaborated_type_constants: &elaborated,
@@ -2576,5 +3094,374 @@ theorems = ["outer_ok"]
         assert_eq!(rep.summary.ungrounded_mappings, 1);
         assert_eq!(rep.summary.llbc_only_functions, 1);
         assert_eq!(rep.summary.unmapped_functions, 1);
+
+        // Defect E regression: candidate appends a SECOND proved theorem `outer_ok_2` (which ALSO
+        // only references `demo::outer`) to baseline function `demo::helper` -> MUST NOT relax to
+        // `transitive_llbc_call`, MUST remain `ungrounded_pending_arbitration`!
+        let cand_path = dir.path().join("proofs/candidate-contract.toml");
+        fs::write(
+            &cand_path,
+            r#"version = 1
+mode = "critical"
+[lean]
+specs = ["proofs/Spec.lean"]
+[[theorems]]
+name = "outer_ok"
+statement = "theorem outer_ok : True"
+[[theorems]]
+name = "outer_ok_2"
+statement = "theorem outer_ok_2 : True"
+[[obligations]]
+function = "demo::outer"
+theorems = ["outer_ok"]
+[[obligations]]
+function = "demo::helper"
+theorems = ["outer_ok", "outer_ok_2"]
+"#,
+        )
+        .unwrap();
+        let cand = crate::contract::load_formal_contract(&cand_path).unwrap();
+        let proved2 = BTreeSet::from(["outer_ok".to_string(), "outer_ok_2".to_string()]);
+        let elaborated2 = BTreeMap::from([
+            (
+                "outer_ok".to_string(),
+                BTreeSet::from(["demo.outer".to_string()]),
+            ),
+            (
+                "outer_ok_2".to_string(),
+                BTreeSet::from(["demo.outer".to_string()]),
+            ),
+        ]);
+        let mut llbc_only_two = llbc_fns.clone();
+        llbc_only_two.remove("demo::moved::secret_logic");
+        let rep_append = evaluate_obligation_coverage(&CoverageEvalInput {
+            contract: &cand,
+            baseline_contract: Some(&contract),
+            syn_fns: &syn_fns,
+            llbc_fns: &llbc_only_two,
+            llbc_path: None,
+            skipped_derived_helper_impls: &[],
+            lean_const_by_function: &lean_consts,
+            proved_theorems: &proved2,
+            elaborated_type_constants: &elaborated2,
+        });
+        assert!(!rep_append.passed);
+        let helper_app = rep_append
+            .functions
+            .iter()
+            .find(|f| f.function == "demo::helper")
+            .unwrap();
+        assert_eq!(
+            helper_app.mapping_grounding,
+            "ungrounded_pending_arbitration"
+        );
+        assert_eq!(rep_append.summary.ungrounded_mappings, 1);
+    }
+
+    #[test]
+    fn syn_preserves_qualified_self_and_rejects_missing_doc_or_many_to_one_lean_const() {
+        // 1. Same module: `#[cfg(not(hax))] impl Evaluator for a::Policy` + `impl Evaluator for b::Policy`
+        //    MUST NOT collide in `syn` and MUST report `a::Policy` as `syn_only_unextracted`.
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("proofs/lean/llbc")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"qual_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            r#"pub mod a { pub struct Policy; }
+pub mod b { pub struct Policy; }
+pub trait Evaluator { fn evaluate(&self, x: u32) -> u32; }
+#[cfg(not(hax))]
+impl Evaluator for a::Policy {
+    fn evaluate(&self, x: u32) -> u32 { x }
+}
+impl Evaluator for b::Policy {
+    fn evaluate(&self, x: u32) -> u32 { x + 1 }
+}
+"#,
+        )
+        .unwrap();
+
+        let scan =
+            scan_rust_crate_full(dir.path(), "qual_demo", &CoverageConfig::default()).unwrap();
+        assert!(scan
+            .filtered_fns
+            .contains_key("qual_demo::<a::Policy as Evaluator>::evaluate"));
+        assert!(scan
+            .filtered_fns
+            .contains_key("qual_demo::<b::Policy as Evaluator>::evaluate"));
+
+        // LLBC contains only `b::Policy` (line 9) -> `a::Policy` MUST be `syn_only_unextracted`
+        fs::write(
+            dir.path().join("proofs/lean/llbc/qual_demo.llbc"),
+            r#"{
+  "charon_version": "0.1.333",
+  "has_errors": false,
+  "translated": {
+    "crate_name": "qual_demo",
+    "files": [{"id": 0, "name": {"Local": "src/lib.rs"}}],
+    "type_decls": [
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["qual_demo", 0]}, {"Ident": ["b", 0]}, {"Ident": ["Policy", 0]}]}}
+    ],
+    "trait_decls": [
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["qual_demo", 0]}, {"Ident": ["Evaluator", 0]}]}}
+    ],
+    "trait_impls": [
+      {"impl_trait": {"id": 0, "generics": {"types": [{"Adt": {"id": 0}}]}}, "methods": []}
+    ],
+    "fun_decls": [
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["qual_demo", 0]}, {"Impl": {"Trait": 0}}, {"Ident": ["evaluate", 0]}], "span": {"Untagged": {"data": {"file_id": 0, "beg": {"line": 9, "col": 4}}}}}}
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+        let llbc = parse_charon_llbc_with_context(
+            dir.path(),
+            "qual_demo",
+            &scan.all_fns,
+            &scan.derive_sites,
+        )
+        .unwrap();
+        assert_eq!(llbc.functions.len(), 1);
+        assert!(llbc
+            .functions
+            .contains_key("qual_demo::<b::Policy as Evaluator>::evaluate"));
+
+        fs::write(dir.path().join("proofs/Spec.lean"), "").unwrap();
+        let cp = dir.path().join("proofs/formal-contract.toml");
+        fs::write(
+            &cp,
+            r#"version = 1
+mode = "critical"
+[lean]
+specs = ["proofs/Spec.lean"]
+[[theorems]]
+name = "b_ok"
+statement = "theorem b_ok : True"
+[[obligations]]
+function = "qual_demo::<b::Policy as Evaluator>::evaluate"
+theorems = ["b_ok"]
+"#,
+        )
+        .unwrap();
+        let contract = crate::contract::load_formal_contract(&cp).unwrap();
+        let rep = evaluate_obligation_coverage(&CoverageEvalInput {
+            contract: &contract,
+            baseline_contract: None,
+            syn_fns: &scan.filtered_fns,
+            llbc_fns: &llbc.functions,
+            llbc_path: Some(&llbc.llbc_path),
+            skipped_derived_helper_impls: &llbc.skipped_derived_helper_impls,
+            lean_const_by_function: &BTreeMap::from([(
+                "qual_demo::<b::Policy as Evaluator>::evaluate".into(),
+                "qual_demo.b.Policy.Insts.Qual_demoEvaluator.evaluate".into(),
+            )]),
+            proved_theorems: &BTreeSet::from(["b_ok".into()]),
+            elaborated_type_constants: &BTreeMap::from([(
+                "b_ok".into(),
+                BTreeSet::from(["qual_demo.b.Policy.Insts.Qual_demoEvaluator.evaluate".into()]),
+            )]),
+        });
+        assert!(!rep.passed);
+        assert_eq!(rep.summary.syn_only_unextracted_functions, 1);
+        assert!(rep.functions.iter().any(|f| {
+            f.function == "qual_demo::<a::Policy as Evaluator>::evaluate"
+                && f.registration_status == "syn_only_unextracted"
+        }));
+
+        // 2. Same-line two same-name trait methods with ONE doc-less Lean decl -> Fail-Closed Err!
+        let mut two_llbc = BTreeMap::new();
+        two_llbc.insert(
+            "demo::<A as Tr>::run".into(),
+            LlbcFunctionInfo {
+                path: "demo::<A as Tr>::run".into(),
+                rel_file: Some("src/lib.rs".into()),
+                line: Some(10),
+                col: Some(4),
+                direct_callees: BTreeSet::new(),
+            },
+        );
+        two_llbc.insert(
+            "demo::<B as Tr>::run".into(),
+            LlbcFunctionInfo {
+                path: "demo::<B as Tr>::run".into(),
+                rel_file: Some("src/lib.rs".into()),
+                line: Some(10),
+                col: Some(4),
+                direct_callees: BTreeSet::new(),
+            },
+        );
+        let docless_decl = vec![ExtractedLeanDecl {
+            lean_fqn: "demo.A.Insts.DemoTr.run".into(),
+            module_name: "Demo.Extraction.Funs".into(),
+            rust_doc_path: None,
+            source_file: Some("src/lib.rs".into()),
+            source_line: Some(10),
+            source_col: Some(4),
+        }];
+        let err_docless = build_lean_const_map(&two_llbc, &BTreeMap::new(), &docless_decl)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_docless.contains("lacks Rust doc identity"),
+            "expected missing-doc rejection, got: {err_docless}"
+        );
+
+        // 3. Many-to-one attempt (two distinct functions matching the same Lean constant) -> Err!
+        let shared_decl = vec![ExtractedLeanDecl {
+            lean_fqn: "demo.A.Insts.DemoTr.run".into(),
+            module_name: "Demo.Extraction.Funs".into(),
+            rust_doc_path: Some("demo::{impl demo::Tr for demo::A}::run".into()),
+            source_file: Some("src/lib.rs".into()),
+            source_line: Some(10),
+            source_col: Some(4),
+        }];
+        let err_m2o = build_lean_const_map(&two_llbc, &BTreeMap::new(), &shared_decl)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_m2o.contains("ambiguous many-to-one Lean constant binding"),
+            "expected many-to-one rejection, got: {err_m2o}"
+        );
+
+        // 4. Duplicate syn normalized key in the same module -> Fail-Closed Err (never silently overwrite)
+        let dup_dir = tempdir().unwrap();
+        fs::create_dir_all(dup_dir.path().join("src")).unwrap();
+        fs::write(
+            dup_dir.path().join("Cargo.toml"),
+            "[package]\nname = \"dup_syn\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dup_dir.path().join("src/lib.rs"),
+            r#"pub struct P;
+pub trait Ev { fn eval(&self, x: u32) -> u32; }
+#[cfg(feature = "a")]
+impl Ev for P { fn eval(&self, x: u32) -> u32 { x } }
+#[cfg(not(feature = "a"))]
+impl Ev for P { fn eval(&self, x: u32) -> u32 { x + 1 } }
+"#,
+        )
+        .unwrap();
+        let dup_err = scan_rust_crate_full(dup_dir.path(), "dup_syn", &CoverageConfig::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup_err.contains("ambiguous duplicate Rust syn function/impl key"),
+            "expected duplicate syn key rejection, got: {dup_err}"
+        );
+    }
+
+    #[test]
+    fn handwritten_standard_trait_and_same_line_ref_impl_never_skipped_as_derive() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("proofs/lean/llbc")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"derive_guard\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        // Line 1 combines `#[derive(Clone)] pub struct A;` with `pub struct B;` and
+        // `impl Default for &B { fn default() -> Self { ... } }` on the SAME line!
+        // Line 3 is a handwritten `impl Default for Policy`.
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            concat!(
+                "#[derive(Clone)] pub struct A; pub struct B; impl Default for &B { fn default() -> Self { loop {} } }\n",
+                "pub struct Policy { pub x: u32 }\n",
+                "impl Default for Policy { fn default() -> Self { Policy { x: 7 } } }\n",
+            ),
+        )
+        .unwrap();
+
+        let scan =
+            scan_rust_crate_full(dir.path(), "derive_guard", &CoverageConfig::default()).unwrap();
+        // `syn` MUST record BOTH `impl Default for &B` AND handwritten `impl Default for Policy`!
+        assert!(
+            scan.filtered_fns
+                .contains_key("derive_guard::<&B as Default>::default"),
+            "non-path &B trait impl must be captured by syn: {:?}",
+            scan.filtered_fns.keys().collect::<Vec<_>>()
+        );
+        assert!(scan
+            .filtered_fns
+            .contains_key("derive_guard::<Policy as Default>::default"));
+        assert_eq!(scan.derive_sites.len(), 1);
+        assert_eq!(scan.derive_sites[0].target_type_short, "A");
+        assert!(scan.derive_sites[0].derived_traits.contains("Clone"));
+        assert!(!scan.derive_sites[0].derived_traits.contains("Default"));
+
+        // LLBC reports:
+        // - derived `Clone` on A at line 1 col 9 -> skipped (derive_macro)
+        // - handwritten `Default` on `&B` at line 1 col 67 -> MUST NOT be skipped!
+        // - handwritten `Default` on `Policy` at line 3 col 26 -> MUST NOT be skipped!
+        fs::write(
+            dir.path().join("proofs/lean/llbc/derive_guard.llbc"),
+            r#"{
+  "charon_version": "0.1.333",
+  "has_errors": false,
+  "translated": {
+    "crate_name": "derive_guard",
+    "files": [{"id": 0, "name": {"Local": "src/lib.rs"}}],
+    "type_decls": [
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["derive_guard", 0]}, {"Ident": ["A", 0]}]}},
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["derive_guard", 0]}, {"Ident": ["B", 0]}]}},
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["derive_guard", 0]}, {"Ident": ["Policy", 0]}]}}
+    ],
+    "trait_decls": [
+      {"item_meta": {"is_local": false, "name": [{"Ident": ["core", 0]}, {"Ident": ["clone", 0]}, {"Ident": ["Clone", 0]}]}},
+      {"item_meta": {"is_local": false, "name": [{"Ident": ["core", 0]}, {"Ident": ["default", 0]}, {"Ident": ["Default", 0]}]}}
+    ],
+    "trait_impls": [
+      {"impl_trait": {"id": 0, "generics": {"types": [{"Adt": {"id": 0}}]}}, "methods": []},
+      {"impl_trait": {"id": 1, "generics": {"types": [{"Ref": [0, {"Adt": {"id": 1}}, "Shared"]}]}}, "methods": []},
+      {"impl_trait": {"id": 1, "generics": {"types": [{"Adt": {"id": 2}}]}}, "methods": []}
+    ],
+    "fun_decls": [
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["derive_guard", 0]}, {"Impl": {"Trait": 0}}, {"Ident": ["clone", 0]}], "span": {"Untagged": {"data": {"file_id": 0, "beg": {"line": 1, "col": 9}}}}}},
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["derive_guard", 0]}, {"Impl": {"Trait": 1}}, {"Ident": ["default", 0]}], "span": {"Untagged": {"data": {"file_id": 0, "beg": {"line": 1, "col": 67}}}}}},
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["derive_guard", 0]}, {"Impl": {"Trait": 2}}, {"Ident": ["default", 0]}], "span": {"Untagged": {"data": {"file_id": 0, "beg": {"line": 3, "col": 26}}}}}}
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+
+        let llbc = parse_charon_llbc_with_context(
+            dir.path(),
+            "derive_guard",
+            &scan.all_fns,
+            &scan.derive_sites,
+        )
+        .unwrap();
+        assert_eq!(llbc.skipped_derived_helper_impls.len(), 1);
+        assert_eq!(
+            llbc.skipped_derived_helper_impls[0].trait_path,
+            "core::clone::Clone"
+        );
+        assert!(llbc
+            .functions
+            .contains_key("derive_guard::<&B as Default>::default"));
+        assert!(llbc
+            .functions
+            .contains_key("derive_guard::<Policy as Default>::default"));
+
+        // Even if syn did NOT contain `&B` (simulating unmatched LLBC), `#[derive(Clone)]` on A
+        // on line 1 STILL must NOT cause `core::default::Default` on `&B` to be skipped!
+        let llbc_no_syn = parse_charon_llbc_with_context(
+            dir.path(),
+            "derive_guard",
+            &BTreeMap::new(),
+            &scan.derive_sites,
+        )
+        .unwrap();
+        assert_eq!(llbc_no_syn.skipped_derived_helper_impls.len(), 1);
+        assert_eq!(llbc_no_syn.functions.len(), 2);
     }
 }
