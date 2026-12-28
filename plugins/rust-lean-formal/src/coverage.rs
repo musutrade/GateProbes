@@ -392,6 +392,7 @@ pub fn scan_rust_crate_full_with_cfg(
         scan_rust_file(
             crate_root,
             &entry,
+            true,
             &mod_prefix,
             &[],
             cfg_filter,
@@ -438,9 +439,17 @@ fn resolve_crate_entry_files(crate_root: &Path) -> Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
+#[derive(Clone, Copy)]
+struct SynModDirScope<'a> {
+    attr_base: &'a Path,
+    inline_child_base: &'a Path,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_rust_file(
     crate_root: &Path,
     file_path: &Path,
+    is_mod_rs: bool,
     mod_prefix: &[String],
     inherited_cfgs: &[String],
     cfg_filter: &ActiveCfgFilter,
@@ -456,11 +465,25 @@ fn scan_rust_file(
         .unwrap_or(file_path)
         .to_string_lossy()
         .replace('\\', "/");
+    let attr_base = file_path.parent().unwrap_or_else(|| Path::new("."));
+    let inline_child_base = if is_mod_rs {
+        attr_base.to_path_buf()
+    } else {
+        match file_path.file_stem() {
+            Some(stem) => attr_base.join(stem),
+            None => attr_base.to_path_buf(),
+        }
+    };
+    let scope = SynModDirScope {
+        attr_base,
+        inline_child_base: &inline_child_base,
+    };
 
     scan_items(
         crate_root,
         file_path,
         &rel_file,
+        scope,
         &parsed.items,
         mod_prefix,
         inherited_cfgs,
@@ -475,6 +498,7 @@ fn scan_items(
     crate_root: &Path,
     current_file: &Path,
     rel_file: &str,
+    scope: SynModDirScope<'_>,
     items: &[Item],
     mod_prefix: &[String],
     inherited_cfgs: &[String],
@@ -524,6 +548,7 @@ fn scan_items(
                     crate_root,
                     current_file,
                     rel_file,
+                    scope,
                     item_mod,
                     mod_prefix,
                     inherited_cfgs,
@@ -799,6 +824,7 @@ fn scan_mod_item(
     crate_root: &Path,
     current_file: &Path,
     rel_file: &str,
+    scope: SynModDirScope<'_>,
     item_mod: &ItemMod,
     mod_prefix: &[String],
     inherited_cfgs: &[String],
@@ -809,15 +835,27 @@ fn scan_mod_item(
     if is_excluded_by_active_cfg(&item_mod.attrs, cfg_filter) {
         return Ok(());
     }
+    let mod_name = item_mod.ident.to_string();
     let mut next_prefix = mod_prefix.to_vec();
-    next_prefix.push(item_mod.ident.to_string());
+    next_prefix.push(mod_name.clone());
     let next_cfgs = merge_cfgs(inherited_cfgs, &item_mod.attrs);
 
     if let Some((_, inline_items)) = &item_mod.content {
+        let next_dir = match extract_active_path_attr(&item_mod.attrs, cfg_filter) {
+            Some(custom_rel) => {
+                resolve_custom_mod_dir(crate_root, scope.attr_base, &mod_name, &custom_rel)?
+            }
+            None => scope.inline_child_base.join(&mod_name),
+        };
+        let child_scope = SynModDirScope {
+            attr_base: &next_dir,
+            inline_child_base: &next_dir,
+        };
         return scan_items(
             crate_root,
             current_file,
             rel_file,
+            child_scope,
             inline_items,
             &next_prefix,
             &next_cfgs,
@@ -827,15 +865,18 @@ fn scan_mod_item(
         );
     }
 
-    let child_file = resolve_submodule_file(
+    let (child_file, child_is_mod_rs) = resolve_submodule_file(
         crate_root,
         current_file,
-        &item_mod.ident.to_string(),
+        scope,
+        &mod_name,
         &item_mod.attrs,
+        cfg_filter,
     )?;
     scan_rust_file(
         crate_root,
         &child_file,
+        child_is_mod_rs,
         &next_prefix,
         &next_cfgs,
         cfg_filter,
@@ -844,20 +885,47 @@ fn scan_mod_item(
     )
 }
 
+fn resolve_custom_mod_dir(
+    crate_root: &Path,
+    attr_base: &Path,
+    mod_name: &str,
+    custom_rel: &str,
+) -> Result<PathBuf> {
+    if Path::new(custom_rel).is_absolute() {
+        bail!(
+            "module `{mod_name}` declared absolute `#[path = \"{custom_rel}\"]` outside crate root"
+        );
+    }
+    let candidate = attr_base.join(custom_rel);
+    let canon_root = fs::canonicalize(crate_root)
+        .with_context(|| format!("canonicalize crate root {}", crate_root.display()))?;
+    if let Ok(canon_cand) = fs::canonicalize(&candidate) {
+        if !canon_cand.starts_with(&canon_root) {
+            bail!(
+                "module `{mod_name}` declared `#[path = \"{custom_rel}\"]` escaping crate root {}",
+                canon_root.display()
+            );
+        }
+        return Ok(canon_cand);
+    }
+    Ok(candidate)
+}
+
 fn resolve_submodule_file(
     crate_root: &Path,
     parent_file: &Path,
+    scope: SynModDirScope<'_>,
     mod_name: &str,
     attrs: &[Attribute],
-) -> Result<PathBuf> {
-    let parent_dir = parent_file.parent().unwrap_or_else(|| Path::new("."));
-    if let Some(custom_rel) = extract_path_attr(attrs) {
+    cfg_filter: &ActiveCfgFilter,
+) -> Result<(PathBuf, bool)> {
+    if let Some(custom_rel) = extract_active_path_attr(attrs, cfg_filter) {
         if Path::new(&custom_rel).is_absolute() {
             bail!(
                 "module `{mod_name}` declared absolute `#[path = \"{custom_rel}\"]` outside crate root"
             );
         }
-        let candidate = parent_dir.join(&custom_rel);
+        let candidate = scope.attr_base.join(&custom_rel);
         let canon_root = fs::canonicalize(crate_root)
             .with_context(|| format!("canonicalize crate root {}", crate_root.display()))?;
         if let Ok(canon_cand) = fs::canonicalize(&candidate) {
@@ -868,7 +936,7 @@ fn resolve_submodule_file(
                 );
             }
             if canon_cand.is_file() {
-                return Ok(canon_cand);
+                return Ok((canon_cand, true));
             }
         }
         bail!(
@@ -877,23 +945,13 @@ fn resolve_submodule_file(
         );
     }
 
-    let stem = parent_file
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    let search_dir = if matches!(stem, "lib" | "main" | "mod") {
-        parent_dir.to_path_buf()
-    } else {
-        parent_dir.join(stem)
-    };
-
-    let direct = search_dir.join(format!("{mod_name}.rs"));
+    let direct = scope.inline_child_base.join(format!("{mod_name}.rs"));
     if direct.is_file() {
-        return Ok(direct);
+        return Ok((direct, false));
     }
-    let nested = search_dir.join(mod_name).join("mod.rs");
+    let nested = scope.inline_child_base.join(mod_name).join("mod.rs");
     if nested.is_file() {
-        return Ok(nested);
+        return Ok((nested, true));
     }
     bail!(
         "could not locate module `{mod_name}` from {} (tried {} and {})",
@@ -903,16 +961,60 @@ fn resolve_submodule_file(
     )
 }
 
-fn extract_path_attr(attrs: &[Attribute]) -> Option<String> {
+fn extract_active_path_attr(attrs: &[Attribute], filter: &ActiveCfgFilter) -> Option<String> {
+    let mut found = None;
     for attr in attrs {
-        if !attr.path().is_ident("path") {
-            continue;
+        if attr.path().is_ident("path") {
+            if let Some(s) = parse_syn_path_str(&attr.meta) {
+                found = Some(s);
+            }
+        } else if attr.path().is_ident("cfg_attr") {
+            if let Some(s) = extract_active_cfg_attr_path(&attr.meta, filter, 0) {
+                found = Some(s);
+            }
         }
-        if let syn::Meta::NameValue(nv) = &attr.meta {
-            if let syn::Expr::Lit(expr_lit) = &nv.value {
-                if let syn::Lit::Str(lit_str) = &expr_lit.lit {
-                    return Some(lit_str.value());
-                }
+    }
+    found
+}
+
+fn extract_active_cfg_attr_path(
+    meta: &syn::Meta,
+    filter: &ActiveCfgFilter,
+    depth: usize,
+) -> Option<String> {
+    if depth >= 16 {
+        return None;
+    }
+    let syn::Meta::List(list) = meta else {
+        return None;
+    };
+    let items = list
+        .parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
+        .ok()?;
+    let cond = items.first()?;
+    if eval_cfg_meta(cond, filter) != Some(true) {
+        return None;
+    }
+    let mut found = None;
+    for inner in items.iter().skip(1) {
+        if inner.path().is_ident("path") {
+            if let Some(s) = parse_syn_path_str(inner) {
+                found = Some(s);
+            }
+        } else if inner.path().is_ident("cfg_attr") {
+            if let Some(s) = extract_active_cfg_attr_path(inner, filter, depth + 1) {
+                found = Some(s);
+            }
+        }
+    }
+    found
+}
+
+fn parse_syn_path_str(meta: &syn::Meta) -> Option<String> {
+    if let syn::Meta::NameValue(nv) = meta {
+        if let syn::Expr::Lit(expr_lit) = &nv.value {
+            if let syn::Lit::Str(lit_str) = &expr_lit.lit {
+                return Some(lit_str.value());
             }
         }
     }
@@ -7244,5 +7346,40 @@ theorems = ["t_ok"]
         let ft = parse_llbc_file_table_for_crate(&translated, "crates/consumer").unwrap();
         assert_eq!(ft.get(&0).map(String::as_str), Some("src/lib.rs"));
         assert_eq!(ft.get(&1).map(String::as_str), Some("sibling/src/lib.rs"));
+    }
+
+    #[test]
+    fn resolves_non_mod_rs_inline_submodule_path_attr() {
+        let dir = tempdir().unwrap();
+        let crate_dir = dir.path().join("crate_non_modrs");
+        fs::create_dir_all(crate_dir.join("src/b/inner")).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"crate_non_modrs\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub mod b;\npub fn check() -> bool { b::inner::data::flag() }\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("src/b.rs"),
+            "pub mod inner {\n    #[path = \"settings.inc\"]\n    pub mod data;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("src/b/inner/settings.inc"),
+            "pub fn flag() -> bool { false }\n",
+        )
+        .unwrap();
+        let scan = scan_rust_crate_full(&crate_dir, "crate_non_modrs", &CoverageConfig::default())
+            .unwrap();
+        assert!(
+            scan.all_fns
+                .contains_key("crate_non_modrs::b::inner::data::flag"),
+            "missing non-mod.rs inline submodule function: {:?}",
+            scan.all_fns.keys().collect::<Vec<_>>()
+        );
     }
 }
