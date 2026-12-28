@@ -1505,17 +1505,31 @@ fn reject_excluded_dir_file(
     file_path: &Path,
     label: &str,
 ) -> Result<(), WorkspacePrepError> {
-    let Ok(rel) = file_path.strip_prefix(crate_dir) else {
+    reject_excluded_dir_path(crate_dir, file_path, label, false)
+}
+
+fn reject_excluded_dir_path(
+    crate_dir: &Path,
+    target_path: &Path,
+    label: &str,
+    include_leaf: bool,
+) -> Result<(), WorkspacePrepError> {
+    let Ok(rel) = target_path.strip_prefix(crate_dir) else {
         return Ok(());
     };
     let mut cur = crate_dir.to_path_buf();
     let comps: Vec<_> = rel.components().collect();
-    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+    let check_len = if include_leaf {
+        comps.len()
+    } else {
+        comps.len().saturating_sub(1)
+    };
+    for comp in comps.iter().take(check_len) {
         cur.push(comp);
         let seg = comp.as_os_str().to_string_lossy();
         if should_skip_dir(&seg, &cur) {
             return Err(WorkspacePrepError::escape(
-                file_path.display().to_string(),
+                target_path.display().to_string(),
                 format!(
                     "`{label}` path `{}` resides inside excluded directory `{}`",
                     rel.display(),
@@ -1688,27 +1702,63 @@ fn precheck_crate_rust_path_attrs(
     _parsed: &toml::Value,
     extra_files: &mut BTreeSet<PathBuf>,
 ) -> Result<(), WorkspacePrepError> {
-    let mut pending = BTreeSet::new();
-    collect_crate_rs_paths(crate_dir, crate_dir, &mut pending)?;
-    for f in extra_files.iter() {
-        if f.is_file() {
-            pending.insert(f.clone());
-        }
+    let explicit_roots: BTreeSet<PathBuf> = extra_files
+        .iter()
+        .filter(|f| f.is_file())
+        .cloned()
+        .collect();
+    let mut rs_files = BTreeSet::new();
+    collect_crate_rs_paths(crate_dir, crate_dir, &mut rs_files)?;
+    let mut pending: BTreeSet<(PathBuf, bool)> = BTreeSet::new();
+    for f in &explicit_roots {
+        pending.insert((f.clone(), true));
     }
-    let mut visited = BTreeSet::new();
-    while let Some(file_path) = pending.pop_first() {
-        if !visited.insert(file_path.clone()) {
+    for f in rs_files {
+        let is_mod_rs = explicit_roots.contains(&f) || is_default_crate_root_file(crate_dir, &f);
+        pending.insert((f, is_mod_rs));
+    }
+    let mut visited: BTreeSet<(PathBuf, bool)> = BTreeSet::new();
+    while let Some((file_path, is_mod_rs)) = pending.pop_first() {
+        if !visited.insert((file_path.clone(), is_mod_rs)) {
             continue;
         }
-        let discovered = precheck_single_rust_file_paths(crate_dir, ws_root, &file_path)?;
+        let discovered =
+            precheck_single_rust_file_paths(crate_dir, ws_root, &file_path, is_mod_rs)?;
         for target in discovered {
             extra_files.insert(target.clone());
-            if target.is_file() && !visited.contains(&target) {
-                pending.insert(target);
+            if target.is_file() && !visited.contains(&(target.clone(), true)) {
+                pending.insert((target, true));
             }
         }
     }
     Ok(())
+}
+
+fn is_default_crate_root_file(crate_dir: &Path, file_path: &Path) -> bool {
+    if file_path.file_name().and_then(|n| n.to_str()) == Some("mod.rs") {
+        return true;
+    }
+    let Ok(rel) = file_path.strip_prefix(crate_dir) else {
+        return false;
+    };
+    let comps: Vec<&str> = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    matches!(
+        comps.as_slice(),
+        ["build.rs"]
+            | ["src", "lib.rs"]
+            | ["src", "main.rs"]
+            | ["src", "bin", _]
+            | ["examples", _]
+            | ["tests", _]
+            | ["benches", _]
+            | ["src", "bin", _, "main.rs"]
+            | ["examples", _, "main.rs"]
+            | ["tests", _, "main.rs"]
+            | ["benches", _, "main.rs"]
+    )
 }
 
 fn collect_crate_rs_paths(
@@ -1748,6 +1798,7 @@ fn precheck_single_rust_file_paths(
     crate_dir: &Path,
     ws_root: &Path,
     file_path: &Path,
+    is_mod_rs: bool,
 ) -> Result<Vec<PathBuf>, WorkspacePrepError> {
     let raw = fs::read_to_string(file_path).map_err(|e| {
         let msg = format!("failed to read Rust source {}: {e}", file_path.display());
@@ -1771,163 +1822,407 @@ fn precheck_single_rust_file_paths(
         }
     };
     let parent_dir = file_path.parent().unwrap_or(crate_dir);
+    let inline_child_base = if is_mod_rs {
+        parent_dir.to_path_buf()
+    } else {
+        match file_path.file_stem() {
+            Some(stem) => parent_dir.join(stem),
+            None => parent_dir.to_path_buf(),
+        }
+    };
     let mut discovered = Vec::new();
-    precheck_syn_items_path_attrs(
-        &parsed.items,
+    let mut walker = PathAttrWalker {
         crate_dir,
         ws_root,
-        parent_dir,
-        file_path,
-        &mut discovered,
-    )?;
+        source_file: file_path,
+        discovered: &mut discovered,
+    };
+    let scope = ModDirScope {
+        attr_base: parent_dir,
+        inline_child_base: &inline_child_base,
+    };
+    walker.visit_items(&parsed.items, scope)?;
     Ok(discovered)
 }
 
-fn precheck_syn_items_path_attrs(
-    items: &[syn::Item],
-    crate_dir: &Path,
-    ws_root: &Path,
-    cur_mod_dir: &Path,
-    source_file: &Path,
-    discovered: &mut Vec<PathBuf>,
-) -> Result<(), WorkspacePrepError> {
-    for item in items {
+#[derive(Clone, Copy)]
+struct ModDirScope<'a> {
+    attr_base: &'a Path,
+    inline_child_base: &'a Path,
+}
+
+struct PathAttrWalker<'a> {
+    crate_dir: &'a Path,
+    ws_root: &'a Path,
+    source_file: &'a Path,
+    discovered: &'a mut Vec<PathBuf>,
+}
+
+impl PathAttrWalker<'_> {
+    fn visit_items(
+        &mut self,
+        items: &[syn::Item],
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        for item in items {
+            self.visit_item(item, scope)?;
+        }
+        Ok(())
+    }
+
+    fn visit_item(
+        &mut self,
+        item: &syn::Item,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
         match item {
-            syn::Item::Mod(item_mod) => {
-                precheck_syn_mod_path_attrs(
-                    item_mod,
-                    crate_dir,
-                    ws_root,
-                    cur_mod_dir,
-                    source_file,
-                    discovered,
-                )?;
+            syn::Item::Mod(m) => self.visit_mod(m, scope),
+            syn::Item::Fn(f) => self.visit_block(&f.block, scope),
+            syn::Item::Const(c) => self.visit_expr(&c.expr, scope),
+            syn::Item::Static(s) => self.visit_expr(&s.expr, scope),
+            syn::Item::Impl(i) => self.visit_impl_items(&i.items, scope),
+            syn::Item::Trait(t) => self.visit_trait_items(&t.items, scope),
+            syn::Item::Enum(e) => self.visit_enum_discriminants(e, scope),
+            _ => Ok(()),
+        }
+    }
+
+    fn visit_impl_items(
+        &mut self,
+        items: &[syn::ImplItem],
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        for item in items {
+            match item {
+                syn::ImplItem::Fn(f) => self.visit_block(&f.block, scope)?,
+                syn::ImplItem::Const(c) => self.visit_expr(&c.expr, scope)?,
+                _ => {}
             }
-            syn::Item::Fn(item_fn) => {
-                precheck_syn_stmts_path_attrs(
-                    &item_fn.block.stmts,
-                    crate_dir,
-                    ws_root,
-                    cur_mod_dir,
-                    source_file,
-                    discovered,
-                )?;
-            }
-            syn::Item::Impl(item_impl) => {
-                for m in &item_impl.items {
-                    if let syn::ImplItem::Fn(mf) = m {
-                        precheck_syn_stmts_path_attrs(
-                            &mf.block.stmts,
-                            crate_dir,
-                            ws_root,
-                            cur_mod_dir,
-                            source_file,
-                            discovered,
-                        )?;
+        }
+        Ok(())
+    }
+
+    fn visit_trait_items(
+        &mut self,
+        items: &[syn::TraitItem],
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        for item in items {
+            match item {
+                syn::TraitItem::Fn(f) => {
+                    if let Some(ref blk) = f.default {
+                        self.visit_block(blk, scope)?;
                     }
                 }
+                syn::TraitItem::Const(c) => {
+                    if let Some((_, ref expr)) = c.default {
+                        self.visit_expr(expr, scope)?;
+                    }
+                }
+                _ => {}
             }
-            syn::Item::Trait(item_tr) => {
-                for m in &item_tr.items {
-                    if let syn::TraitItem::Fn(mf) = m {
-                        if let Some(ref blk) = mf.default {
-                            precheck_syn_stmts_path_attrs(
-                                &blk.stmts,
-                                crate_dir,
-                                ws_root,
-                                cur_mod_dir,
-                                source_file,
-                                discovered,
-                            )?;
+        }
+        Ok(())
+    }
+
+    fn visit_enum_discriminants(
+        &mut self,
+        item_enum: &syn::ItemEnum,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        for var in &item_enum.variants {
+            if let Some((_, ref expr)) = var.discriminant {
+                self.visit_expr(expr, scope)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_block(
+        &mut self,
+        block: &syn::Block,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        for stmt in &block.stmts {
+            match stmt {
+                syn::Stmt::Item(it) => self.visit_item(it, scope)?,
+                syn::Stmt::Expr(expr, _) => self.visit_expr(expr, scope)?,
+                syn::Stmt::Local(local) => {
+                    if let Some(ref init) = local.init {
+                        self.visit_expr(&init.expr, scope)?;
+                        if let Some((_, ref diverge)) = init.diverge {
+                            self.visit_expr(diverge, scope)?;
                         }
                     }
                 }
+                syn::Stmt::Macro(_) => {}
             }
-            _ => {}
         }
+        Ok(())
     }
-    Ok(())
-}
 
-fn precheck_syn_stmts_path_attrs(
-    stmts: &[syn::Stmt],
-    crate_dir: &Path,
-    ws_root: &Path,
-    cur_mod_dir: &Path,
-    source_file: &Path,
-    discovered: &mut Vec<PathBuf>,
-) -> Result<(), WorkspacePrepError> {
-    for stmt in stmts {
-        if let syn::Stmt::Item(it) = stmt {
-            precheck_syn_items_path_attrs(
-                std::slice::from_ref(it),
-                crate_dir,
-                ws_root,
-                cur_mod_dir,
-                source_file,
-                discovered,
-            )?;
+    fn visit_expr(
+        &mut self,
+        expr: &syn::Expr,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        if self.visit_block_or_control_expr(expr, scope)? {
+            return Ok(());
         }
+        if self.visit_compound_expr(expr, scope)? {
+            return Ok(());
+        }
+        self.visit_unary_expr(expr, scope)
     }
-    Ok(())
-}
 
-fn precheck_syn_mod_path_attrs(
-    item_mod: &syn::ItemMod,
-    crate_dir: &Path,
-    ws_root: &Path,
-    cur_mod_dir: &Path,
-    source_file: &Path,
-    discovered: &mut Vec<PathBuf>,
-) -> Result<(), WorkspacePrepError> {
-    let mod_name = item_mod.ident.to_string();
-    let label = format!("{}::mod {mod_name} #[path]", source_file.display());
-    let path_vals = extract_mod_path_attr_values(&item_mod.attrs, &label)?;
-    let mut next_dir = cur_mod_dir.join(&mod_name);
-    for custom_rel in path_vals {
-        let resolved =
-            validate_path_within_workspace(cur_mod_dir, &custom_rel, crate_dir, &label, false)?;
-        if !resolved.starts_with(ws_root) {
-            return Err(WorkspacePrepError::escape(
-                custom_rel,
-                format!("`{label}` escapes workspace root {}", ws_root.display()),
-            ));
+    fn visit_block_or_control_expr(
+        &mut self,
+        expr: &syn::Expr,
+        scope: ModDirScope<'_>,
+    ) -> Result<bool, WorkspacePrepError> {
+        match expr {
+            syn::Expr::Block(e) => self.visit_block(&e.block, scope)?,
+            syn::Expr::Unsafe(e) => self.visit_block(&e.block, scope)?,
+            syn::Expr::Async(e) => self.visit_block(&e.block, scope)?,
+            syn::Expr::Const(e) => self.visit_block(&e.block, scope)?,
+            syn::Expr::TryBlock(e) => self.visit_block(&e.block, scope)?,
+            syn::Expr::Loop(e) => self.visit_block(&e.body, scope)?,
+            syn::Expr::While(e) => {
+                self.visit_expr(&e.cond, scope)?;
+                self.visit_block(&e.body, scope)?;
+            }
+            syn::Expr::ForLoop(e) => {
+                self.visit_expr(&e.expr, scope)?;
+                self.visit_block(&e.body, scope)?;
+            }
+            syn::Expr::If(e) => self.visit_if_expr(e, scope)?,
+            syn::Expr::Match(e) => self.visit_match_expr(e, scope)?,
+            syn::Expr::Closure(e) => self.visit_expr(&e.body, scope)?,
+            _ => return Ok(false),
         }
-        reject_excluded_dir_file(crate_dir, &resolved, &label)?;
-        if item_mod.content.is_some() {
-            next_dir = resolved;
-        } else if resolved.is_file() {
-            discovered.push(resolved);
+        Ok(true)
+    }
+
+    fn visit_if_expr(
+        &mut self,
+        expr_if: &syn::ExprIf,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        self.visit_expr(&expr_if.cond, scope)?;
+        self.visit_block(&expr_if.then_branch, scope)?;
+        if let Some((_, ref else_branch)) = expr_if.else_branch {
+            self.visit_expr(else_branch, scope)?;
+        }
+        Ok(())
+    }
+
+    fn visit_match_expr(
+        &mut self,
+        expr_match: &syn::ExprMatch,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        self.visit_expr(&expr_match.expr, scope)?;
+        for arm in &expr_match.arms {
+            if let Some((_, ref guard)) = arm.guard {
+                self.visit_expr(guard, scope)?;
+            }
+            self.visit_expr(&arm.body, scope)?;
+        }
+        Ok(())
+    }
+
+    fn visit_compound_expr(
+        &mut self,
+        expr: &syn::Expr,
+        scope: ModDirScope<'_>,
+    ) -> Result<bool, WorkspacePrepError> {
+        match expr {
+            syn::Expr::Array(e) => self.visit_expr_iter(e.elems.iter(), scope)?,
+            syn::Expr::Tuple(e) => self.visit_expr_iter(e.elems.iter(), scope)?,
+            syn::Expr::Call(e) => {
+                self.visit_expr(&e.func, scope)?;
+                self.visit_expr_iter(e.args.iter(), scope)?;
+            }
+            syn::Expr::MethodCall(e) => {
+                self.visit_expr(&e.receiver, scope)?;
+                self.visit_expr_iter(e.args.iter(), scope)?;
+            }
+            syn::Expr::Struct(e) => {
+                self.visit_expr_iter(e.fields.iter().map(|f| &f.expr), scope)?;
+                if let Some(ref rest) = e.rest {
+                    self.visit_expr(rest, scope)?;
+                }
+            }
+            syn::Expr::Binary(e) => {
+                self.visit_expr(&e.left, scope)?;
+                self.visit_expr(&e.right, scope)?;
+            }
+            syn::Expr::Assign(e) => {
+                self.visit_expr(&e.left, scope)?;
+                self.visit_expr(&e.right, scope)?;
+            }
+            syn::Expr::Index(e) => {
+                self.visit_expr(&e.expr, scope)?;
+                self.visit_expr(&e.index, scope)?;
+            }
+            syn::Expr::Range(e) => {
+                self.visit_opt_expr(e.start.as_deref(), scope)?;
+                self.visit_opt_expr(e.end.as_deref(), scope)?;
+            }
+            syn::Expr::Repeat(e) => {
+                self.visit_expr(&e.expr, scope)?;
+                self.visit_expr(&e.len, scope)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn visit_unary_expr(
+        &mut self,
+        expr: &syn::Expr,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        match expr {
+            syn::Expr::Await(e) => self.visit_expr(&e.base, scope),
+            syn::Expr::Break(e) => self.visit_opt_expr(e.expr.as_deref(), scope),
+            syn::Expr::Cast(e) => self.visit_expr(&e.expr, scope),
+            syn::Expr::Field(e) => self.visit_expr(&e.base, scope),
+            syn::Expr::Group(e) => self.visit_expr(&e.expr, scope),
+            syn::Expr::Let(e) => self.visit_expr(&e.expr, scope),
+            syn::Expr::Paren(e) => self.visit_expr(&e.expr, scope),
+            syn::Expr::RawAddr(e) => self.visit_expr(&e.expr, scope),
+            syn::Expr::Reference(e) => self.visit_expr(&e.expr, scope),
+            syn::Expr::Return(e) => self.visit_opt_expr(e.expr.as_deref(), scope),
+            syn::Expr::Try(e) => self.visit_expr(&e.expr, scope),
+            syn::Expr::Unary(e) => self.visit_expr(&e.expr, scope),
+            syn::Expr::Yield(e) => self.visit_opt_expr(e.expr.as_deref(), scope),
+            _ => Ok(()),
         }
     }
-    if let Some((_, ref inline_items)) = item_mod.content {
-        precheck_syn_items_path_attrs(
-            inline_items,
-            crate_dir,
-            ws_root,
-            &next_dir,
-            source_file,
-            discovered,
+
+    fn visit_opt_expr(
+        &mut self,
+        expr: Option<&syn::Expr>,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        if let Some(e) = expr {
+            self.visit_expr(e, scope)?;
+        }
+        Ok(())
+    }
+
+    fn visit_expr_iter<'e, I>(
+        &mut self,
+        iter: I,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError>
+    where
+        I: IntoIterator<Item = &'e syn::Expr>,
+    {
+        for e in iter {
+            self.visit_expr(e, scope)?;
+        }
+        Ok(())
+    }
+
+    fn visit_mod(
+        &mut self,
+        item_mod: &syn::ItemMod,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        let mod_name = item_mod.ident.to_string();
+        let label = format!("{}::mod {mod_name} #[path]", self.source_file.display());
+        let is_inline = item_mod.content.is_some();
+        let path_attrs = extract_mod_path_attr_values(&item_mod.attrs, &label)?;
+        let unconditional = self.validate_mod_paths(
+            &path_attrs.unconditional,
+            scope.attr_base,
+            &label,
+            is_inline,
         )?;
+        let conditional =
+            self.validate_mod_paths(&path_attrs.conditional, scope.attr_base, &label, is_inline)?;
+        let Some((_, ref inline_items)) = item_mod.content else {
+            for resolved in unconditional.into_iter().chain(conditional) {
+                if resolved.is_file() {
+                    self.discovered.push(resolved);
+                }
+            }
+            return Ok(());
+        };
+        let mut candidate_dirs = BTreeSet::new();
+        if unconditional.is_empty() {
+            candidate_dirs.insert(scope.inline_child_base.join(&mod_name));
+        }
+        candidate_dirs.extend(unconditional);
+        candidate_dirs.extend(conditional);
+        for dir in candidate_dirs {
+            let child_scope = ModDirScope {
+                attr_base: &dir,
+                inline_child_base: &dir,
+            };
+            self.visit_items(inline_items, child_scope)?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn validate_mod_paths(
+        &self,
+        raw_paths: &[String],
+        attr_base: &Path,
+        label: &str,
+        is_inline: bool,
+    ) -> Result<Vec<PathBuf>, WorkspacePrepError> {
+        let mut out = Vec::with_capacity(raw_paths.len());
+        for custom_rel in raw_paths {
+            let resolved = validate_path_within_workspace(
+                attr_base,
+                custom_rel,
+                self.crate_dir,
+                label,
+                false,
+            )?;
+            if !resolved.starts_with(self.ws_root) {
+                return Err(WorkspacePrepError::escape(
+                    custom_rel,
+                    format!(
+                        "`{label}` escapes workspace root {}",
+                        self.ws_root.display()
+                    ),
+                ));
+            }
+            reject_excluded_dir_path(self.crate_dir, &resolved, label, is_inline)?;
+            out.push(resolved);
+        }
+        Ok(out)
+    }
 }
 
 const MAX_CFG_ATTR_DEPTH: usize = 16;
 
+struct ModPathAttrs {
+    unconditional: Vec<String>,
+    conditional: Vec<String>,
+}
+
 fn extract_mod_path_attr_values(
     attrs: &[syn::Attribute],
     label: &str,
-) -> Result<Vec<String>, WorkspacePrepError> {
-    let mut vals = Vec::new();
+) -> Result<ModPathAttrs, WorkspacePrepError> {
+    let mut out = ModPathAttrs {
+        unconditional: Vec::new(),
+        conditional: Vec::new(),
+    };
     for attr in attrs {
         if attr.path().is_ident("path") {
-            vals.push(parse_path_meta_str(&attr.meta, label)?);
+            out.unconditional
+                .push(parse_path_meta_str(&attr.meta, label)?);
         } else if attr.path().is_ident("cfg_attr") {
-            extract_cfg_attr_meta(&attr.meta, label, 0, &mut vals)?;
+            extract_cfg_attr_meta(&attr.meta, label, 0, &mut out.conditional)?;
         }
     }
-    Ok(vals)
+    Ok(out)
 }
 
 fn extract_cfg_attr_meta(
@@ -2327,17 +2622,8 @@ fn verify_and_refine_closure_features(
     parsed_manifests: &BTreeMap<PathBuf, toml::Value>,
     opts: &WorkspaceBuildOptions<'_>,
 ) -> Result<(), WorkspacePrepError> {
-    let mut meta_normal_ids = collect_normal_dep_ids(target_id, normal_edges);
-    meta_normal_ids.insert(target_id.to_string());
-    let meta_build_ids = collect_build_reachable_ids(pkgs, normal_edges, build_edges);
-    let meta_shared_ids: BTreeSet<String> = meta_normal_ids
-        .intersection(&meta_build_ids)
-        .cloned()
-        .collect();
-
-    let ws_deps = located
-        .ws_parsed
-        .as_ref()
+    let ws_parsed = located.ws_parsed.as_ref();
+    let ws_deps = ws_parsed
         .and_then(|v| v.get("workspace"))
         .and_then(|w| w.get("dependencies"))
         .and_then(toml::Value::as_table);
@@ -2351,21 +2637,16 @@ fn verify_and_refine_closure_features(
         .collect();
 
     let manifests = load_closure_manifests(pkgs, parsed_manifests)?;
-    if !meta_shared_ids.is_empty() {
-        reject_shared_target_cfg_deps(
-            &meta_shared_ids,
-            pkgs,
-            normal_edges,
-            build_edges,
-            &manifests,
-            &pkg_id_by_name,
-            ws_deps,
-        )?;
-    }
-
-    let (normal_feats, normal_enables) =
-        compute_normal_graph_features(target_id, opts, &pkg_id_by_name, &manifests, ws_deps)?;
+    let (normal_feats, normal_enables) = compute_normal_graph_features(
+        target_id,
+        opts,
+        &pkg_id_by_name,
+        &manifests,
+        ws_deps,
+        ws_parsed,
+    )?;
     let active_normal_ids: BTreeSet<String> = normal_feats.keys().cloned().collect();
+    reject_reachable_target_cfg_deps(&active_normal_ids, &manifests, &pkg_by_id)?;
     verify_unvisited_normal_edges_are_inactive_optional(
         &active_normal_ids,
         normal_edges,
@@ -2375,12 +2656,26 @@ fn verify_and_refine_closure_features(
         ws_deps,
     )?;
 
-    let (build_feats, build_enables) =
-        compute_build_graph_features(pkgs, &normal_feats, &pkg_id_by_name, &manifests, ws_deps)?;
+    let (build_feats, build_enables) = compute_build_graph_features(
+        &normal_feats,
+        &pkg_id_by_name,
+        &manifests,
+        ws_deps,
+        ws_parsed,
+    )?;
     let active_build_ids: BTreeSet<String> = build_feats.keys().cloned().collect();
-    let expected_build_ids =
-        collect_build_ids_from_roots(&active_normal_ids, normal_edges, build_edges);
-    ensure_graph_features_complete(&expected_build_ids, &build_feats, &pkg_by_id, "build")?;
+    reject_reachable_target_cfg_deps(&active_build_ids, &manifests, &pkg_by_id)?;
+    verify_unvisited_build_edges_are_inactive_optional(
+        &active_normal_ids,
+        &active_build_ids,
+        normal_edges,
+        build_edges,
+        &normal_enables,
+        &build_enables,
+        &manifests,
+        &pkg_by_id,
+        ws_deps,
+    )?;
 
     let shared_ids: BTreeSet<String> = active_normal_ids
         .intersection(&active_build_ids)
@@ -2425,21 +2720,93 @@ fn verify_unvisited_normal_edges_are_inactive_optional(
     pkg_by_id: &BTreeMap<String, String>,
     ws_deps: Option<&toml::map::Map<String, toml::Value>>,
 ) -> Result<(), WorkspacePrepError> {
+    verify_unvisited_edges_for_section(
+        active_normal_ids,
+        active_normal_ids,
+        normal_edges,
+        normal_enables,
+        manifests,
+        pkg_by_id,
+        ws_deps,
+        "dependencies",
+        "normal",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_unvisited_build_edges_are_inactive_optional(
+    active_normal_ids: &BTreeSet<String>,
+    active_build_ids: &BTreeSet<String>,
+    normal_edges: &BTreeMap<String, Vec<String>>,
+    build_edges: &BTreeMap<String, Vec<String>>,
+    normal_enables: &BTreeMap<String, BTreeSet<String>>,
+    build_enables: &BTreeMap<String, BTreeSet<String>>,
+    manifests: &BTreeMap<String, toml::Value>,
+    pkg_by_id: &BTreeMap<String, String>,
+    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+) -> Result<(), WorkspacePrepError> {
+    verify_unvisited_edges_for_section(
+        active_normal_ids,
+        active_build_ids,
+        build_edges,
+        normal_enables,
+        manifests,
+        pkg_by_id,
+        ws_deps,
+        "build-dependencies",
+        "build",
+    )?;
+    verify_unvisited_edges_for_section(
+        active_build_ids,
+        active_build_ids,
+        normal_edges,
+        build_enables,
+        manifests,
+        pkg_by_id,
+        ws_deps,
+        "dependencies",
+        "build",
+    )?;
+    verify_unvisited_edges_for_section(
+        active_build_ids,
+        active_build_ids,
+        build_edges,
+        build_enables,
+        manifests,
+        pkg_by_id,
+        ws_deps,
+        "build-dependencies",
+        "build",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_unvisited_edges_for_section(
+    src_ids: &BTreeSet<String>,
+    active_dst_ids: &BTreeSet<String>,
+    edges: &BTreeMap<String, Vec<String>>,
+    src_enables: &BTreeMap<String, BTreeSet<String>>,
+    manifests: &BTreeMap<String, toml::Value>,
+    pkg_by_id: &BTreeMap<String, String>,
+    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+    section: &str,
+    graph_kind: &str,
+) -> Result<(), WorkspacePrepError> {
     let empty_enables = BTreeSet::new();
-    for src_id in active_normal_ids {
-        let Some(dsts) = normal_edges.get(src_id) else {
+    for src_id in src_ids {
+        let Some(dsts) = edges.get(src_id) else {
             continue;
         };
         let manifest = manifests.get(src_id);
-        let enables = normal_enables.get(src_id).unwrap_or(&empty_enables);
+        let enables = src_enables.get(src_id).unwrap_or(&empty_enables);
         for dst_id in dsts {
-            if active_normal_ids.contains(dst_id) {
+            if active_dst_ids.contains(dst_id) {
                 continue;
             }
             let dst_name = pkg_by_id.get(dst_id).map(String::as_str).unwrap_or(dst_id);
-            if !is_only_inactive_optional_normal_dep(manifest, dst_name, enables, ws_deps)? {
+            if !is_only_inactive_optional_dep(manifest, section, dst_name, enables, ws_deps)? {
                 let msg = format!(
-                    "cannot reliably reconstruct normal-dependency feature set for package `{dst_name}` (for example via target-conditional or unsupported dependency redirection); failing closed instead of falling back to merged metadata features"
+                    "cannot reliably reconstruct {graph_kind}-dependency feature set for package `{dst_name}` (for example via target-conditional or unsupported dependency redirection); failing closed instead of falling back to merged metadata features"
                 );
                 return Err(WorkspacePrepError::unsupported_flag(msg.clone(), msg));
             }
@@ -2448,8 +2815,9 @@ fn verify_unvisited_normal_edges_are_inactive_optional(
     Ok(())
 }
 
-fn is_only_inactive_optional_normal_dep(
+fn is_only_inactive_optional_dep(
     manifest: Option<&toml::Value>,
+    section: &str,
     dst_pkg_name: &str,
     enables: &BTreeSet<String>,
     ws_deps: Option<&toml::map::Map<String, toml::Value>>,
@@ -2457,10 +2825,7 @@ fn is_only_inactive_optional_normal_dep(
     let Some(m) = manifest else {
         return Ok(false);
     };
-    if manifest_has_target_dep_named(m, dst_pkg_name, ws_deps)? {
-        return Ok(false);
-    }
-    let Some(tbl) = m.get("dependencies").and_then(toml::Value::as_table) else {
+    let Some(tbl) = m.get(section).and_then(toml::Value::as_table) else {
         return Ok(false);
     };
     let mut found_inactive_opt = false;
@@ -2477,105 +2842,6 @@ fn is_only_inactive_optional_normal_dep(
     Ok(found_inactive_opt)
 }
 
-fn manifest_has_target_dep_named(
-    manifest: &toml::Value,
-    dst_pkg_name: &str,
-    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
-) -> Result<bool, WorkspacePrepError> {
-    let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) else {
-        return Ok(false);
-    };
-    for tgt_val in targets.values() {
-        let Some(tbl) = tgt_val.get("dependencies").and_then(toml::Value::as_table) else {
-            continue;
-        };
-        for (dep_key, dep_val) in tbl {
-            if resolve_dep_real_pkg_name(dep_key, dep_val, ws_deps)? == dst_pkg_name {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn collect_build_ids_from_roots(
-    roots: &BTreeSet<String>,
-    normal_edges: &BTreeMap<String, Vec<String>>,
-    build_edges: &BTreeMap<String, Vec<String>>,
-) -> BTreeSet<String> {
-    let mut visited = BTreeSet::new();
-    let mut q = VecDeque::new();
-    for root in roots {
-        if let Some(bdeps) = build_edges.get(root) {
-            for d in bdeps {
-                if visited.insert(d.clone()) {
-                    q.push_back(d.clone());
-                }
-            }
-        }
-    }
-    while let Some(cur) = q.pop_front() {
-        for map in [normal_edges, build_edges] {
-            if let Some(children) = map.get(&cur) {
-                for c in children {
-                    if visited.insert(c.clone()) {
-                        q.push_back(c.clone());
-                    }
-                }
-            }
-        }
-    }
-    visited
-}
-
-fn ensure_graph_features_complete(
-    expected_ids: &BTreeSet<String>,
-    computed: &BTreeMap<String, BTreeSet<String>>,
-    pkg_by_id: &BTreeMap<String, String>,
-    kind: &str,
-) -> Result<(), WorkspacePrepError> {
-    for pid in expected_ids {
-        if !computed.contains_key(pid) {
-            let pkg_name = pkg_by_id.get(pid).map(String::as_str).unwrap_or(pid);
-            let msg = format!(
-                "cannot reliably reconstruct {kind}-dependency feature set for package `{pkg_name}` (for example via target-conditional or unsupported dependency redirection); failing closed instead of falling back to merged metadata features"
-            );
-            return Err(WorkspacePrepError::unsupported_flag(msg.clone(), msg));
-        }
-    }
-    Ok(())
-}
-
-fn collect_build_reachable_ids(
-    pkgs: &[MetadataPackage],
-    normal_edges: &BTreeMap<String, Vec<String>>,
-    build_edges: &BTreeMap<String, Vec<String>>,
-) -> BTreeSet<String> {
-    let mut visited = BTreeSet::new();
-    let mut q = VecDeque::new();
-    for pkg in pkgs {
-        if let Some(bdeps) = build_edges.get(&pkg.id) {
-            for d in bdeps {
-                if visited.insert(d.clone()) {
-                    q.push_back(d.clone());
-                }
-            }
-        }
-    }
-    while let Some(cur) = q.pop_front() {
-        for map in [normal_edges, build_edges] {
-            if let Some(children) = map.get(&cur) {
-                for c in children {
-                    if visited.insert(c.clone()) {
-                        q.push_back(c.clone());
-                    }
-                }
-            }
-        }
-    }
-    visited
-}
-
 fn load_closure_manifests(
     pkgs: &[MetadataPackage],
     cached: &BTreeMap<PathBuf, toml::Value>,
@@ -2589,33 +2855,6 @@ fn load_closure_manifests(
         out.insert(pkg.id.clone(), parsed);
     }
     Ok(out)
-}
-
-fn collect_nodes_reaching_shared(
-    shared_ids: &BTreeSet<String>,
-    normal_edges: &BTreeMap<String, Vec<String>>,
-    build_edges: &BTreeMap<String, Vec<String>>,
-) -> BTreeSet<String> {
-    let mut rev: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for map in [normal_edges, build_edges] {
-        for (src, dsts) in map {
-            for dst in dsts {
-                rev.entry(dst.as_str()).or_default().push(src.as_str());
-            }
-        }
-    }
-    let mut reaching = shared_ids.clone();
-    let mut q: VecDeque<String> = shared_ids.iter().cloned().collect();
-    while let Some(cur) = q.pop_front() {
-        if let Some(parents) = rev.get(cur.as_str()) {
-            for &p in parents {
-                if reaching.insert(p.to_string()) {
-                    q.push_back(p.to_string());
-                }
-            }
-        }
-    }
-    reaching
 }
 
 fn resolve_dep_real_pkg_name(
@@ -2647,52 +2886,41 @@ fn resolve_dep_real_pkg_name(
         .to_string())
 }
 
-fn reject_shared_target_cfg_deps(
-    shared_ids: &BTreeSet<String>,
-    pkgs: &[MetadataPackage],
-    normal_edges: &BTreeMap<String, Vec<String>>,
-    build_edges: &BTreeMap<String, Vec<String>>,
+fn reject_reachable_target_cfg_deps(
+    active_ids: &BTreeSet<String>,
     manifests: &BTreeMap<String, toml::Value>,
-    pkg_id_by_name: &BTreeMap<String, String>,
-    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+    pkg_by_id: &BTreeMap<String, String>,
 ) -> Result<(), WorkspacePrepError> {
-    let reaching_shared = collect_nodes_reaching_shared(shared_ids, normal_edges, build_edges);
-    for pkg in pkgs {
+    for pid in active_ids {
         let Some(targets) = manifests
-            .get(&pkg.id)
+            .get(pid)
             .and_then(|m| m.get("target"))
             .and_then(toml::Value::as_table)
         else {
             continue;
         };
-        for tgt_val in targets.values() {
-            check_target_table_reaches_shared(tgt_val, &reaching_shared, pkg_id_by_name, ws_deps)?;
+        let pkg_name = pkg_by_id.get(pid).map(String::as_str).unwrap_or(pid);
+        for (cfg_expr, tgt_val) in targets {
+            check_target_table_nonempty_deps(pkg_name, cfg_expr, tgt_val)?;
         }
     }
     Ok(())
 }
 
-fn check_target_table_reaches_shared(
+fn check_target_table_nonempty_deps(
+    pkg_name: &str,
+    cfg_expr: &str,
     tgt_val: &toml::Value,
-    reaching_shared: &BTreeSet<String>,
-    pkg_id_by_name: &BTreeMap<String, String>,
-    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
 ) -> Result<(), WorkspacePrepError> {
     for sec in ["dependencies", "build-dependencies"] {
         let Some(tbl) = tgt_val.get(sec).and_then(toml::Value::as_table) else {
             continue;
         };
-        for (dep_key, dep_val) in tbl {
-            let dep_name = resolve_dep_real_pkg_name(dep_key, dep_val, ws_deps)?;
-            if pkg_id_by_name
-                .get(&dep_name)
-                .is_some_and(|id| reaching_shared.contains(id))
-            {
-                let msg = format!(
-                    "target-conditional `{sec}.{dep_key}` (`{dep_name}`) reaches a shared normal/build dependency; single-model extraction cannot safely separate target-conditional normal/build features"
-                );
-                return Err(WorkspacePrepError::unsupported_flag(msg.clone(), msg));
-            }
+        if let Some(first_dep) = tbl.keys().next() {
+            let msg = format!(
+                "package `{pkg_name}` declares target-conditional `[target.{cfg_expr}.{sec}]` dependency `{first_dep}`; single-model extraction rejects target-conditional normal/build dependency edges (`unsupported_feature_or_cfg`) to prevent silent feature or dependency mismatch"
+            );
+            return Err(WorkspacePrepError::unsupported_flag(msg.clone(), msg));
         }
     }
     Ok(())
@@ -2709,6 +2937,7 @@ fn compute_normal_graph_features(
     pkg_id_by_name: &BTreeMap<String, String>,
     manifests: &BTreeMap<String, toml::Value>,
     ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+    ws_parsed: Option<&toml::Value>,
 ) -> Result<GraphFeatureResult, WorkspacePrepError> {
     let mut feats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut enables: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -2724,45 +2953,43 @@ fn compute_normal_graph_features(
     visited.insert(target_id.to_string());
     queue.push_back(target_id.to_string());
 
-    propagate_dep_section_features(
+    propagate_dep_sections_features(
         &mut queue,
         &mut visited,
         &mut feats,
         &mut enables,
-        "dependencies",
+        &["dependencies"],
         pkg_id_by_name,
         manifests,
         ws_deps,
+        ws_parsed,
     )?;
     Ok((feats, enables))
 }
 
 fn compute_build_graph_features(
-    pkgs: &[MetadataPackage],
     normal_feats: &BTreeMap<String, BTreeSet<String>>,
     pkg_id_by_name: &BTreeMap<String, String>,
     manifests: &BTreeMap<String, toml::Value>,
     ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+    ws_parsed: Option<&toml::Value>,
 ) -> Result<GraphFeatureResult, WorkspacePrepError> {
     let mut feats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut enables: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
-    for pkg in pkgs {
-        let Some(manifest) = manifests.get(&pkg.id) else {
+    for (pkg_id, parent_feats) in normal_feats {
+        let Some(manifest) = manifests.get(pkg_id) else {
             continue;
         };
-        let parent_feats = normal_feats
-            .get(&pkg.id)
-            .cloned()
-            .unwrap_or_else(|| pkg.resolved_features.iter().cloned().collect());
-        let (_, dep_enables, dep_reqs) = expand_pkg_features(manifest, &parent_feats);
+        let (_, dep_enables, dep_reqs) = expand_pkg_features(manifest, parent_feats);
         apply_section_dep_edges(
             manifest,
             "build-dependencies",
             &dep_enables,
             &dep_reqs,
             ws_deps,
+            ws_parsed,
             pkg_id_by_name,
             manifests,
             &mut visited,
@@ -2770,29 +2997,31 @@ fn compute_build_graph_features(
             &mut queue,
         )?;
     }
-    propagate_dep_section_features(
+    propagate_dep_sections_features(
         &mut queue,
         &mut visited,
         &mut feats,
         &mut enables,
-        "dependencies",
+        &["dependencies", "build-dependencies"],
         pkg_id_by_name,
         manifests,
         ws_deps,
+        ws_parsed,
     )?;
     Ok((feats, enables))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn propagate_dep_section_features(
+fn propagate_dep_sections_features(
     queue: &mut VecDeque<String>,
     visited: &mut BTreeSet<String>,
     feats: &mut BTreeMap<String, BTreeSet<String>>,
     enables: &mut BTreeMap<String, BTreeSet<String>>,
-    section: &str,
+    sections: &[&str],
     pkg_id_by_name: &BTreeMap<String, String>,
     manifests: &BTreeMap<String, toml::Value>,
     ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+    ws_parsed: Option<&toml::Value>,
 ) -> Result<(), WorkspacePrepError> {
     while let Some(cur_id) = queue.pop_front() {
         let Some(manifest) = manifests.get(&cur_id) else {
@@ -2805,18 +3034,21 @@ fn propagate_dep_section_features(
             .entry(cur_id.clone())
             .or_default()
             .extend(dep_enables.iter().cloned());
-        apply_section_dep_edges(
-            manifest,
-            section,
-            &dep_enables,
-            &dep_reqs,
-            ws_deps,
-            pkg_id_by_name,
-            manifests,
-            visited,
-            feats,
-            queue,
-        )?;
+        for &section in sections {
+            apply_section_dep_edges(
+                manifest,
+                section,
+                &dep_enables,
+                &dep_reqs,
+                ws_deps,
+                ws_parsed,
+                pkg_id_by_name,
+                manifests,
+                visited,
+                feats,
+                queue,
+            )?;
+        }
     }
     Ok(())
 }
@@ -2828,6 +3060,7 @@ fn apply_section_dep_edges(
     dep_enables: &BTreeSet<String>,
     dep_reqs: &BTreeMap<String, BTreeSet<String>>,
     ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+    ws_parsed: Option<&toml::Value>,
     pkg_id_by_name: &BTreeMap<String, String>,
     manifests: &BTreeMap<String, toml::Value>,
     visited: &mut BTreeSet<String>,
@@ -2837,6 +3070,7 @@ fn apply_section_dep_edges(
     let Some(tbl) = manifest.get(section).and_then(toml::Value::as_table) else {
         return Ok(());
     };
+    let edition_year = resolve_pkg_edition_year(manifest, ws_parsed)?;
     for (dep_key, dep_val) in tbl {
         let is_optional = dep_val.get("optional").and_then(toml::Value::as_bool) == Some(true);
         if is_optional && !dep_enables.contains(dep_key) {
@@ -2846,7 +3080,8 @@ fn apply_section_dep_edges(
         let Some(dep_id) = pkg_id_by_name.get(&target_name) else {
             continue;
         };
-        let (use_default, mut edge_feats) = resolve_dep_edge_features(dep_key, dep_val, ws_deps);
+        let (use_default, mut edge_feats) =
+            resolve_dep_edge_features(dep_key, dep_val, ws_deps, edition_year)?;
         if let Some(extra) = dep_reqs.get(dep_key) {
             edge_feats.extend(extra.iter().cloned());
         }
@@ -2865,49 +3100,101 @@ fn apply_section_dep_edges(
     Ok(())
 }
 
+fn resolve_pkg_edition_year(
+    manifest: &toml::Value,
+    ws_parsed: Option<&toml::Value>,
+) -> Result<u32, WorkspacePrepError> {
+    let Some(ed_val) = manifest.get("package").and_then(|p| p.get("edition")) else {
+        return Ok(2015);
+    };
+    if let Some(s) = ed_val.as_str() {
+        return parse_edition_year(s);
+    }
+    if ed_val.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+        let ws_ed = ws_parsed
+            .and_then(|w| w.get("workspace"))
+            .and_then(|w| w.get("package"))
+            .and_then(|p| p.get("edition"))
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| {
+                let msg = "package sets `edition.workspace = true`, but `[workspace.package].edition` is missing or invalid".to_string();
+                WorkspacePrepError::resolution(None, msg.clone(), msg)
+            })?;
+        return parse_edition_year(ws_ed);
+    }
+    let msg = "unsupported `package.edition` value in Cargo.toml".to_string();
+    Err(WorkspacePrepError::resolution(None, msg.clone(), msg))
+}
+
+fn parse_edition_year(raw: &str) -> Result<u32, WorkspacePrepError> {
+    let year = raw.parse::<u32>().map_err(|_| {
+        let msg = format!("unsupported Cargo edition `{raw}`");
+        WorkspacePrepError::resolution(None, msg.clone(), msg)
+    })?;
+    if year < 2015 {
+        let msg = format!("unsupported Cargo edition `{raw}`");
+        return Err(WorkspacePrepError::resolution(None, msg.clone(), msg));
+    }
+    Ok(year)
+}
+
+fn get_default_features_flag(val: &toml::Value) -> Result<Option<bool>, WorkspacePrepError> {
+    let kebab = val.get("default-features");
+    let snake = val.get("default_features");
+    if kebab.is_some() && snake.is_some() {
+        let msg = "dependency specifies both `default-features` and `default_features`".to_string();
+        return Err(WorkspacePrepError::resolution(None, msg.clone(), msg));
+    }
+    let Some(raw) = kebab.or(snake) else {
+        return Ok(None);
+    };
+    let Some(b) = raw.as_bool() else {
+        let msg = "non-boolean `default-features` value in dependency specification".to_string();
+        return Err(WorkspacePrepError::resolution(None, msg.clone(), msg));
+    };
+    Ok(Some(b))
+}
+
 fn resolve_dep_edge_features(
     dep_key: &str,
     dep_val: &toml::Value,
     ws_deps: Option<&toml::map::Map<String, toml::Value>>,
-) -> (bool, BTreeSet<String>) {
-    let mut use_default = true;
+    edition_year: u32,
+) -> Result<(bool, BTreeSet<String>), WorkspacePrepError> {
     let mut feats = BTreeSet::new();
     let is_ws = dep_val.get("workspace").and_then(toml::Value::as_bool) == Some(true);
-    if is_ws {
+    let member_df = get_default_features_flag(dep_val)?;
+    let use_default = if is_ws {
         let lookup = dep_val
             .get("package")
             .and_then(toml::Value::as_str)
             .unwrap_or(dep_key);
-        if let Some(ws_spec) = ws_deps.and_then(|m| m.get(lookup)) {
-            if let Some(df) = ws_spec
-                .get("default-features")
-                .and_then(toml::Value::as_bool)
-            {
-                use_default = df;
-            }
-            if let Some(arr) = ws_spec.get("features").and_then(toml::Value::as_array) {
-                feats.extend(
-                    arr.iter()
-                        .filter_map(toml::Value::as_str)
-                        .map(str::to_string),
-                );
-            }
+        let ws_spec = ws_deps.and_then(|m| m.get(lookup));
+        let ws_df = match ws_spec {
+            Some(spec) => get_default_features_flag(spec)?.unwrap_or(true),
+            None => true,
+        };
+        collect_str_features(ws_spec.and_then(|s| s.get("features")), &mut feats);
+        match member_df {
+            Some(true) => true,
+            Some(false) => edition_year < 2024 && ws_df,
+            None => ws_df,
         }
-    }
-    if let Some(df) = dep_val
-        .get("default-features")
-        .and_then(toml::Value::as_bool)
-    {
-        use_default = df;
-    }
-    if let Some(arr) = dep_val.get("features").and_then(toml::Value::as_array) {
-        feats.extend(
+    } else {
+        member_df.unwrap_or(true)
+    };
+    collect_str_features(dep_val.get("features"), &mut feats);
+    Ok((use_default, feats))
+}
+
+fn collect_str_features(val: Option<&toml::Value>, out: &mut BTreeSet<String>) {
+    if let Some(arr) = val.and_then(toml::Value::as_array) {
+        out.extend(
             arr.iter()
                 .filter_map(toml::Value::as_str)
                 .map(str::to_string),
         );
     }
-    (use_default, feats)
 }
 
 fn manifest_has_default_feature(manifest: Option<&toml::Value>) -> bool {
@@ -3424,6 +3711,7 @@ fn prune_workspace_dependencies(
             .to_string();
         if no_default_names.contains(&pkg_name) {
             if let Some(tbl) = v.as_table_mut() {
+                tbl.remove("default_features");
                 tbl.insert("default-features".to_string(), toml::Value::Boolean(false));
             }
         }
@@ -3626,6 +3914,9 @@ fn apply_dep_resolved_features(
     let is_ws = dep_tbl.get("workspace").and_then(toml::Value::as_bool) == Some(true);
     if !dep_has_default && !is_ws {
         let df = toml::Value::Boolean(false);
+        if dep_tbl.remove("default_features").is_some() {
+            changed = true;
+        }
         if dep_tbl.get("default-features") != Some(&df) {
             dep_tbl.insert("default-features".to_string(), df);
             changed = true;
