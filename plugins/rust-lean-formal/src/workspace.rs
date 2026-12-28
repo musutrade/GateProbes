@@ -174,8 +174,7 @@ struct MetadataPackage {
     crate_dir: PathBuf,
     rel_dir: String,
     resolved_features: Vec<String>,
-    resolved_normal_deps: Vec<String>,
-    resolved_build_deps: Vec<String>,
+    resolved_dep_enables: BTreeSet<String>,
 }
 
 struct StaticPrecheckResult {
@@ -1757,9 +1756,9 @@ fn precheck_single_rust_file_paths(
     let parsed = match syn::parse_file(&raw) {
         Ok(f) => f,
         Err(err) => {
-            if raw.contains("path") {
+            if raw.contains("path") || raw.contains("cfg_attr") {
                 let msg = format!(
-                    "failed to parse Rust source {} to verify `#[path]` attributes: {err}",
+                    "failed to parse Rust source {} to verify `#[path]` / `#[cfg_attr]` attributes: {err}",
                     file_path.display()
                 );
                 return Err(WorkspacePrepError::resolution(
@@ -1914,6 +1913,8 @@ fn precheck_syn_mod_path_attrs(
     Ok(())
 }
 
+const MAX_CFG_ATTR_DEPTH: usize = 16;
+
 fn extract_mod_path_attr_values(
     attrs: &[syn::Attribute],
     label: &str,
@@ -1923,25 +1924,50 @@ fn extract_mod_path_attr_values(
         if attr.path().is_ident("path") {
             vals.push(parse_path_meta_str(&attr.meta, label)?);
         } else if attr.path().is_ident("cfg_attr") {
-            extract_cfg_attr_path_values(attr, label, &mut vals)?;
+            extract_cfg_attr_meta(&attr.meta, label, 0, &mut vals)?;
         }
     }
     Ok(vals)
 }
 
-fn extract_cfg_attr_path_values(
-    attr: &syn::Attribute,
+fn extract_cfg_attr_meta(
+    meta: &syn::Meta,
     label: &str,
+    depth: usize,
     out: &mut Vec<String>,
 ) -> Result<(), WorkspacePrepError> {
-    use syn::punctuated::Punctuated;
-    let Ok(items) = attr.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
-    else {
-        return Ok(());
+    if depth >= MAX_CFG_ATTR_DEPTH {
+        return Err(WorkspacePrepError::escape(
+            label,
+            format!("nested `#[cfg_attr]` depth limit exceeded on `{label}`"),
+        ));
+    }
+    let syn::Meta::List(list) = meta else {
+        return Err(WorkspacePrepError::escape(
+            label,
+            format!("malformed `#[cfg_attr]` attribute on `{label}`"),
+        ));
     };
-    for meta in items.iter().skip(1) {
-        if meta.path().is_ident("path") {
-            out.push(parse_path_meta_str(meta, label)?);
+    use syn::punctuated::Punctuated;
+    let items = list
+        .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+        .map_err(|e| {
+            WorkspacePrepError::escape(
+                label,
+                format!("cannot statically parse `#[cfg_attr]` on `{label}`: {e}"),
+            )
+        })?;
+    if items.is_empty() {
+        return Err(WorkspacePrepError::escape(
+            label,
+            format!("empty `#[cfg_attr()]` attribute on `{label}`"),
+        ));
+    }
+    for inner in items.iter().skip(1) {
+        if inner.path().is_ident("path") {
+            out.push(parse_path_meta_str(inner, label)?);
+        } else if inner.path().is_ident("cfg_attr") {
+            extract_cfg_attr_meta(inner, label, depth + 1, out)?;
         }
     }
     Ok(())
@@ -2204,7 +2230,7 @@ fn resolve_metadata_closure(
         })?;
     let target_id = find_target_package_id(packages_arr, &expected_meta_manifest)?;
 
-    let (all_ids, normal_edges, build_edges) = traverse_closure_graph(&target_id, &node_by_id)?;
+    let (all_ids, mut normal_edges, build_edges) = traverse_closure_graph(&target_id, &node_by_id)?;
     let mut resolved_pkgs = Vec::new();
     for id in &all_ids {
         let pkg_val = pkg_by_id.get(id).ok_or_else(|| {
@@ -2227,7 +2253,7 @@ fn resolve_metadata_closure(
         located,
         &target_id,
         &mut resolved_pkgs,
-        &normal_edges,
+        &mut normal_edges,
         &build_edges,
         parsed_manifests,
         opts,
@@ -2295,16 +2321,19 @@ fn traverse_closure_graph(
 fn verify_and_refine_closure_features(
     located: &LocatedWorkspace,
     target_id: &str,
-    pkgs: &mut [MetadataPackage],
-    normal_edges: &BTreeMap<String, Vec<String>>,
+    pkgs: &mut Vec<MetadataPackage>,
+    normal_edges: &mut BTreeMap<String, Vec<String>>,
     build_edges: &BTreeMap<String, Vec<String>>,
     parsed_manifests: &BTreeMap<PathBuf, toml::Value>,
     opts: &WorkspaceBuildOptions<'_>,
 ) -> Result<(), WorkspacePrepError> {
-    let mut normal_ids = collect_normal_dep_ids(target_id, normal_edges);
-    normal_ids.insert(target_id.to_string());
-    let build_ids = collect_build_reachable_ids(pkgs, normal_edges, build_edges);
-    let shared_ids: BTreeSet<String> = normal_ids.intersection(&build_ids).cloned().collect();
+    let mut meta_normal_ids = collect_normal_dep_ids(target_id, normal_edges);
+    meta_normal_ids.insert(target_id.to_string());
+    let meta_build_ids = collect_build_reachable_ids(pkgs, normal_edges, build_edges);
+    let meta_shared_ids: BTreeSet<String> = meta_normal_ids
+        .intersection(&meta_build_ids)
+        .cloned()
+        .collect();
 
     let ws_deps = located
         .ws_parsed
@@ -2322,18 +2351,44 @@ fn verify_and_refine_closure_features(
         .collect();
 
     let manifests = load_closure_manifests(pkgs, parsed_manifests)?;
-    if !shared_ids.is_empty() {
-        reject_shared_target_cfg_deps(&shared_ids, pkgs, &manifests, &pkg_id_by_name)?;
+    if !meta_shared_ids.is_empty() {
+        reject_shared_target_cfg_deps(
+            &meta_shared_ids,
+            pkgs,
+            normal_edges,
+            build_edges,
+            &manifests,
+            &pkg_id_by_name,
+            ws_deps,
+        )?;
     }
 
-    let normal_feats =
-        compute_normal_graph_features(target_id, opts, &pkg_id_by_name, &manifests, ws_deps);
-    let build_feats =
-        compute_build_graph_features(pkgs, &normal_feats, &pkg_id_by_name, &manifests, ws_deps);
+    let (normal_feats, normal_enables) =
+        compute_normal_graph_features(target_id, opts, &pkg_id_by_name, &manifests, ws_deps)?;
+    let active_normal_ids: BTreeSet<String> = normal_feats.keys().cloned().collect();
+    verify_unvisited_normal_edges_are_inactive_optional(
+        &active_normal_ids,
+        normal_edges,
+        &normal_enables,
+        &manifests,
+        &pkg_by_id,
+        ws_deps,
+    )?;
 
+    let (build_feats, build_enables) =
+        compute_build_graph_features(pkgs, &normal_feats, &pkg_id_by_name, &manifests, ws_deps)?;
+    let active_build_ids: BTreeSet<String> = build_feats.keys().cloned().collect();
+    let expected_build_ids =
+        collect_build_ids_from_roots(&active_normal_ids, normal_edges, build_edges);
+    ensure_graph_features_complete(&expected_build_ids, &build_feats, &pkg_by_id, "build")?;
+
+    let shared_ids: BTreeSet<String> = active_normal_ids
+        .intersection(&active_build_ids)
+        .cloned()
+        .collect();
     for pid in &shared_ids {
-        let n_set = normal_feats.get(pid).cloned().unwrap_or_default();
-        let b_set = build_feats.get(pid).cloned().unwrap_or_default();
+        let n_set = &normal_feats[pid];
+        let b_set = &build_feats[pid];
         if n_set != b_set {
             let pkg_name = pkg_by_id.get(pid).map(String::as_str).unwrap_or(pid);
             let n_list: Vec<&str> = n_set.iter().map(String::as_str).collect();
@@ -2345,14 +2400,147 @@ fn verify_and_refine_closure_features(
         }
     }
 
+    pkgs.retain(|p| active_normal_ids.contains(&p.id) || active_build_ids.contains(&p.id));
+    normal_edges.retain(|k, _| active_normal_ids.contains(k));
+    for deps in normal_edges.values_mut() {
+        deps.retain(|d| active_normal_ids.contains(d));
+    }
     for pkg in pkgs.iter_mut() {
-        let exact = if normal_ids.contains(&pkg.id) {
-            normal_feats.get(&pkg.id)
+        let (exact, enables) = if active_normal_ids.contains(&pkg.id) {
+            (&normal_feats[&pkg.id], normal_enables.get(&pkg.id))
         } else {
-            build_feats.get(&pkg.id)
+            (&build_feats[&pkg.id], build_enables.get(&pkg.id))
         };
-        if let Some(set) = exact {
-            pkg.resolved_features = set.iter().cloned().collect();
+        pkg.resolved_features = exact.iter().cloned().collect();
+        pkg.resolved_dep_enables = enables.cloned().unwrap_or_default();
+    }
+    Ok(())
+}
+
+fn verify_unvisited_normal_edges_are_inactive_optional(
+    active_normal_ids: &BTreeSet<String>,
+    normal_edges: &BTreeMap<String, Vec<String>>,
+    normal_enables: &BTreeMap<String, BTreeSet<String>>,
+    manifests: &BTreeMap<String, toml::Value>,
+    pkg_by_id: &BTreeMap<String, String>,
+    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+) -> Result<(), WorkspacePrepError> {
+    let empty_enables = BTreeSet::new();
+    for src_id in active_normal_ids {
+        let Some(dsts) = normal_edges.get(src_id) else {
+            continue;
+        };
+        let manifest = manifests.get(src_id);
+        let enables = normal_enables.get(src_id).unwrap_or(&empty_enables);
+        for dst_id in dsts {
+            if active_normal_ids.contains(dst_id) {
+                continue;
+            }
+            let dst_name = pkg_by_id.get(dst_id).map(String::as_str).unwrap_or(dst_id);
+            if !is_only_inactive_optional_normal_dep(manifest, dst_name, enables, ws_deps)? {
+                let msg = format!(
+                    "cannot reliably reconstruct normal-dependency feature set for package `{dst_name}` (for example via target-conditional or unsupported dependency redirection); failing closed instead of falling back to merged metadata features"
+                );
+                return Err(WorkspacePrepError::unsupported_flag(msg.clone(), msg));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_only_inactive_optional_normal_dep(
+    manifest: Option<&toml::Value>,
+    dst_pkg_name: &str,
+    enables: &BTreeSet<String>,
+    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+) -> Result<bool, WorkspacePrepError> {
+    let Some(m) = manifest else {
+        return Ok(false);
+    };
+    if manifest_has_target_dep_named(m, dst_pkg_name, ws_deps)? {
+        return Ok(false);
+    }
+    let Some(tbl) = m.get("dependencies").and_then(toml::Value::as_table) else {
+        return Ok(false);
+    };
+    let mut found_inactive_opt = false;
+    for (dep_key, dep_val) in tbl {
+        if resolve_dep_real_pkg_name(dep_key, dep_val, ws_deps)? != dst_pkg_name {
+            continue;
+        }
+        let is_opt = dep_val.get("optional").and_then(toml::Value::as_bool) == Some(true);
+        if !is_opt || enables.contains(dep_key) {
+            return Ok(false);
+        }
+        found_inactive_opt = true;
+    }
+    Ok(found_inactive_opt)
+}
+
+fn manifest_has_target_dep_named(
+    manifest: &toml::Value,
+    dst_pkg_name: &str,
+    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+) -> Result<bool, WorkspacePrepError> {
+    let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) else {
+        return Ok(false);
+    };
+    for tgt_val in targets.values() {
+        let Some(tbl) = tgt_val.get("dependencies").and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for (dep_key, dep_val) in tbl {
+            if resolve_dep_real_pkg_name(dep_key, dep_val, ws_deps)? == dst_pkg_name {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn collect_build_ids_from_roots(
+    roots: &BTreeSet<String>,
+    normal_edges: &BTreeMap<String, Vec<String>>,
+    build_edges: &BTreeMap<String, Vec<String>>,
+) -> BTreeSet<String> {
+    let mut visited = BTreeSet::new();
+    let mut q = VecDeque::new();
+    for root in roots {
+        if let Some(bdeps) = build_edges.get(root) {
+            for d in bdeps {
+                if visited.insert(d.clone()) {
+                    q.push_back(d.clone());
+                }
+            }
+        }
+    }
+    while let Some(cur) = q.pop_front() {
+        for map in [normal_edges, build_edges] {
+            if let Some(children) = map.get(&cur) {
+                for c in children {
+                    if visited.insert(c.clone()) {
+                        q.push_back(c.clone());
+                    }
+                }
+            }
+        }
+    }
+    visited
+}
+
+fn ensure_graph_features_complete(
+    expected_ids: &BTreeSet<String>,
+    computed: &BTreeMap<String, BTreeSet<String>>,
+    pkg_by_id: &BTreeMap<String, String>,
+    kind: &str,
+) -> Result<(), WorkspacePrepError> {
+    for pid in expected_ids {
+        if !computed.contains_key(pid) {
+            let pkg_name = pkg_by_id.get(pid).map(String::as_str).unwrap_or(pid);
+            let msg = format!(
+                "cannot reliably reconstruct {kind}-dependency feature set for package `{pkg_name}` (for example via target-conditional or unsupported dependency redirection); failing closed instead of falling back to merged metadata features"
+            );
+            return Err(WorkspacePrepError::unsupported_flag(msg.clone(), msg));
         }
     }
     Ok(())
@@ -2403,12 +2591,72 @@ fn load_closure_manifests(
     Ok(out)
 }
 
+fn collect_nodes_reaching_shared(
+    shared_ids: &BTreeSet<String>,
+    normal_edges: &BTreeMap<String, Vec<String>>,
+    build_edges: &BTreeMap<String, Vec<String>>,
+) -> BTreeSet<String> {
+    let mut rev: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for map in [normal_edges, build_edges] {
+        for (src, dsts) in map {
+            for dst in dsts {
+                rev.entry(dst.as_str()).or_default().push(src.as_str());
+            }
+        }
+    }
+    let mut reaching = shared_ids.clone();
+    let mut q: VecDeque<String> = shared_ids.iter().cloned().collect();
+    while let Some(cur) = q.pop_front() {
+        if let Some(parents) = rev.get(cur.as_str()) {
+            for &p in parents {
+                if reaching.insert(p.to_string()) {
+                    q.push_back(p.to_string());
+                }
+            }
+        }
+    }
+    reaching
+}
+
+fn resolve_dep_real_pkg_name(
+    dep_key: &str,
+    dep_val: &toml::Value,
+    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+) -> Result<String, WorkspacePrepError> {
+    if dep_val.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+        let ws_key = dep_val
+            .get("package")
+            .and_then(toml::Value::as_str)
+            .unwrap_or(dep_key);
+        let Some(ws_spec) = ws_deps.and_then(|m| m.get(ws_key)) else {
+            let msg = format!(
+                "workspace dependency `{dep_key}` (`{ws_key}`) is missing from [workspace.dependencies]"
+            );
+            return Err(WorkspacePrepError::missing_dep(dep_key, msg));
+        };
+        return Ok(ws_spec
+            .get("package")
+            .and_then(toml::Value::as_str)
+            .unwrap_or(ws_key)
+            .to_string());
+    }
+    Ok(dep_val
+        .get("package")
+        .and_then(toml::Value::as_str)
+        .unwrap_or(dep_key)
+        .to_string())
+}
+
 fn reject_shared_target_cfg_deps(
     shared_ids: &BTreeSet<String>,
     pkgs: &[MetadataPackage],
+    normal_edges: &BTreeMap<String, Vec<String>>,
+    build_edges: &BTreeMap<String, Vec<String>>,
     manifests: &BTreeMap<String, toml::Value>,
     pkg_id_by_name: &BTreeMap<String, String>,
+    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
 ) -> Result<(), WorkspacePrepError> {
+    let reaching_shared = collect_nodes_reaching_shared(shared_ids, normal_edges, build_edges);
     for pkg in pkgs {
         let Some(targets) = manifests
             .get(&pkg.id)
@@ -2418,30 +2666,42 @@ fn reject_shared_target_cfg_deps(
             continue;
         };
         for tgt_val in targets.values() {
-            for sec in ["dependencies", "build-dependencies"] {
-                let Some(tbl) = tgt_val.get(sec).and_then(toml::Value::as_table) else {
-                    continue;
-                };
-                for (dep_key, dep_val) in tbl {
-                    let dep_name = dep_val
-                        .get("package")
-                        .and_then(toml::Value::as_str)
-                        .unwrap_or(dep_key.as_str());
-                    if pkg_id_by_name
-                        .get(dep_name)
-                        .is_some_and(|id| shared_ids.contains(id))
-                    {
-                        let msg = format!(
-                            "target-conditional `{sec}.{dep_key}` on shared normal/build dependency `{dep_name}` cannot be safely unified in single-model extraction"
-                        );
-                        return Err(WorkspacePrepError::unsupported_flag(msg.clone(), msg));
-                    }
-                }
+            check_target_table_reaches_shared(tgt_val, &reaching_shared, pkg_id_by_name, ws_deps)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_target_table_reaches_shared(
+    tgt_val: &toml::Value,
+    reaching_shared: &BTreeSet<String>,
+    pkg_id_by_name: &BTreeMap<String, String>,
+    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+) -> Result<(), WorkspacePrepError> {
+    for sec in ["dependencies", "build-dependencies"] {
+        let Some(tbl) = tgt_val.get(sec).and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for (dep_key, dep_val) in tbl {
+            let dep_name = resolve_dep_real_pkg_name(dep_key, dep_val, ws_deps)?;
+            if pkg_id_by_name
+                .get(&dep_name)
+                .is_some_and(|id| reaching_shared.contains(id))
+            {
+                let msg = format!(
+                    "target-conditional `{sec}.{dep_key}` (`{dep_name}`) reaches a shared normal/build dependency; single-model extraction cannot safely separate target-conditional normal/build features"
+                );
+                return Err(WorkspacePrepError::unsupported_flag(msg.clone(), msg));
             }
         }
     }
     Ok(())
 }
+
+type GraphFeatureResult = (
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeMap<String, BTreeSet<String>>,
+);
 
 fn compute_normal_graph_features(
     target_id: &str,
@@ -2449,8 +2709,9 @@ fn compute_normal_graph_features(
     pkg_id_by_name: &BTreeMap<String, String>,
     manifests: &BTreeMap<String, toml::Value>,
     ws_deps: Option<&toml::map::Map<String, toml::Value>>,
-) -> BTreeMap<String, BTreeSet<String>> {
+) -> Result<GraphFeatureResult, WorkspacePrepError> {
     let mut feats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut enables: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     let target_entry = feats.entry(target_id.to_string()).or_default();
@@ -2467,12 +2728,13 @@ fn compute_normal_graph_features(
         &mut queue,
         &mut visited,
         &mut feats,
+        &mut enables,
         "dependencies",
         pkg_id_by_name,
         manifests,
         ws_deps,
-    );
-    feats
+    )?;
+    Ok((feats, enables))
 }
 
 fn compute_build_graph_features(
@@ -2481,8 +2743,9 @@ fn compute_build_graph_features(
     pkg_id_by_name: &BTreeMap<String, String>,
     manifests: &BTreeMap<String, toml::Value>,
     ws_deps: Option<&toml::map::Map<String, toml::Value>>,
-) -> BTreeMap<String, BTreeSet<String>> {
+) -> Result<GraphFeatureResult, WorkspacePrepError> {
     let mut feats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut enables: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     for pkg in pkgs {
@@ -2505,18 +2768,19 @@ fn compute_build_graph_features(
             &mut visited,
             &mut feats,
             &mut queue,
-        );
+        )?;
     }
     propagate_dep_section_features(
         &mut queue,
         &mut visited,
         &mut feats,
+        &mut enables,
         "dependencies",
         pkg_id_by_name,
         manifests,
         ws_deps,
-    );
-    feats
+    )?;
+    Ok((feats, enables))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2524,11 +2788,12 @@ fn propagate_dep_section_features(
     queue: &mut VecDeque<String>,
     visited: &mut BTreeSet<String>,
     feats: &mut BTreeMap<String, BTreeSet<String>>,
+    enables: &mut BTreeMap<String, BTreeSet<String>>,
     section: &str,
     pkg_id_by_name: &BTreeMap<String, String>,
     manifests: &BTreeMap<String, toml::Value>,
     ws_deps: Option<&toml::map::Map<String, toml::Value>>,
-) {
+) -> Result<(), WorkspacePrepError> {
     while let Some(cur_id) = queue.pop_front() {
         let Some(manifest) = manifests.get(&cur_id) else {
             continue;
@@ -2536,6 +2801,10 @@ fn propagate_dep_section_features(
         let initial = feats.get(&cur_id).cloned().unwrap_or_default();
         let (expanded, dep_enables, dep_reqs) = expand_pkg_features(manifest, &initial);
         feats.insert(cur_id.clone(), expanded);
+        enables
+            .entry(cur_id.clone())
+            .or_default()
+            .extend(dep_enables.iter().cloned());
         apply_section_dep_edges(
             manifest,
             section,
@@ -2547,8 +2816,9 @@ fn propagate_dep_section_features(
             visited,
             feats,
             queue,
-        );
+        )?;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2563,20 +2833,17 @@ fn apply_section_dep_edges(
     visited: &mut BTreeSet<String>,
     feats: &mut BTreeMap<String, BTreeSet<String>>,
     queue: &mut VecDeque<String>,
-) {
+) -> Result<(), WorkspacePrepError> {
     let Some(tbl) = manifest.get(section).and_then(toml::Value::as_table) else {
-        return;
+        return Ok(());
     };
     for (dep_key, dep_val) in tbl {
         let is_optional = dep_val.get("optional").and_then(toml::Value::as_bool) == Some(true);
         if is_optional && !dep_enables.contains(dep_key) {
             continue;
         }
-        let target_name = dep_val
-            .get("package")
-            .and_then(toml::Value::as_str)
-            .unwrap_or(dep_key.as_str());
-        let Some(dep_id) = pkg_id_by_name.get(target_name) else {
+        let target_name = resolve_dep_real_pkg_name(dep_key, dep_val, ws_deps)?;
+        let Some(dep_id) = pkg_id_by_name.get(&target_name) else {
             continue;
         };
         let (use_default, mut edge_feats) = resolve_dep_edge_features(dep_key, dep_val, ws_deps);
@@ -2595,6 +2862,7 @@ fn apply_section_dep_edges(
             queue.push_back(dep_id.clone());
         }
     }
+    Ok(())
 }
 
 fn resolve_dep_edge_features(
@@ -2655,9 +2923,38 @@ type ExpandedFeatures = (
     BTreeMap<String, BTreeSet<String>>,
 );
 
+struct FeatureExpandMeta {
+    optional_deps: BTreeSet<String>,
+    dep_suppressed: BTreeSet<String>,
+    explicit_feats: BTreeSet<String>,
+}
+
+fn build_feature_expand_meta(manifest: &toml::Value) -> FeatureExpandMeta {
+    let optional_deps = collect_optional_dep_keys(manifest);
+    let mut dep_suppressed = BTreeSet::new();
+    let mut explicit_feats = BTreeSet::new();
+    if let Some(tbl) = manifest.get("features").and_then(toml::Value::as_table) {
+        for (k, v) in tbl {
+            explicit_feats.insert(k.clone());
+            if let Some(arr) = v.as_array() {
+                for item in arr.iter().filter_map(toml::Value::as_str) {
+                    if let Some(dep_name) = item.strip_prefix("dep:") {
+                        dep_suppressed.insert(dep_name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    FeatureExpandMeta {
+        optional_deps,
+        dep_suppressed,
+        explicit_feats,
+    }
+}
+
 fn expand_pkg_features(manifest: &toml::Value, initial: &BTreeSet<String>) -> ExpandedFeatures {
     let feats_tbl = manifest.get("features").and_then(toml::Value::as_table);
-    let optional_deps = collect_optional_dep_keys(manifest);
+    let meta = build_feature_expand_meta(manifest);
     let mut active = BTreeSet::new();
     let mut dep_enables = BTreeSet::new();
     let mut dep_reqs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -2665,7 +2962,7 @@ fn expand_pkg_features(manifest: &toml::Value, initial: &BTreeSet<String>) -> Ex
     for f in initial {
         record_feature_spec(
             f,
-            &optional_deps,
+            &meta,
             &mut active,
             &mut dep_enables,
             &mut dep_reqs,
@@ -2682,7 +2979,7 @@ fn expand_pkg_features(manifest: &toml::Value, initial: &BTreeSet<String>) -> Ex
         for item in entries.iter().filter_map(toml::Value::as_str) {
             record_feature_spec(
                 item,
-                &optional_deps,
+                &meta,
                 &mut active,
                 &mut dep_enables,
                 &mut dep_reqs,
@@ -2695,7 +2992,7 @@ fn expand_pkg_features(manifest: &toml::Value, initial: &BTreeSet<String>) -> Ex
 
 fn record_feature_spec(
     spec: &str,
-    optional_deps: &BTreeSet<String>,
+    meta: &FeatureExpandMeta,
     active: &mut BTreeSet<String>,
     dep_enables: &mut BTreeSet<String>,
     dep_reqs: &mut BTreeMap<String, BTreeSet<String>>,
@@ -2703,21 +3000,28 @@ fn record_feature_spec(
 ) {
     if let Some(dep_name) = spec.strip_prefix("dep:") {
         dep_enables.insert(dep_name.to_string());
-    } else if let Some((dep, sub, weak)) = split_dep_feature_spec(spec) {
-        if !weak {
-            dep_enables.insert(dep.to_string());
-        }
+        return;
+    }
+    if let Some((dep, sub, weak)) = split_dep_feature_spec(spec) {
         dep_reqs
             .entry(dep.to_string())
             .or_default()
             .insert(sub.to_string());
-    } else {
-        if optional_deps.contains(spec) {
-            dep_enables.insert(spec.to_string());
+        if !weak {
+            dep_enables.insert(dep.to_string());
+            let has_feature = meta.explicit_feats.contains(dep)
+                || (meta.optional_deps.contains(dep) && !meta.dep_suppressed.contains(dep));
+            if has_feature && active.insert(dep.to_string()) {
+                q.push_back(dep.to_string());
+            }
         }
-        if active.insert(spec.to_string()) {
-            q.push_back(spec.to_string());
-        }
+        return;
+    }
+    if meta.optional_deps.contains(spec) {
+        dep_enables.insert(spec.to_string());
+    }
+    if active.insert(spec.to_string()) {
+        q.push_back(spec.to_string());
     }
 }
 
@@ -2864,7 +3168,6 @@ fn parse_metadata_package(
         .unwrap_or_default();
     resolved_features.sort();
     resolved_features.dedup();
-    let (resolved_normal_deps, resolved_build_deps) = extract_node_dep_ids(node_val);
 
     Ok(MetadataPackage {
         id,
@@ -2875,8 +3178,7 @@ fn parse_metadata_package(
         crate_dir,
         rel_dir,
         resolved_features,
-        resolved_normal_deps,
-        resolved_build_deps,
+        resolved_dep_enables: BTreeSet::new(),
     })
 }
 
@@ -3164,12 +3466,15 @@ fn apply_isolated_feature_activation(
     ws_dest: &Path,
     opts: &WorkspaceBuildOptions<'_>,
 ) -> Result<(), WorkspacePrepError> {
-    if !opts.no_default_features && opts.features.is_empty() && pkgs.len() == 1 {
-        return Ok(());
-    }
-    let by_id: BTreeMap<&str, &MetadataPackage> = pkgs.iter().map(|p| (p.id.as_str(), p)).collect();
+    let ws_deps = located
+        .ws_parsed
+        .as_ref()
+        .and_then(|v| v.get("workspace"))
+        .and_then(|w| w.get("dependencies"))
+        .and_then(toml::Value::as_table);
     let by_name: BTreeMap<&str, &MetadataPackage> =
         pkgs.iter().map(|p| (p.name.as_str(), p)).collect();
+    let _ = opts;
 
     for pkg in pkgs {
         let iso_dir = if pkg.rel_dir.is_empty() {
@@ -3179,7 +3484,7 @@ fn apply_isolated_feature_activation(
         };
         let iso_manifest = iso_dir.join("Cargo.toml");
         let mut parsed = read_toml_file(&iso_manifest)?;
-        let changed = rewrite_package_features_and_deps(&mut parsed, pkg, &by_id, &by_name);
+        let changed = rewrite_package_features_and_deps(&mut parsed, pkg, &by_name, ws_deps)?;
         if changed {
             let rendered = toml::to_string_pretty(&parsed).map_err(|e| {
                 let msg = format!(
@@ -3194,16 +3499,15 @@ fn apply_isolated_feature_activation(
             })?;
         }
     }
-    let _ = located;
     Ok(())
 }
 
 fn rewrite_package_features_and_deps(
     parsed: &mut toml::Value,
     pkg: &MetadataPackage,
-    by_id: &BTreeMap<&str, &MetadataPackage>,
     by_name: &BTreeMap<&str, &MetadataPackage>,
-) -> bool {
+    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+) -> Result<bool, WorkspacePrepError> {
     let has_default = pkg.resolved_features.iter().any(|f| f == "default");
     let non_default_feats: Vec<String> = pkg
         .resolved_features
@@ -3211,107 +3515,130 @@ fn rewrite_package_features_and_deps(
         .filter(|f| f.as_str() != "default")
         .cloned()
         .collect();
-    let active_dep_names: BTreeSet<String> = pkg
-        .resolved_normal_deps
-        .iter()
-        .chain(pkg.resolved_build_deps.iter())
-        .filter_map(|id| by_id.get(id.as_str()).map(|p| p.name.clone()))
-        .collect();
+    let had_optional = !collect_optional_dep_keys(parsed).is_empty();
 
-    let mut changed = rewrite_features_table(parsed, has_default, &non_default_feats);
+    let mut changed = rewrite_features_table(parsed, has_default, &non_default_feats, had_optional);
     for section in ["dependencies", "build-dependencies"] {
         if let Some(tbl) = parsed.get_mut(section).and_then(toml::Value::as_table_mut) {
-            if rewrite_dep_table_features(tbl, &active_dep_names, by_name) {
+            if rewrite_dep_table_features(tbl, &pkg.resolved_dep_enables, by_name, ws_deps)? {
                 changed = true;
             }
         }
     }
-    changed
+    Ok(changed)
 }
 
 fn rewrite_features_table(
     parsed: &mut toml::Value,
     has_default: bool,
     non_default_feats: &[String],
+    had_optional: bool,
 ) -> bool {
     let Some(root) = parsed.as_table_mut() else {
         return false;
     };
-    let existing_has_default = root
+    let has_features_tbl = root
         .get("features")
         .and_then(toml::Value::as_table)
-        .is_some_and(|f| f.contains_key("default"));
-
-    if has_default {
-        if non_default_feats.is_empty() && !existing_has_default {
-            return false;
-        }
-        let feats_tbl = root
-            .entry("features".to_string())
-            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
-        if let Some(tbl) = feats_tbl.as_table_mut() {
-            let new_default = toml::Value::Array(
-                non_default_feats
-                    .iter()
-                    .cloned()
-                    .map(toml::Value::String)
-                    .collect(),
-            );
-            if tbl.get("default") != Some(&new_default) {
-                tbl.insert("default".to_string(), new_default);
-                return true;
-            }
-        }
+        .is_some();
+    if !has_features_tbl && non_default_feats.is_empty() && !had_optional {
         return false;
     }
-
-    if existing_has_default {
-        if let Some(tbl) = root.get_mut("features").and_then(toml::Value::as_table_mut) {
-            tbl.remove("default");
-            return true;
+    let feats_tbl = root
+        .entry("features".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let Some(tbl) = feats_tbl.as_table_mut() else {
+        return false;
+    };
+    let before = tbl.clone();
+    for (k, v) in tbl.iter_mut() {
+        if k != "default" {
+            *v = toml::Value::Array(Vec::new());
         }
     }
-    false
+    for feat in non_default_feats {
+        tbl.entry(feat.clone())
+            .or_insert_with(|| toml::Value::Array(Vec::new()));
+    }
+    if has_default {
+        let new_default = toml::Value::Array(
+            non_default_feats
+                .iter()
+                .cloned()
+                .map(toml::Value::String)
+                .collect(),
+        );
+        tbl.insert("default".to_string(), new_default);
+    } else {
+        tbl.remove("default");
+    }
+    *tbl != before
 }
 
 fn rewrite_dep_table_features(
     tbl: &mut toml::map::Map<String, toml::Value>,
-    active_dep_names: &BTreeSet<String>,
+    active_dep_enables: &BTreeSet<String>,
     by_name: &BTreeMap<&str, &MetadataPackage>,
-) -> bool {
+    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+) -> Result<bool, WorkspacePrepError> {
     let mut changed = false;
+    let mut remove_keys = Vec::new();
     for (dep_key, dep_val) in tbl.iter_mut() {
+        let target_name = resolve_dep_real_pkg_name(dep_key, dep_val, ws_deps)?;
         let Some(dep_tbl) = dep_val.as_table_mut() else {
             continue;
         };
-        let target_name = dep_tbl
-            .get("package")
-            .and_then(toml::Value::as_str)
-            .unwrap_or(dep_key)
-            .to_string();
-        if dep_tbl.get("optional").and_then(toml::Value::as_bool) == Some(true)
-            && active_dep_names.contains(&target_name)
-        {
-            dep_tbl.insert("optional".to_string(), toml::Value::Boolean(false));
-            changed = true;
+        if dep_tbl.get("optional").and_then(toml::Value::as_bool) == Some(true) {
+            if active_dep_enables.contains(dep_key) && by_name.contains_key(target_name.as_str()) {
+                dep_tbl.insert("optional".to_string(), toml::Value::Boolean(false));
+                changed = true;
+            } else {
+                remove_keys.push(dep_key.clone());
+                changed = true;
+                continue;
+            }
         }
         if let Some(dep_pkg) = by_name.get(target_name.as_str()) {
-            let dep_has_default = dep_pkg.resolved_features.iter().any(|f| f == "default");
-            let dep_non_default: Vec<toml::Value> = dep_pkg
-                .resolved_features
-                .iter()
-                .filter(|f| f.as_str() != "default")
-                .cloned()
-                .map(toml::Value::String)
-                .collect();
-            if !dep_has_default {
-                dep_tbl.insert("default-features".to_string(), toml::Value::Boolean(false));
-                if !dep_non_default.is_empty() {
-                    dep_tbl.insert("features".to_string(), toml::Value::Array(dep_non_default));
-                }
+            if apply_dep_resolved_features(dep_tbl, dep_pkg) {
                 changed = true;
             }
         }
+    }
+    for key in remove_keys {
+        tbl.remove(&key);
+    }
+    Ok(changed)
+}
+
+fn apply_dep_resolved_features(
+    dep_tbl: &mut toml::map::Map<String, toml::Value>,
+    dep_pkg: &MetadataPackage,
+) -> bool {
+    let mut changed = false;
+    let dep_has_default = dep_pkg.resolved_features.iter().any(|f| f == "default");
+    let dep_non_default: Vec<toml::Value> = dep_pkg
+        .resolved_features
+        .iter()
+        .filter(|f| f.as_str() != "default")
+        .cloned()
+        .map(toml::Value::String)
+        .collect();
+    let is_ws = dep_tbl.get("workspace").and_then(toml::Value::as_bool) == Some(true);
+    if !dep_has_default && !is_ws {
+        let df = toml::Value::Boolean(false);
+        if dep_tbl.get("default-features") != Some(&df) {
+            dep_tbl.insert("default-features".to_string(), df);
+            changed = true;
+        }
+    }
+    if !dep_non_default.is_empty() {
+        let arr = toml::Value::Array(dep_non_default);
+        if dep_tbl.get("features") != Some(&arr) {
+            dep_tbl.insert("features".to_string(), arr);
+            changed = true;
+        }
+    } else if !dep_has_default && dep_tbl.remove("features").is_some() {
+        changed = true;
     }
     changed
 }

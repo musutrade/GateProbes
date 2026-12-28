@@ -2437,4 +2437,51 @@ fn live_g3_workspace_consumer_sibling_and_security_boundaries() {
         cyc_rep["structured_diagnostics"][0]["category"],
         "workspace_resolution_error"
     );
+
+    // 6. Nested cfg_attr escape in proofs/build.rs blocked with coverage.enabled = false
+    let ncfg_dir = tempdir().unwrap();
+    let ncfg_ws = ncfg_dir.path().join("ncfg_crate");
+    fs::create_dir_all(ncfg_ws.join("src")).unwrap();
+    fs::create_dir_all(ncfg_ws.join("proofs")).unwrap();
+    fs::write(ncfg_dir.path().join("outside.inc"), "pub fn emit() {}\n").unwrap();
+    fs::write(
+        ncfg_ws.join("Cargo.toml"),
+        "[package]\nname = \"ncfg_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"proofs/build.rs\"\n",
+    )
+    .unwrap();
+    fs::write(ncfg_ws.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+    fs::write(
+        ncfg_ws.join("proofs/build.rs"),
+        "#[cfg_attr(all(), cfg_attr(all(), path = \"../../outside.inc\"))]\nmod settings;\nfn main() { settings::emit(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        ncfg_ws.join("proofs/spec.lean"),
+        "theorem t : True := trivial\n#print axioms t\n",
+    )
+    .unwrap();
+    fs::write(
+        ncfg_ws.join("proofs/formal-contract.toml"),
+        "version = 1\nmode = \"critical\"\n[crate]\nmanifest = \"Cargo.toml\"\n[lean]\nruntime_profile = \"minimal_prelude\"\nspecs = [\"proofs/spec.lean\"]\n[coverage]\nenabled = false\n[[theorems]]\nname = \"t\"\nstatement = \"theorem t : True\"\n",
+    )
+    .unwrap();
+    let ncfg_out = Command::new(bin_path())
+        .current_dir(&ncfg_ws)
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--contract",
+            "proofs/formal-contract.toml",
+        ])
+        .output()
+        .expect("run nested cfg_attr escape negative");
+    assert_eq!(ncfg_out.status.code(), Some(1));
+    let ncfg_rep: Value = serde_json::from_slice(&ncfg_out.stdout).unwrap();
+    assert_eq!(ncfg_rep["passed"], false);
+    assert_eq!(ncfg_rep["stages"]["extract"]["status"], "failed");
+    assert_eq!(
+        ncfg_rep["structured_diagnostics"][0]["category"],
+        "workspace_boundary_escape"
+    );
 }
