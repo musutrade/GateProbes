@@ -1,5 +1,7 @@
 use crate::config::ResolvedVerifyConfig;
+use crate::diagnostics::{detect_external_template_axioms, StructuredDiagnostic};
 use crate::process::{run_with_timeout, CommandOutput};
+use crate::runtime::{sha256_bytes, RuntimeProfile};
 use crate::toolchain::ResolvedToolchain;
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,6 +41,8 @@ pub struct HaxExtractOnly {
     pub crate_namespace: String,
     pub extracted_lean: Option<String>,
     pub assembly_error: Option<String>,
+    pub external_def_diagnostics: Vec<StructuredDiagnostic>,
+    pub rust_sources_sha256: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -47,7 +51,10 @@ pub struct ExtractionResult {
     pub lean_output: Option<CommandOutput>,
     pub crate_namespace: String,
     pub extracted_lean: Option<String>,
+    pub model_lean: Option<String>,
     pub assembly_error: Option<String>,
+    pub external_def_diagnostics: Vec<StructuredDiagnostic>,
+    pub rust_sources_sha256: BTreeMap<String, String>,
 }
 
 pub fn prepare_isolated_crate(
@@ -275,6 +282,7 @@ pub fn run_hax_extraction(
         cfg.hax_timeout_secs,
     )?;
 
+    let rust_sources_sha256 = collect_rust_sources_sha256(&isolated.crate_dir);
     let crate_ns = isolated.crate_name.replace('-', "_");
     if extract_output.timed_out || extract_output.exit_code != 0 {
         return Ok(HaxExtractOnly {
@@ -282,22 +290,77 @@ pub fn run_hax_extraction(
             crate_namespace: crate_ns,
             extracted_lean: None,
             assembly_error: None,
+            external_def_diagnostics: Vec::new(),
+            rust_sources_sha256,
         });
     }
 
     match read_and_clean_extraction(&isolated.crate_dir, &crate_ns, cfg) {
-        Ok(body) => Ok(HaxExtractOnly {
-            extract_output,
-            crate_namespace: crate_ns,
-            extracted_lean: Some(body),
-            assembly_error: None,
-        }),
+        Ok((body, external_diags)) => {
+            if !external_diags.is_empty() {
+                let msg = external_diags
+                    .iter()
+                    .map(|d| d.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Ok(HaxExtractOnly {
+                    extract_output,
+                    crate_namespace: crate_ns,
+                    extracted_lean: None,
+                    assembly_error: Some(msg),
+                    external_def_diagnostics: external_diags,
+                    rust_sources_sha256,
+                });
+            }
+            Ok(HaxExtractOnly {
+                extract_output,
+                crate_namespace: crate_ns,
+                extracted_lean: Some(body),
+                assembly_error: None,
+                external_def_diagnostics: Vec::new(),
+                rust_sources_sha256,
+            })
+        }
         Err(err) => Ok(HaxExtractOnly {
             extract_output,
             crate_namespace: crate_ns,
             extracted_lean: None,
             assembly_error: Some(err.to_string()),
+            external_def_diagnostics: Vec::new(),
+            rust_sources_sha256,
         }),
+    }
+}
+
+pub fn collect_rust_sources_sha256(crate_dir: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    collect_rs_files_rec(crate_dir, crate_dir, &mut map);
+    map
+}
+
+fn collect_rs_files_rec(root: &Path, cur: &Path, out: &mut BTreeMap<String, String>) {
+    let Ok(entries) = fs::read_dir(cur) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if path.is_dir() {
+            if SKIP_DIRS.contains(&name_str.as_ref()) || name_str == "proofs" {
+                continue;
+            }
+            collect_rs_files_rec(root, &path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            if let Ok(bytes) = fs::read(&path) {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel, sha256_bytes(&bytes));
+            }
+        }
     }
 }
 
@@ -320,7 +383,10 @@ pub fn run_extraction_and_lean(
             lean_output: None,
             crate_namespace: extracted.crate_namespace,
             extracted_lean: None,
+            model_lean: None,
             assembly_error: extracted.assembly_error,
+            external_def_diagnostics: extracted.external_def_diagnostics,
+            rust_sources_sha256: extracted.rust_sources_sha256,
         });
     };
 
@@ -362,7 +428,10 @@ pub fn run_extraction_and_lean(
         lean_output: Some(lean_output),
         crate_namespace: extracted.crate_namespace,
         extracted_lean: Some(extracted_body),
+        model_lean: Some(model),
         assembly_error: None,
+        external_def_diagnostics: extracted.external_def_diagnostics,
+        rust_sources_sha256: extracted.rust_sources_sha256,
     })
 }
 
@@ -386,10 +455,11 @@ fn read_and_clean_extraction(
     crate_dir: &Path,
     crate_ns: &str,
     cfg: &ResolvedVerifyConfig,
-) -> Result<String> {
+) -> Result<(String, Vec<StructuredDiagnostic>)> {
     let extraction_dir = find_extraction_dir(&crate_dir.join("proofs").join("lean"))
         .context("cargo-hax did not generate proofs/lean/<Crate>/Extraction/")?;
 
+    let external_diags = detect_external_template_axioms(&extraction_dir);
     let mut sections = Vec::new();
     let types_path = extraction_dir.join("Types.lean");
     if types_path.is_file() {
@@ -405,17 +475,15 @@ fn read_and_clean_extraction(
         bail!("missing extracted Funs.lean at {}", funs_path.display());
     }
     let raw_funs = fs::read_to_string(&funs_path)?;
-    let cleaned_funs = clean_extracted_module(
-        &raw_funs,
-        crate_ns,
-        !cfg.keep_trait_impls,
-        &cfg.extract_defs,
-    );
+    let skip_trait_impls =
+        !cfg.keep_trait_impls && cfg.runtime.profile == RuntimeProfile::MinimalPrelude;
+    let cleaned_funs =
+        clean_extracted_module(&raw_funs, crate_ns, skip_trait_impls, &cfg.extract_defs);
     if cleaned_funs.is_empty() {
         bail!("extracted Funs.lean produced zero usable Lean declarations");
     }
     sections.push(cleaned_funs);
-    Ok(sections.join("\n\n"))
+    Ok((sections.join("\n\n"), external_diags))
 }
 
 fn find_extraction_dir(lean_root: &Path) -> Option<PathBuf> {
@@ -705,5 +773,110 @@ end sample_kernel
         );
         assert_eq!(combined_closed.matches("namespace demo").count(), 1);
         assert_eq!(combined_closed.matches("end demo").count(), 1);
+    }
+
+    #[test]
+    fn detects_external_template_axioms_and_classifies_float_extract_spans() {
+        use crate::diagnostics::{
+            classify_extract_diagnostics, detect_external_template_axioms, RootCauseCategory,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ext_dir = dir.path().join("Extraction");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(
+            ext_dir.join("FunsExternal_Template.lean"),
+            "module\npublic import Aeneas\n-- axiom commented_out : Nat\n",
+        )
+        .unwrap();
+        assert!(detect_external_template_axioms(&ext_dir).is_empty());
+
+        fs::write(
+            ext_dir.join("FunsExternal_Template.lean"),
+            "module\naxiom core.slice.Slice.partition_point : Nat → Nat\n",
+        )
+        .unwrap();
+        let diags = detect_external_template_axioms(&ext_dir);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].category, RootCauseCategory::MissingExternalDef);
+        assert_eq!(
+            diags[0].symbol.as_deref(),
+            Some("core.slice.Slice.partition_point")
+        );
+
+        // Float extract span classification
+        let crate_dir = dir.path().join("float_crate");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn valid_quote(bid: f64) -> bool {\n    bid > 0.\n}\n",
+        )
+        .unwrap();
+        let out = CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "aeneas > [Error] Improperly typed constant value\naeneas > Source: 'src/lib.rs', lines 2:4-2:12\naeneas > Name pattern: 'float_crate::valid_quote'\n".into(),
+            timed_out: false,
+        };
+        let float_diags = classify_extract_diagnostics(&out, Some(&crate_dir));
+        assert_eq!(float_diags.len(), 1);
+        assert_eq!(
+            float_diags[0].category,
+            RootCauseCategory::UnsupportedFloatExpr
+        );
+        let span = float_diags[0].span.as_ref().unwrap();
+        assert_eq!(span.file, "src/lib.rs");
+        assert_eq!(span.line, Some(2));
+        assert_eq!(span.col, Some(4));
+        assert_eq!(span.end_line, Some(2));
+        assert_eq!(span.end_col, Some(12));
+
+        // Non-float Improperly typed constant value must NOT be misclassified as float
+        let int_dir = dir.path().join("int_crate");
+        fs::create_dir_all(int_dir.join("src")).unwrap();
+        fs::write(
+            int_dir.join("src/lib.rs"),
+            "pub fn f(x: u32) -> bool {\n    x > 0\n}\n",
+        )
+        .unwrap();
+        let int_diags = classify_extract_diagnostics(&out, Some(&int_dir));
+        assert_eq!(int_diags[0].category, RootCauseCategory::AeneasExtractError);
+    }
+
+    #[test]
+    fn builtin_corpus_covers_all_required_g0_g1_categories() {
+        let corpus = crate::corpus::builtin_corpus();
+        let ids: Vec<&str> = corpus.iter().map(|c| c.id).collect();
+        for required in [
+            "scalar_in_mmdd_window",
+            "option_exact",
+            "bounds_exact",
+            "range_exact",
+            "checked_add_exact",
+            "saturating_sub_exact",
+            "closure_slice_embargo_gap",
+            "workspace_two_crate_consumer_sibling",
+            "float_valid_quote_observed_trading",
+        ] {
+            assert!(ids.contains(&required), "missing corpus case {required}");
+        }
+        for pair_id in [
+            "scalar_in_mmdd_window",
+            "option_exact",
+            "bounds_exact",
+            "range_exact",
+            "checked_add_exact",
+            "saturating_sub_exact",
+        ] {
+            let case = crate::corpus::find_corpus_case(pair_id).unwrap();
+            assert!(
+                case.rust_negative.is_some(),
+                "{pair_id} missing negative mutation"
+            );
+            assert!(
+                case.contract_theorems_toml.is_some(),
+                "{pair_id} missing contract theorem"
+            );
+            assert!(case.spec_lean.is_some(), "{pair_id} missing Lean spec");
+        }
     }
 }

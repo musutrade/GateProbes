@@ -1,3 +1,4 @@
+use crate::runtime::RuntimeProfile;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -58,6 +59,10 @@ pub struct ToolchainArgs {
     #[arg(long, global = true, env = "HAX_CACHE_DIR")]
     pub hax_cache_dir: Option<PathBuf>,
 
+    /// Directory containing offline frozen Lean runtime packages for `aeneas_core`.
+    #[arg(long, global = true, env = "RUST_LEAN_RUNTIME_DIR")]
+    pub runtime_bundle: Option<PathBuf>,
+
     /// Explicit path to the cargo-hax executable.
     #[arg(long, global = true)]
     pub cargo_hax: Option<PathBuf>,
@@ -106,6 +111,10 @@ pub struct VerifyArgs {
     /// Verification mode (`lightweight`, `strict`, or `critical`).
     #[arg(long, value_enum)]
     pub mode: Option<VerificationMode>,
+
+    /// Lean runtime profile (`minimal_prelude` or `aeneas_core`).
+    #[arg(long, value_enum)]
+    pub runtime_profile: Option<RuntimeProfile>,
 
     /// Path to the sorry-free protected formal contract TOML (for strict/critical modes).
     #[arg(long)]
@@ -191,6 +200,14 @@ pub struct DoctorArgs {
     /// Verification mode whose toolchain prerequisites should be checked.
     #[arg(long, value_enum, default_value_t = VerificationMode::Lightweight)]
     pub mode: VerificationMode,
+
+    /// Lean runtime profile whose offline dependencies should be checked.
+    #[arg(long, value_enum, default_value_t = RuntimeProfile::MinimalPrelude)]
+    pub runtime_profile: RuntimeProfile,
+
+    /// Optional symbol(s) to probe via Lean `#check` under the selected runtime profile.
+    #[arg(long = "check-symbol")]
+    pub check_symbols: Vec<String>,
 }
 
 #[derive(Debug, Clone, Args)]

@@ -3,6 +3,10 @@ use crate::cli::VerificationMode;
 use crate::config::{
     AxiomsConfig, CrateConfig, LeanConfig, DEFAULT_HAX_TIMEOUT_SECS, DEFAULT_LEAN_TIMEOUT_SECS,
 };
+use crate::diagnostics::{detect_forbidden_lean_constructs, DiagnosticStage};
+use crate::runtime::{
+    resolve_runtime_config, ResolvedRuntimeConfig, RuntimeConfig, RuntimeProfile,
+};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -90,6 +94,8 @@ pub struct FormalContractFile {
     #[serde(default)]
     pub lean: LeanConfig,
     #[serde(default)]
+    pub runtime: RuntimeConfig,
+    #[serde(default)]
     pub axioms: AxiomsConfig,
     #[serde(default)]
     pub coverage: CoverageConfig,
@@ -128,6 +134,7 @@ pub struct ResolvedContract {
     pub extract_defs: Vec<String>,
     pub hax_timeout_secs: u64,
     pub lean_timeout_secs: u64,
+    pub runtime: ResolvedRuntimeConfig,
     pub allowed_axioms: BTreeSet<String>,
     pub coverage: CoverageConfig,
     pub theorems: Vec<TheoremChallenge>,
@@ -174,6 +181,13 @@ pub fn load_formal_contract(path: &Path) -> Result<ResolvedContract> {
     let prelude = load_optional_snapshot(&base_dir, parsed.lean.prelude.as_deref())?;
     let helpers = load_snapshots(&base_dir, &parsed.lean.helpers)?;
     let specs = resolve_contract_specs(&base_dir, &parsed.lean)?;
+    let runtime = resolve_runtime_config(
+        &base_dir,
+        parsed.lean.runtime_profile,
+        &parsed.runtime,
+        None,
+        None,
+    )?;
 
     Ok(ResolvedContract {
         contract_path: path.to_path_buf(),
@@ -199,6 +213,7 @@ pub fn load_formal_contract(path: &Path) -> Result<ResolvedContract> {
             .lean
             .lean_timeout_secs
             .unwrap_or(DEFAULT_LEAN_TIMEOUT_SECS),
+        runtime,
         allowed_axioms,
         coverage: parsed.coverage,
         theorems: parsed.theorems,
@@ -259,7 +274,14 @@ pub fn validate_sorry_free_statement(name: &str, statement: &str) -> Result<()> 
             "theorem `{name}` statement in contract must contain only signature/proposition without `:=` proof body"
         );
     }
-    for token in ["sorry", "sorryAx", "admit", "axiom", "native_decide"] {
+    for token in [
+        "sorry",
+        "sorryAx",
+        "admit",
+        "axiom",
+        "opaque",
+        "native_decide",
+    ] {
         if contains_word(trimmed, token) {
             bail!("theorem `{name}` statement must not contain `{token}`");
         }
@@ -546,11 +568,24 @@ fn resolve_rel(base: &Path, path: &Path) -> PathBuf {
 }
 
 /// Enforce monotonic anti-downgrade rules comparing candidate contract against a host-pinned
-/// trusted baseline contract. Rejects mode downgrade, Prelude/helper tampering, scope narrowing,
-/// axiom widening, theorem removal/weakening, obligation removal, and PR self-approved new waivers.
+/// trusted baseline contract. Rejects mode downgrade, runtime profile downgrade/tampering,
+/// Prelude/helper tampering, scope narrowing, axiom widening, theorem removal/weakening,
+/// obligation removal, and PR self-approved new waivers.
 pub fn verify_against_baseline(
     baseline: &ResolvedContract,
     candidate_mode: VerificationMode,
+    candidate: Option<&ResolvedContract>,
+) -> BaselineAudit {
+    let effective_profile = candidate
+        .map(|c| c.runtime.profile)
+        .unwrap_or(RuntimeProfile::MinimalPrelude);
+    verify_against_baseline_with_profile(baseline, candidate_mode, effective_profile, candidate)
+}
+
+pub fn verify_against_baseline_with_profile(
+    baseline: &ResolvedContract,
+    candidate_mode: VerificationMode,
+    effective_profile: RuntimeProfile,
     candidate: Option<&ResolvedContract>,
 ) -> BaselineAudit {
     let mut violations = Vec::new();
@@ -559,6 +594,12 @@ pub fn verify_against_baseline(
         violations.push(format!(
             "verification mode downgraded from trusted baseline `{}` to `{}`",
             baseline.mode, candidate_mode
+        ));
+    }
+    if effective_profile < baseline.runtime.profile {
+        violations.push(format!(
+            "runtime profile downgraded from trusted baseline `{}` to `{}`",
+            baseline.runtime.profile, effective_profile
         ));
     }
 
@@ -583,6 +624,7 @@ pub fn verify_against_baseline(
         ));
     }
 
+    check_runtime_against_baseline(baseline, cand, &mut violations);
     check_axioms_and_scope(baseline, cand, &mut violations);
     check_prelude_and_helpers(baseline, cand, &mut violations);
     check_theorems_and_obligations(baseline, cand, &mut violations);
@@ -594,6 +636,106 @@ pub fn verify_against_baseline(
         candidate_contract_sha256: Some(cand.contract_sha256.clone()),
         passed: violations.is_empty(),
         violations,
+    }
+}
+
+fn check_runtime_against_baseline(
+    baseline: &ResolvedContract,
+    cand: &ResolvedContract,
+    violations: &mut Vec<String>,
+) {
+    let base_rt = &baseline.runtime;
+    let cand_rt = &cand.runtime;
+    if cand_rt.profile < base_rt.profile {
+        violations.push(format!(
+            "candidate contract runtime_profile `{}` downgraded from trusted baseline `{}`",
+            cand_rt.profile, base_rt.profile
+        ));
+    }
+    check_pinned_opt(
+        "runtime manifest_sha256",
+        base_rt.pinned_manifest_sha256.as_deref(),
+        cand_rt.pinned_manifest_sha256.as_deref(),
+        violations,
+    );
+    check_pinned_opt(
+        "runtime bundle_sha256",
+        base_rt.pinned_bundle_sha256.as_deref(),
+        cand_rt.pinned_bundle_sha256.as_deref(),
+        violations,
+    );
+    check_pinned_opt(
+        "runtime lean_version",
+        base_rt.pinned_lean_version.as_deref(),
+        cand_rt.pinned_lean_version.as_deref(),
+        violations,
+    );
+    check_pinned_opt(
+        "runtime aeneas_version",
+        base_rt.pinned_aeneas_version.as_deref(),
+        cand_rt.pinned_aeneas_version.as_deref(),
+        violations,
+    );
+    check_pinned_opt(
+        "runtime hax_lean_version",
+        base_rt.pinned_hax_lean_version.as_deref(),
+        cand_rt.pinned_hax_lean_version.as_deref(),
+        violations,
+    );
+    check_pinned_opt(
+        "runtime tool_lock sha256",
+        base_rt.tool_lock_sha256.as_deref(),
+        cand_rt.tool_lock_sha256.as_deref(),
+        violations,
+    );
+    check_monotonic_list(
+        "runtime required_modules",
+        &base_rt.required_modules,
+        &cand_rt.required_modules,
+        violations,
+    );
+    check_monotonic_list(
+        "runtime required_packages",
+        &base_rt.required_packages,
+        &cand_rt.required_packages,
+        violations,
+    );
+    check_monotonic_list(
+        "runtime required_symbols",
+        &base_rt.required_symbols,
+        &cand_rt.required_symbols,
+        violations,
+    );
+}
+
+fn check_pinned_opt(
+    label: &str,
+    base_val: Option<&str>,
+    cand_val: Option<&str>,
+    violations: &mut Vec<String>,
+) {
+    if let Some(expected) = base_val {
+        if cand_val != Some(expected) {
+            violations.push(format!(
+                "{label} modified or removed relative to trusted baseline (expected `{expected}`, got `{}`)",
+                cand_val.unwrap_or("<none>")
+            ));
+        }
+    }
+}
+
+fn check_monotonic_list(
+    label: &str,
+    base_items: &[String],
+    cand_items: &[String],
+    violations: &mut Vec<String>,
+) {
+    for item in base_items {
+        if !cand_items.contains(item) {
+            violations.push(format!(
+                "{label} dropped baseline requirement `{item}` in candidate contract"
+            ));
+        }
     }
 }
 
@@ -679,6 +821,18 @@ fn check_prelude_and_helpers(
             violations.push(format!(
                 "shared Lean specification helper `{}` modified relative to trusted baseline",
                 base_helper.rel_path
+            ));
+        }
+    }
+    for extra_helper in &cand.helpers[baseline.helpers.len()..] {
+        for diag in detect_forbidden_lean_constructs(
+            &extra_helper.rel_path,
+            &extra_helper.content,
+            DiagnosticStage::Baseline,
+        ) {
+            violations.push(format!(
+                "unreviewed candidate helper introduces forbidden construct: {}",
+                diag.message
             ));
         }
     }
@@ -881,5 +1035,102 @@ expires_at = "2099-01-01T00:00:00Z"
         let plus = parse_rfc3339_unix_secs("2026-12-27T18:00:00+08:00").unwrap();
         assert_eq!(z, plus);
         assert!(parse_rfc3339_unix_secs("not-a-date").is_err());
+    }
+
+    #[test]
+    fn rejects_opaque_in_statement_and_blocks_runtime_downgrade_or_pin_tampering() {
+        assert!(validate_sorry_free_statement("t", "opaque foo : Nat").is_err());
+
+        let base_dir = tempdir().unwrap();
+        let cand_dir = tempdir().unwrap();
+        let base_path = write_sample_contract(
+            base_dir.path(),
+            "critical",
+            r#"
+[runtime]
+profile = "aeneas_core"
+manifest_sha256 = "aaaa"
+bundle_sha256 = "bbbb"
+lean_version = "4.36.0"
+aeneas_version = "build-cfd79c8"
+hax_lean_version = "v0.3.46"
+required_modules = ["Aeneas", "CoreModels"]
+required_symbols = ["core.option.Option"]
+"#,
+        );
+        let cand_path = write_sample_contract(
+            cand_dir.path(),
+            "critical",
+            r#"
+[runtime]
+profile = "minimal_prelude"
+manifest_sha256 = "tampered"
+bundle_sha256 = "tampered"
+lean_version = "4.0.0"
+required_modules = ["Std"]
+required_symbols = []
+"#,
+        );
+
+        let base = load_formal_contract(&base_path).unwrap();
+        let cand = load_formal_contract(&cand_path).unwrap();
+        let audit = verify_against_baseline_with_profile(
+            &base,
+            cand.mode,
+            cand.runtime.profile,
+            Some(&cand),
+        );
+        assert!(!audit.passed);
+        let joined = audit.violations.join("\n");
+        assert!(joined.contains("runtime profile downgraded"));
+        assert!(joined.contains("manifest_sha256"));
+        assert!(joined.contains("bundle_sha256"));
+        assert!(joined.contains("lean_version"));
+        assert!(joined.contains("aeneas_version"));
+        assert!(joined.contains("hax_lean_version"));
+        assert!(joined.contains("required_modules"));
+        assert!(joined.contains("required_symbols"));
+    }
+
+    #[test]
+    fn rejects_conflicting_lean_and_runtime_profiles_and_unreviewed_opaque_helper() {
+        let dir = tempdir().unwrap();
+        let path = write_sample_contract(
+            dir.path(),
+            "strict",
+            r#"
+[runtime]
+profile = "aeneas_core"
+"#,
+        );
+        let raw = fs::read_to_string(&path).unwrap().replace(
+            "[lean]\n",
+            "[lean]\nruntime_profile = \"minimal_prelude\"\n",
+        );
+        fs::write(&path, raw).unwrap();
+        assert!(load_formal_contract(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting runtime profiles"));
+
+        let base_dir = tempdir().unwrap();
+        let cand_dir = tempdir().unwrap();
+        let base_p = write_sample_contract(base_dir.path(), "strict", "");
+        let cand_p = write_sample_contract(cand_dir.path(), "strict", "");
+        fs::write(
+            cand_dir.path().join("proofs/Extra.lean"),
+            "opaque backdoor : Nat\n",
+        )
+        .unwrap();
+        let cand_raw = fs::read_to_string(&cand_p).unwrap().replace(
+            "helpers = [\"proofs/Helpers.lean\"]",
+            "helpers = [\"proofs/Helpers.lean\", \"proofs/Extra.lean\"]",
+        );
+        fs::write(&cand_p, cand_raw).unwrap();
+        let base = load_formal_contract(&base_p).unwrap();
+        let cand = load_formal_contract(&cand_p).unwrap();
+        let audit = verify_against_baseline(&base, cand.mode, Some(&cand));
+        assert!(!audit.passed);
+        assert!(audit.violations.iter().any(|v| v.contains("opaque")));
     }
 }

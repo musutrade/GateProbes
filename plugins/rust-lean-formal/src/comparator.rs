@@ -1,12 +1,17 @@
 use crate::axioms::{extract_counterexamples, parse_printed_axioms, TheoremReport};
 use crate::cli::VerificationMode;
 use crate::contract::ResolvedContract;
+use crate::diagnostics::{detect_forbidden_lean_constructs, DiagnosticStage, StructuredDiagnostic};
 use crate::extract::assemble_model_lean;
 use crate::process::{run_with_timeout, CommandOutput};
+use crate::runtime::{
+    choose_judge_temp_parent, sha256_bytes, stage_runtime_packages_for_comparator,
+    RuntimeBundleInspection, RuntimeProfile, StagedLakePackage,
+};
 use crate::toolchain::ResolvedToolchain;
 use anyhow::{Context, Result};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -15,12 +20,17 @@ use std::path::Path;
 pub struct ComparatorReport {
     pub enabled: bool,
     pub mode: VerificationMode,
+    pub runtime_profile: RuntimeProfile,
     pub sandbox: String,
     pub external_kernels: Vec<String>,
     pub exit_code: Option<i32>,
+    pub lean_build_passed: bool,
+    pub lean_kernel_ran: bool,
     pub lean_kernel_accepted: bool,
+    pub nanoda_kernel_ran: bool,
     pub nanoda_kernel_accepted: Option<bool>,
     pub solution_okay: bool,
+    pub model_lean_sha256: String,
     pub errors: Vec<String>,
 }
 
@@ -32,6 +42,7 @@ pub struct ComparatorOutcome {
     pub proved_theorems: BTreeSet<String>,
     pub elaborated_type_constants: BTreeMap<String, BTreeSet<String>>,
     pub counterexamples: Vec<String>,
+    pub static_diagnostics: Vec<StructuredDiagnostic>,
 }
 
 pub struct ComparatorInput<'a> {
@@ -42,6 +53,8 @@ pub struct ComparatorInput<'a> {
     pub spec_texts: &'a [String],
     pub contract: &'a ResolvedContract,
     pub mode: VerificationMode,
+    pub runtime_profile: RuntimeProfile,
+    pub runtime_inspection: Option<&'a RuntimeBundleInspection>,
     pub toolchain: &'a ResolvedToolchain,
 }
 
@@ -54,7 +67,29 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         .lake
         .as_deref()
         .context("`lake` executable not found (required for strict/critical mode)")?;
-    let judge_dir = input.workspace_dir.join("lake-judge");
+    let same_fs_parent = if input.runtime_profile == RuntimeProfile::AeneasCore {
+        choose_judge_temp_parent(
+            input.workspace_dir,
+            input
+                .runtime_inspection
+                .and_then(|i| i.flat_lib_dir.as_deref()),
+        )
+    } else {
+        None
+    };
+    let _ephemeral_judge_temp = match same_fs_parent {
+        Some(parent) => Some(
+            tempfile::Builder::new()
+                .prefix("hg-rust-lean-judge-")
+                .tempdir_in(parent)
+                .context("failed to create same-filesystem judge directory")?,
+        ),
+        None => None,
+    };
+    let judge_dir = _ephemeral_judge_temp
+        .as_ref()
+        .map(|t| t.path().to_path_buf())
+        .unwrap_or_else(|| input.workspace_dir.join("lake-judge"));
     fs::create_dir_all(&judge_dir)?;
 
     let helper_texts: Vec<&str> = input
@@ -69,14 +104,44 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         input.extracted_body,
         &helper_texts,
     );
-    let challenge_lean = render_ephemeral_challenge(input.contract, input.crate_ns);
-    let solution_lean = render_solution_module(input.spec_texts);
+    let model_lean_sha256 = sha256_bytes(model_lean.as_bytes());
+    let challenge_lean = render_ephemeral_challenge_for_profile(
+        input.contract,
+        input.crate_ns,
+        input.runtime_profile,
+    );
+    let solution_lean = render_solution_module_for_profile(input.spec_texts, input.runtime_profile);
+
+    let mut static_diags =
+        detect_forbidden_lean_constructs("Model.lean", &model_lean, DiagnosticStage::Assemble);
+    static_diags.extend(detect_forbidden_lean_constructs(
+        "Solution.lean",
+        &solution_lean,
+        DiagnosticStage::Lean,
+    ));
+    if !static_diags.is_empty() {
+        return Ok(static_rejection_outcome(
+            input,
+            model_lean_sha256,
+            static_diags,
+        ));
+    }
+
+    let staged_packages = if input.runtime_profile == RuntimeProfile::AeneasCore {
+        let inspection = input
+            .runtime_inspection
+            .context("`aeneas_core` runtime inspection missing before comparator execution")?;
+        stage_runtime_packages_for_comparator(inspection, &judge_dir)?
+    } else {
+        Vec::new()
+    };
 
     write_judge_files(
         &judge_dir,
         &model_lean,
         &challenge_lean,
         &solution_lean,
+        &staged_packages,
         input.contract,
         input.mode,
     )?;
@@ -94,7 +159,67 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         input.contract.lean_timeout_secs,
     )?;
 
-    Ok(evaluate_comparator_output(out, input.contract, input.mode))
+    Ok(evaluate_comparator_output(
+        out,
+        input.contract,
+        input.mode,
+        input.runtime_profile,
+        model_lean_sha256,
+    ))
+}
+
+fn static_rejection_outcome(
+    input: &ComparatorInput<'_>,
+    model_lean_sha256: String,
+    static_diags: Vec<StructuredDiagnostic>,
+) -> ComparatorOutcome {
+    let errors: Vec<String> = static_diags.iter().map(|d| d.message.clone()).collect();
+    let theorems = input
+        .contract
+        .theorems
+        .iter()
+        .map(|t| TheoremReport {
+            theorem: t.name.clone(),
+            printed_name: None,
+            axioms: Vec::new(),
+            forbidden_axioms: Vec::new(),
+            verified: false,
+        })
+        .collect();
+    let external_kernels = if input.mode == VerificationMode::Critical {
+        vec!["nanoda_bin".to_string()]
+    } else {
+        Vec::new()
+    };
+    ComparatorOutcome {
+        command_output: CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: errors.join("\n"),
+            timed_out: false,
+        },
+        report: ComparatorReport {
+            enabled: true,
+            mode: input.mode,
+            runtime_profile: input.runtime_profile,
+            sandbox: "bwrap".to_string(),
+            external_kernels,
+            exit_code: None,
+            lean_build_passed: false,
+            lean_kernel_ran: false,
+            lean_kernel_accepted: false,
+            nanoda_kernel_ran: false,
+            nanoda_kernel_accepted: (input.mode == VerificationMode::Critical).then_some(false),
+            solution_okay: false,
+            model_lean_sha256,
+            errors,
+        },
+        theorems,
+        proved_theorems: BTreeSet::new(),
+        elaborated_type_constants: BTreeMap::new(),
+        counterexamples: Vec::new(),
+        static_diagnostics: static_diags,
+    }
 }
 
 fn write_judge_files(
@@ -102,27 +227,29 @@ fn write_judge_files(
     model_lean: &str,
     challenge_lean: &str,
     solution_lean: &str,
+    staged_packages: &[StagedLakePackage],
     contract: &ResolvedContract,
     mode: VerificationMode,
 ) -> Result<()> {
-    let lakefile = "\
-name = \"judge\"
-version = \"0.1.0\"
-defaultTargets = [\"Solution\"]
-
-[[lean_lib]]
-name = \"Model\"
-
-[[lean_lib]]
-name = \"Challenge\"
-
-[[lean_lib]]
-name = \"Solution\"
-";
+    let lakefile = render_judge_lakefile(staged_packages);
+    let manifest_pkgs: Vec<Value> = staged_packages
+        .iter()
+        .map(|p| {
+            json!({
+                "type": "path",
+                "scope": "",
+                "name": p.name,
+                "manifestFile": p.manifest_file,
+                "inherited": p.inherited,
+                "dir": p.rel_dir,
+                "configFile": p.config_file
+            })
+        })
+        .collect();
     let manifest = json!({
         "version": "1.3.0",
         "packagesDir": ".lake/packages",
-        "packages": [],
+        "packages": manifest_pkgs,
         "name": "judge",
         "lakeDir": ".lake",
         "fixedToolchain": false
@@ -155,15 +282,46 @@ name = \"Solution\"
     Ok(())
 }
 
+fn render_judge_lakefile(staged_packages: &[StagedLakePackage]) -> String {
+    let mut text =
+        String::from("name = \"judge\"\nversion = \"0.1.0\"\ndefaultTargets = [\"Solution\"]\n\n");
+    for pkg in staged_packages {
+        if !pkg.inherited {
+            text.push_str(&format!(
+                "[[require]]\nname = \"{}\"\npath = \"{}\"\n\n",
+                pkg.name, pkg.rel_dir
+            ));
+        }
+    }
+    text.push_str(
+        "[[lean_lib]]\nname = \"Model\"\n\n[[lean_lib]]\nname = \"Challenge\"\n\n[[lean_lib]]\nname = \"Solution\"\n",
+    );
+    text
+}
+
 /// Generate `Challenge.lean` solely inside the ephemeral temp directory (`:= by sorry` never
 /// enters git-tracked `proofs/` files) and emit kernel-elaborated `GATE_TYPE_CONSTS` for each
 /// declared theorem so obligation grounding relies on elaborated Lean types rather than text tokens.
 pub fn render_ephemeral_challenge(contract: &ResolvedContract, crate_ns: &str) -> String {
+    render_ephemeral_challenge_for_profile(contract, crate_ns, RuntimeProfile::MinimalPrelude)
+}
+
+pub fn render_ephemeral_challenge_for_profile(
+    contract: &ResolvedContract,
+    crate_ns: &str,
+    profile: RuntimeProfile,
+) -> String {
     let mut lines = vec![
         "import Model".to_string(),
         "import Lean.Elab.Command".to_string(),
-        String::new(),
     ];
+    if profile == RuntimeProfile::AeneasCore {
+        lines.push("open CoreModels Aeneas".to_string());
+        lines.push("open Aeneas.Std hiding namespace core alloc".to_string());
+        lines.push("open RustM ControlFlow Error".to_string());
+        lines.push("open Std.Do".to_string());
+    }
+    lines.push(String::new());
     for (idx, thm) in contract.theorems.iter().enumerate() {
         lines.push(format!("section Challenge_{idx}"));
         let opens = if thm.open_namespaces.is_empty() {
@@ -201,7 +359,21 @@ pub fn render_ephemeral_challenge(contract: &ResolvedContract, crate_ns: &str) -
 }
 
 pub fn render_solution_module(spec_texts: &[String]) -> String {
-    let mut parts = vec!["import Model".to_string()];
+    render_solution_module_for_profile(spec_texts, RuntimeProfile::MinimalPrelude)
+}
+
+pub fn render_solution_module_for_profile(
+    spec_texts: &[String],
+    profile: RuntimeProfile,
+) -> String {
+    let mut header = vec!["import Model".to_string()];
+    if profile == RuntimeProfile::AeneasCore {
+        header.push("open CoreModels Aeneas".to_string());
+        header.push("open Aeneas.Std hiding namespace core alloc".to_string());
+        header.push("open RustM ControlFlow Error".to_string());
+        header.push("open Std.Do".to_string());
+    }
+    let mut parts = vec![header.join("\n")];
     for spec in spec_texts {
         let trimmed = spec.trim();
         if !trimmed.is_empty() {
@@ -215,12 +387,24 @@ fn evaluate_comparator_output(
     out: CommandOutput,
     contract: &ResolvedContract,
     mode: VerificationMode,
+    runtime_profile: RuntimeProfile,
+    model_lean_sha256: String,
 ) -> ComparatorOutcome {
     let combined = out.combined();
     let lean_ok = combined.contains("Lean default kernel accepts the solution");
     let solution_okay = combined.contains("Your solution is okay!");
     let nanoda_ok = (mode == VerificationMode::Critical)
         .then(|| combined.contains("nanoda kernel accepts the solution"));
+    let lean_kernel_ran = lean_ok
+        || combined.contains("Running Lean default kernel on solution")
+        || combined.contains("statement do not match")
+        || combined.contains("unpermitted axiom")
+        || combined.contains("not found in environment");
+    let nanoda_kernel_ran = mode == VerificationMode::Critical
+        && (nanoda_ok == Some(true)
+            || combined.contains("Running nanoda kernel on solution")
+            || combined.contains("nanoda kernel"));
+    let lean_build_passed = lean_kernel_ran || nanoda_kernel_ran || solution_okay;
     let external_kernels = if mode == VerificationMode::Critical {
         vec!["nanoda_bin".to_string()]
     } else {
@@ -257,12 +441,17 @@ fn evaluate_comparator_output(
     let report = ComparatorReport {
         enabled: true,
         mode,
+        runtime_profile,
         sandbox: "bwrap".to_string(),
         external_kernels,
         exit_code: Some(out.exit_code),
+        lean_build_passed,
+        lean_kernel_ran,
         lean_kernel_accepted: lean_ok,
+        nanoda_kernel_ran,
         nanoda_kernel_accepted: nanoda_ok,
         solution_okay,
+        model_lean_sha256,
         errors,
     };
 
@@ -273,6 +462,7 @@ fn evaluate_comparator_output(
         proved_theorems: proved,
         elaborated_type_constants,
         counterexamples,
+        static_diagnostics: Vec::new(),
     }
 }
 
@@ -385,6 +575,7 @@ mod tests {
             extract_defs: Vec::new(),
             hax_timeout_secs: 60,
             lean_timeout_secs: 60,
+            runtime: crate::runtime::ResolvedRuntimeConfig::default(),
             allowed_axioms: BTreeSet::new(),
             coverage: CoverageConfig::default(),
             theorems: vec![TheoremChallenge {
@@ -406,5 +597,111 @@ mod tests {
             "info: Challenge.lean:9:0: GATE_TYPE_CONSTS t_ok [UInt32, Eq, demo_crate.id]\n",
         );
         assert!(parsed["t_ok"].contains("demo_crate.id"));
+    }
+
+    #[test]
+    fn distinguishes_build_failure_from_lean_and_nanoda_kernel_stages() {
+        let contract = ResolvedContract {
+            contract_path: PathBuf::from("formal-contract.toml"),
+            base_dir: PathBuf::from("."),
+            contract_sha256: "abc".into(),
+            mode: VerificationMode::Critical,
+            manifest: PathBuf::from("Cargo.toml"),
+            manifest_rel: "Cargo.toml".into(),
+            package: None,
+            include_namespaces: None,
+            charon_args: None,
+            aeneas_args: None,
+            prelude: None,
+            helpers: Vec::new(),
+            specs: Vec::new(),
+            keep_trait_impls: false,
+            extract_defs: Vec::new(),
+            hax_timeout_secs: 60,
+            lean_timeout_secs: 60,
+            runtime: crate::runtime::ResolvedRuntimeConfig::default(),
+            allowed_axioms: BTreeSet::new(),
+            coverage: CoverageConfig::default(),
+            theorems: vec![TheoremChallenge {
+                name: "t_ok".into(),
+                open_namespaces: vec!["demo".into()],
+                statement: "theorem t_ok : True".into(),
+            }],
+            obligations: BTreeMap::new(),
+            waivers: BTreeMap::new(),
+        };
+
+        let build_fail = evaluate_comparator_output(
+            CommandOutput {
+                exit_code: 1,
+                stdout: "Building Solution\nerror: Solution.lean:2:0: unknown identifier 'core.option.Option'\n".into(),
+                stderr: String::new(),
+                timed_out: false,
+            },
+            &contract,
+            VerificationMode::Critical,
+            RuntimeProfile::MinimalPrelude,
+            "msha".into(),
+        );
+        assert!(!build_fail.report.lean_build_passed);
+        assert!(!build_fail.report.lean_kernel_ran);
+        assert!(!build_fail.report.nanoda_kernel_ran);
+
+        let dual_pass = evaluate_comparator_output(
+            CommandOutput {
+                exit_code: 0,
+                stdout: "Running nanoda kernel on solution\nnanoda kernel accepts the solution\nRunning Lean default kernel on solution\nLean default kernel accepts the solution\nYour solution is okay!\n".into(),
+                stderr: String::new(),
+                timed_out: false,
+            },
+            &contract,
+            VerificationMode::Critical,
+            RuntimeProfile::MinimalPrelude,
+            "msha".into(),
+        );
+        assert!(dual_pass.report.lean_build_passed);
+        assert!(dual_pass.report.lean_kernel_ran);
+        assert!(dual_pass.report.lean_kernel_accepted);
+        assert!(dual_pass.report.nanoda_kernel_ran);
+        assert_eq!(dual_pass.report.nanoda_kernel_accepted, Some(true));
+
+        let lean_only_reject = evaluate_comparator_output(
+            CommandOutput {
+                exit_code: 1,
+                stdout: "Running nanoda kernel on solution\nnanoda kernel accepts the solution\nRunning Lean default kernel on solution\nerror: statement do not match\n".into(),
+                stderr: String::new(),
+                timed_out: false,
+            },
+            &contract,
+            VerificationMode::Critical,
+            RuntimeProfile::MinimalPrelude,
+            "msha".into(),
+        );
+        assert!(lean_only_reject.report.lean_build_passed);
+        assert!(lean_only_reject.report.lean_kernel_ran);
+        assert!(!lean_only_reject.report.lean_kernel_accepted);
+        assert!(lean_only_reject.report.nanoda_kernel_ran);
+        assert_eq!(lean_only_reject.report.nanoda_kernel_accepted, Some(true));
+    }
+
+    #[test]
+    fn static_guard_detects_forbidden_constructs_ignoring_comments() {
+        let clean = "-- sorry axiom opaque\n/- opaque foo -/\ndef msg := \"sorry\"\ntheorem ok : True := trivial\n#print axioms ok\n";
+        assert!(
+            detect_forbidden_lean_constructs("Solution.lean", clean, DiagnosticStage::Lean)
+                .is_empty()
+        );
+
+        let bad_opaque = "opaque hidden : Nat\n";
+        let diags =
+            detect_forbidden_lean_constructs("Model.lean", bad_opaque, DiagnosticStage::Assemble);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].symbol.as_deref(), Some("opaque"));
+
+        let bad_axiom = "axiom backdoor : False\n";
+        let diags2 =
+            detect_forbidden_lean_constructs("Solution.lean", bad_axiom, DiagnosticStage::Lean);
+        assert_eq!(diags2.len(), 1);
+        assert_eq!(diags2[0].symbol.as_deref(), Some("axiom"));
     }
 }

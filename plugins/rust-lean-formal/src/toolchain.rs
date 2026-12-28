@@ -1,16 +1,24 @@
 use crate::cli::{DoctorArgs, OutputFormat, ToolchainArgs, VerificationMode};
 use crate::process::run_with_timeout;
+use crate::runtime::{
+    inspect_and_probe_runtime, HostToolVersions, ResolvedRuntimeConfig, RuntimeBundleInspection,
+    RuntimeProbeReport, RuntimeProfile,
+};
 use anyhow::Result;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const DOCTOR_TIMEOUT_SECS: u64 = 15;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedToolchain {
+    pub tools_dir: Option<PathBuf>,
+    pub runtime_bundle: Option<PathBuf>,
     pub cargo: Option<PathBuf>,
     pub rustc: Option<PathBuf>,
     pub cargo_hax: Option<PathBuf>,
@@ -27,6 +35,8 @@ pub struct ToolStatus {
     pub found: bool,
     pub path: Option<String>,
     pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     pub error: Option<String>,
 }
 
@@ -34,8 +44,12 @@ pub struct ToolStatus {
 pub struct DoctorReport {
     pub schema: String,
     pub mode: VerificationMode,
+    pub runtime_profile: RuntimeProfile,
     pub healthy: bool,
+    pub toolchain_digest_sha256: String,
     pub tools: Vec<ToolStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<RuntimeProbeReport>,
 }
 
 pub fn discover_toolchain(args: &ToolchainArgs) -> ResolvedToolchain {
@@ -50,6 +64,8 @@ pub fn discover_toolchain(args: &ToolchainArgs) -> ResolvedToolchain {
 
     let env = build_process_env(args, &search_dirs, cargo_hax.as_deref(), bwrap.as_deref());
     ResolvedToolchain {
+        tools_dir: args.tools_dir.clone(),
+        runtime_bundle: args.runtime_bundle.clone(),
         cargo,
         rustc,
         cargo_hax,
@@ -219,6 +235,23 @@ pub fn run_doctor(toolchain: &ResolvedToolchain) -> DoctorReport {
 }
 
 pub fn run_doctor_for_mode(toolchain: &ResolvedToolchain, mode: VerificationMode) -> DoctorReport {
+    run_doctor_for_profile(toolchain, mode, &ResolvedRuntimeConfig::default())
+}
+
+pub fn run_doctor_for_profile(
+    toolchain: &ResolvedToolchain,
+    mode: VerificationMode,
+    runtime_cfg: &ResolvedRuntimeConfig,
+) -> DoctorReport {
+    let (report, _) = run_doctor_with_inspection(toolchain, mode, runtime_cfg);
+    report
+}
+
+pub fn run_doctor_with_inspection(
+    toolchain: &ResolvedToolchain,
+    mode: VerificationMode,
+    runtime_cfg: &ResolvedRuntimeConfig,
+) -> (DoctorReport, RuntimeBundleInspection) {
     let mut tools = vec![
         probe_tool("cargo", toolchain.cargo.as_deref(), &toolchain.env),
         probe_tool("rustc", toolchain.rustc.as_deref(), &toolchain.env),
@@ -236,14 +269,70 @@ pub fn run_doctor_for_mode(toolchain: &ResolvedToolchain, mode: VerificationMode
     if mode == VerificationMode::Critical {
         tools.push(probe_nanoda(toolchain.nanoda.as_deref(), &toolchain.env));
     }
-    let healthy = tools.iter().all(|t| t.found && t.error.is_none());
 
-    DoctorReport {
+    let mut effective_rt = runtime_cfg.clone();
+    if effective_rt.bundle_dir.is_none() {
+        effective_rt.bundle_dir = toolchain.runtime_bundle.clone();
+    }
+    let host_versions = HostToolVersions {
+        lean_version: tools
+            .iter()
+            .find(|t| t.name == "lean")
+            .and_then(|t| t.version.as_deref()),
+        lake_version: tools
+            .iter()
+            .find(|t| t.name == "lake")
+            .and_then(|t| t.version.as_deref()),
+    };
+    let inspection = inspect_and_probe_runtime(
+        &effective_rt,
+        toolchain.lean.as_deref(),
+        &toolchain.env,
+        toolchain.tools_dir.as_deref(),
+        &host_versions,
+    );
+
+    let tools_ok = tools.iter().all(|t| t.found && t.error.is_none());
+    let healthy = tools_ok && inspection.report.healthy;
+    let toolchain_digest_sha256 = compute_toolchain_digest(&tools);
+
+    let report = DoctorReport {
         schema: "gateprobes-rust-lean-doctor/v1".to_string(),
         mode,
+        runtime_profile: effective_rt.profile,
         healthy,
+        toolchain_digest_sha256,
         tools,
+        runtime: Some(inspection.report.clone()),
+    };
+    (report, inspection)
+}
+
+fn compute_toolchain_digest(tools: &[ToolStatus]) -> String {
+    let mut hasher = Sha256::new();
+    for tool in tools {
+        hasher.update(tool.name.as_bytes());
+        hasher.update(b"=");
+        hasher.update(tool.version.as_deref().unwrap_or("<missing>").as_bytes());
+        hasher.update(b"|");
+        hasher.update(tool.sha256.as_deref().unwrap_or("<none>").as_bytes());
+        hasher.update(b"\n");
     }
+    format!("{:x}", hasher.finalize())
+}
+
+fn sha256_file_opt(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(format!("{:x}", hasher.finalize()))
 }
 
 fn probe_tool(name: &str, path: Option<&Path>, env: &BTreeMap<String, String>) -> ToolStatus {
@@ -258,6 +347,7 @@ fn probe_tool(name: &str, path: Option<&Path>, env: &BTreeMap<String, String>) -
             found: true,
             path: Some(bin.display().to_string()),
             version: Some(normalize_version(&out.combined())),
+            sha256: sha256_file_opt(bin),
             error: None,
         },
         Ok(out) => failed_probe(name, bin, "--version", out.exit_code, &out.combined()),
@@ -316,6 +406,7 @@ fn probe_nanoda(path: Option<&Path>, env: &BTreeMap<String, String>) -> ToolStat
                 found: true,
                 path: Some(bin.display().to_string()),
                 version: Some(first),
+                sha256: sha256_file_opt(bin),
                 error: None,
             }
         }
@@ -330,6 +421,7 @@ fn missing_tool(name: &str) -> ToolStatus {
         found: false,
         path: None,
         version: None,
+        sha256: None,
         error: Some(format!("`{name}` not found on PATH or --tools-dir")),
     }
 }
@@ -340,6 +432,7 @@ fn failed_probe(name: &str, bin: &Path, flag: &str, code: i32, output: &str) -> 
         found: true,
         path: Some(bin.display().to_string()),
         version: None,
+        sha256: None,
         error: Some(format!("`{name} {flag}` failed (exit {code}): {output}")),
     }
 }
@@ -350,6 +443,7 @@ fn spawn_error_probe(name: &str, bin: &Path, err: &str) -> ToolStatus {
         found: false,
         path: Some(bin.display().to_string()),
         version: None,
+        sha256: None,
         error: Some(err.to_string()),
     }
 }

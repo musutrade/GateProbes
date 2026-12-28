@@ -2,20 +2,30 @@ use crate::axioms::{
     discover_printed_theorems, extract_counterexamples, verify_axioms, TheoremReport,
 };
 use crate::cli::{ToolchainArgs, VerificationMode, VerifyArgs};
-use crate::comparator::{run_lake_comparator, ComparatorInput, ComparatorReport};
+use crate::comparator::{
+    run_lake_comparator, ComparatorInput, ComparatorOutcome, ComparatorReport,
+};
 use crate::config::{resolve_verify_config, ResolvedVerifyConfig};
 use crate::contract::{
-    verify_against_baseline, BaselineAudit, ResolvedContract, STARTER_THEOREM_NAME,
+    verify_against_baseline_with_profile, BaselineAudit, ResolvedContract, STARTER_THEOREM_NAME,
 };
 use crate::coverage::{
     evaluate_obligation_coverage, parse_charon_llbc_functions, scan_rust_crate_functions,
     CoverageEvalInput, CoverageReport, PendingObligation,
 };
+use crate::diagnostics::{
+    classify_extract_diagnostics, classify_lean_diagnostics, detect_forbidden_lean_constructs,
+    DiagnosticStage, RootCauseCategory, SourceSpan, StageBreakdown, StageOutcome,
+    StructuredDiagnostic,
+};
 use crate::extract::{
-    prepare_isolated_crate, run_extraction_and_lean, run_hax_extraction, DEFAULT_PRELUDE,
+    prepare_isolated_crate, run_extraction_and_lean, run_hax_extraction, ExtractionResult,
 };
 use crate::process::tail_chars;
-use crate::toolchain::{discover_toolchain, run_doctor_for_mode, DoctorReport, ResolvedToolchain};
+use crate::runtime::{sha256_bytes, RuntimeBundleInspection, RuntimeProbeReport, RuntimeProfile};
+use crate::toolchain::{
+    discover_toolchain, run_doctor_with_inspection, DoctorReport, ResolvedToolchain,
+};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -30,18 +40,23 @@ const DIAGNOSTICS_TAIL_BYTES: usize = 4000;
 pub struct VerifyReport {
     pub schema: String,
     pub mode: VerificationMode,
+    pub runtime_profile: RuntimeProfile,
+    pub diagnostic_only: bool,
     pub passed: bool,
     pub crate_name: String,
     pub allowed_kernel_axioms: Vec<String>,
     pub inputs: InputDigests,
     pub summary: VerifySummary,
+    pub stages: StageBreakdown,
     pub theorems: Vec<TheoremReport>,
     pub counterexamples: Vec<String>,
     pub errors: Vec<String>,
+    pub structured_diagnostics: Vec<StructuredDiagnostic>,
     pub extract_exit_code: Option<i32>,
     pub lean_exit_code: Option<i32>,
     pub diagnostics: String,
     pub doctor: DoctorReport,
+    pub runtime: RuntimeProbeReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline_audit: Option<BaselineAudit>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,14 +70,31 @@ pub struct VerifyReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct InputDigests {
     pub manifest_sha256: String,
+    pub prelude_source: String,
     pub prelude_sha256: Option<String>,
     #[serde(default)]
     pub helpers_sha256: BTreeMap<String, String>,
     pub specs_sha256: BTreeMap<String, String>,
+    #[serde(default)]
+    pub rust_sources_sha256: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rust_sources_closure_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extracted_lean_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_lean_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contract_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline_contract_sha256: Option<String>,
+    pub runtime_profile: RuntimeProfile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_manifest_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_bundle_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_lock_sha256: Option<String>,
+    pub toolchain_digest_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,6 +104,18 @@ pub struct VerifySummary {
     pub counterexample_count: usize,
     pub error_count: usize,
     pub pending_obligation_count: usize,
+    pub unmapped_functions: usize,
+    pub ungrounded_mappings: usize,
+    pub unextracted_functions: usize,
+}
+
+struct VerifyContext<'a> {
+    cfg: &'a ResolvedVerifyConfig,
+    toolchain: &'a ResolvedToolchain,
+    doctor: DoctorReport,
+    runtime_inspection: RuntimeBundleInspection,
+    baseline_audit: Option<BaselineAudit>,
+    inputs: InputDigests,
 }
 
 pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<VerifyReport> {
@@ -83,96 +127,128 @@ pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<V
         .map(|b| b.mode.max(cfg.mode))
         .unwrap_or(cfg.mode);
     let toolchain = discover_toolchain(toolchain_args);
-    let doctor = run_doctor_for_mode(&toolchain, effective_doctor_mode);
+    let (doctor, runtime_inspection) =
+        run_doctor_with_inspection(&toolchain, effective_doctor_mode, &cfg.runtime);
 
     let baseline_audit = evaluate_baseline_policy(&cfg);
     if let Some(ref audit) = baseline_audit {
         if !audit.passed {
-            let inputs = safe_input_digests(&cfg);
+            let inputs = safe_input_digests(&cfg, &doctor, &runtime_inspection.report);
             return Ok(build_baseline_failure_report(
                 &cfg,
                 inputs,
                 doctor,
+                runtime_inspection.report,
                 audit.clone(),
             ));
         }
     }
 
     if let Some(ref cfg_err) = cfg.candidate_config_error {
-        let inputs = safe_input_digests(&cfg);
-        return Ok(build_error_report(
+        let inputs = safe_input_digests(&cfg, &doctor, &runtime_inspection.report);
+        let diag = simple_diag(
+            DiagnosticStage::Baseline,
+            RootCauseCategory::BaselineViolation,
+            cfg_err.clone(),
+        );
+        return Ok(build_early_failure(
             &cfg,
             cfg.package.as_deref().unwrap_or("unknown"),
             inputs,
             doctor,
+            runtime_inspection.report,
             baseline_audit,
-            None,
-            None,
             0,
-            None,
-            None,
             vec![cfg_err.clone()],
+            vec![diag],
             cfg_err.clone(),
         ));
     }
 
-    let (prelude_text, prelude_sha) = load_prelude(&cfg)?;
+    let (prelude_text, prelude_source, prelude_sha) = load_prelude(&cfg)?;
     let (helper_texts, helpers_sha) = load_text_files(&cfg.helpers, &cfg.base_dir, "helper")?;
     let (spec_texts, specs_sha) = load_text_files(&cfg.specs, &cfg.base_dir, "spec")?;
-    let manifest_sha = sha256_file(&cfg.manifest)?;
-    let inputs = InputDigests {
-        manifest_sha256: manifest_sha,
-        prelude_sha256: prelude_sha,
-        helpers_sha256: helpers_sha,
-        specs_sha256: specs_sha,
-        contract_sha256: cfg.contract.as_ref().map(|c| c.contract_sha256.clone()),
-        baseline_contract_sha256: cfg
-            .baseline_contract
-            .as_ref()
-            .map(|b| b.contract_sha256.clone()),
-    };
+    let inputs = build_initial_inputs(
+        &cfg,
+        &doctor,
+        &runtime_inspection.report,
+        prelude_source,
+        prelude_sha,
+        helpers_sha,
+        specs_sha,
+    )?;
 
     if !doctor.healthy {
         return Ok(failed_preflight_report(
             &cfg,
             inputs,
             doctor,
+            runtime_inspection.report,
             baseline_audit,
         ));
     }
+
+    let ctx = VerifyContext {
+        cfg: &cfg,
+        toolchain: &toolchain,
+        doctor,
+        runtime_inspection,
+        baseline_audit,
+        inputs,
+    };
 
     if cfg.mode.is_strict_or_higher() {
         let contract = cfg
             .contract
             .as_ref()
             .context("strict/critical mode requires a resolved formal contract")?;
-        return run_strict_or_critical(
-            &cfg,
-            contract,
-            &toolchain,
-            &prelude_text,
-            &spec_texts,
-            inputs,
-            doctor,
-            baseline_audit,
-        );
+        return run_strict_or_critical(ctx, contract, &prelude_text, &spec_texts);
     }
 
-    run_lightweight(
-        &cfg,
-        &toolchain,
-        &prelude_text,
-        &helper_texts,
-        &spec_texts,
-        inputs,
-        doctor,
-        baseline_audit,
-    )
+    run_lightweight(ctx, &prelude_text, &helper_texts, &spec_texts)
+}
+
+fn build_initial_inputs(
+    cfg: &ResolvedVerifyConfig,
+    doctor: &DoctorReport,
+    runtime: &RuntimeProbeReport,
+    prelude_source: String,
+    prelude_sha: String,
+    helpers_sha: BTreeMap<String, String>,
+    specs_sha: BTreeMap<String, String>,
+) -> Result<InputDigests> {
+    let manifest_sha = sha256_file(&cfg.manifest)?;
+    Ok(InputDigests {
+        manifest_sha256: manifest_sha,
+        prelude_source,
+        prelude_sha256: Some(prelude_sha),
+        helpers_sha256: helpers_sha,
+        specs_sha256: specs_sha,
+        rust_sources_sha256: BTreeMap::new(),
+        rust_sources_closure_sha256: None,
+        extracted_lean_sha256: None,
+        model_lean_sha256: None,
+        contract_sha256: cfg.contract.as_ref().map(|c| c.contract_sha256.clone()),
+        baseline_contract_sha256: cfg
+            .baseline_contract
+            .as_ref()
+            .map(|b| b.contract_sha256.clone()),
+        runtime_profile: cfg.runtime.profile,
+        runtime_manifest_sha256: runtime.manifest_sha256.clone(),
+        runtime_bundle_sha256: runtime.bundle_sha256.clone(),
+        tool_lock_sha256: cfg.runtime.tool_lock_sha256.clone(),
+        toolchain_digest_sha256: doctor.toolchain_digest_sha256.clone(),
+    })
 }
 
 fn evaluate_baseline_policy(cfg: &ResolvedVerifyConfig) -> Option<BaselineAudit> {
     if let Some(ref baseline) = cfg.baseline_contract {
-        let mut audit = verify_against_baseline(baseline, cfg.mode, cfg.contract.as_ref());
+        let mut audit = verify_against_baseline_with_profile(
+            baseline,
+            cfg.mode,
+            cfg.runtime.profile,
+            cfg.contract.as_ref(),
+        );
         if let Some(ref cfg_err) = cfg.candidate_config_error {
             audit.passed = false;
             audit.violations.push(cfg_err.clone());
@@ -203,59 +279,54 @@ fn evaluate_baseline_policy(cfg: &ResolvedVerifyConfig) -> Option<BaselineAudit>
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_strict_or_critical(
-    cfg: &ResolvedVerifyConfig,
+    mut ctx: VerifyContext<'_>,
     contract: &ResolvedContract,
-    toolchain: &ResolvedToolchain,
     prelude_text: &str,
     spec_texts: &[String],
-    inputs: InputDigests,
-    doctor: DoctorReport,
-    baseline_audit: Option<BaselineAudit>,
 ) -> Result<VerifyReport> {
-    let isolated = prepare_isolated_crate(&cfg.manifest, cfg.package.as_deref())?;
+    let isolated = prepare_isolated_crate(&ctx.cfg.manifest, ctx.cfg.package.as_deref())?;
     let crate_name = isolated.crate_name.clone();
     let crate_ns = crate_name.replace('-', "_");
 
     if let Some(starter_err) = check_starter_forbidden(spec_texts) {
-        return Ok(build_error_report(
-            cfg,
+        let diag = simple_diag(
+            DiagnosticStage::Baseline,
+            RootCauseCategory::ForbiddenConstruct,
+            starter_err.clone(),
+        );
+        return Ok(build_early_failure(
+            ctx.cfg,
             &crate_name,
-            inputs,
-            doctor,
-            baseline_audit,
-            None,
-            None,
+            ctx.inputs,
+            ctx.doctor,
+            ctx.runtime_inspection.report,
+            ctx.baseline_audit,
             contract.theorems.len(),
-            None,
-            None,
             vec![starter_err.clone()],
+            vec![diag],
             starter_err,
         ));
     }
 
-    let extracted = run_hax_extraction(&isolated, cfg, toolchain)?;
+    let extracted = run_hax_extraction(&isolated, ctx.cfg, ctx.toolchain)?;
+    attach_rust_sources_digest(&mut ctx.inputs, extracted.rust_sources_sha256);
     let extract_code = Some(extracted.extract_output.exit_code);
+
     let Some(extracted_body) = extracted.extracted_lean else {
-        let msg = extracted
-            .assembly_error
-            .unwrap_or_else(|| format_extract_failure(&extracted.extract_output));
-        return Ok(build_error_report(
-            cfg,
+        return Ok(build_strict_extract_or_assemble_failure(
+            ctx,
+            contract,
             &crate_name,
-            inputs,
-            doctor,
-            baseline_audit,
-            None,
-            None,
-            contract.theorems.len(),
+            &isolated.crate_dir,
             extract_code,
-            None,
-            vec![msg],
-            tail_chars(&extracted.extract_output.combined(), DIAGNOSTICS_TAIL_BYTES),
+            extracted.extract_output,
+            extracted.assembly_error,
+            extracted.external_def_diagnostics,
         ));
     };
+
+    ctx.inputs.extracted_lean_sha256 = Some(sha256_bytes(extracted_body.as_bytes()));
 
     let cmp = run_lake_comparator(&ComparatorInput {
         workspace_dir: isolated._temp.path(),
@@ -264,59 +335,305 @@ fn run_strict_or_critical(
         extracted_body: &extracted_body,
         spec_texts,
         contract,
-        mode: cfg.mode,
-        toolchain,
+        mode: ctx.cfg.mode,
+        runtime_profile: ctx.cfg.runtime.profile,
+        runtime_inspection: Some(&ctx.runtime_inspection),
+        toolchain: ctx.toolchain,
     })?;
+    ctx.inputs.model_lean_sha256 = Some(cmp.report.model_lean_sha256.clone());
 
     let coverage = run_coverage_phase(
         &isolated.crate_dir,
         &crate_ns,
         contract,
-        cfg.baseline_contract.as_ref(),
+        ctx.cfg.baseline_contract.as_ref(),
         &cmp.proved_theorems,
         &cmp.elaborated_type_constants,
     );
 
+    Ok(assemble_strict_report(
+        ctx,
+        contract,
+        crate_name,
+        extract_code,
+        cmp,
+        coverage,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_strict_extract_or_assemble_failure(
+    ctx: VerifyContext<'_>,
+    contract: &ResolvedContract,
+    crate_name: &str,
+    crate_dir: &Path,
+    extract_code: Option<i32>,
+    extract_output: crate::process::CommandOutput,
+    assembly_error: Option<String>,
+    external_diags: Vec<StructuredDiagnostic>,
+) -> VerifyReport {
+    let needs_nanoda = ctx.cfg.mode == VerificationMode::Critical;
+    let mut stages = StageBreakdown::not_run_all(needs_nanoda, contract.coverage.enabled);
+    let (errors, structured_diagnostics) = if let Some(asm_err) = assembly_error {
+        stages.extract = StageOutcome::passed(extract_code, 1, None);
+        stages.assemble = StageOutcome::failed(None, 1, 0, 1, Some(asm_err.clone()));
+        let diags = if external_diags.is_empty() {
+            vec![simple_diag(
+                DiagnosticStage::Assemble,
+                RootCauseCategory::AssemblyError,
+                asm_err.clone(),
+            )]
+        } else {
+            external_diags
+        };
+        (vec![asm_err], diags)
+    } else {
+        let msg = format_extract_failure(&extract_output);
+        stages.extract = StageOutcome::failed(extract_code, 1, 0, 1, Some(msg.clone()));
+        let diags = classify_extract_diagnostics(&extract_output, Some(crate_dir));
+        (vec![msg], diags)
+    };
+
+    build_report_from_parts(
+        ctx.cfg,
+        crate_name.to_string(),
+        false,
+        ctx.inputs,
+        stages,
+        Vec::new(),
+        Vec::new(),
+        errors,
+        structured_diagnostics,
+        extract_code,
+        None,
+        tail_chars(&extract_output.combined(), DIAGNOSTICS_TAIL_BYTES),
+        ctx.doctor,
+        ctx.runtime_inspection.report,
+        ctx.baseline_audit,
+        None,
+        None,
+        Vec::new(),
+        contract.theorems.len(),
+    )
+}
+
+fn assemble_strict_report(
+    ctx: VerifyContext<'_>,
+    contract: &ResolvedContract,
+    crate_name: String,
+    extract_code: Option<i32>,
+    cmp: ComparatorOutcome,
+    coverage: Option<CoverageReport>,
+) -> VerifyReport {
     let mut errors = cmp.report.errors.clone();
     let mut pending = Vec::new();
+    let mut structured = cmp.static_diagnostics.clone();
+    if structured.is_empty() && !cmp.report.solution_okay {
+        structured.extend(classify_lean_diagnostics(
+            &cmp.command_output.combined(),
+            cmp.report.exit_code,
+            DiagnosticStage::Lean,
+        ));
+    }
     if let Some(ref cov) = coverage {
         errors.extend(cov.errors.clone());
         pending.extend(cov.pending_obligations.clone());
+        structured.extend(collect_coverage_diagnostics(cov));
     }
+
+    let stages = build_strict_stages(
+        ctx.cfg.mode,
+        contract,
+        extract_code,
+        &cmp.report,
+        &cmp.static_diagnostics,
+        coverage.as_ref(),
+    );
     let coverage_ok = coverage.as_ref().map(|c| c.passed).unwrap_or(true);
     let passed = errors.is_empty() && coverage_ok && !cmp.theorems.is_empty();
-    let verified_count = if passed {
-        cmp.theorems.iter().filter(|t| t.verified).count()
-    } else {
-        0
-    };
+    let diag_text = tail_chars(&cmp.command_output.combined(), DIAGNOSTICS_TAIL_BYTES);
+    let lean_code = cmp.report.exit_code;
 
-    Ok(VerifyReport {
-        schema: "gateprobes-rust-lean/v1".to_string(),
-        mode: cfg.mode,
-        passed,
+    build_report_from_parts(
+        ctx.cfg,
         crate_name,
-        allowed_kernel_axioms: cfg.allowed_axioms.iter().cloned().collect(),
-        inputs,
-        summary: VerifySummary {
-            required_theorems: contract.theorems.len(),
-            verified_theorems: verified_count,
-            counterexample_count: cmp.counterexamples.len(),
-            error_count: errors.len(),
-            pending_obligation_count: pending.len(),
-        },
-        theorems: cmp.theorems,
-        counterexamples: cmp.counterexamples,
+        passed,
+        ctx.inputs,
+        stages,
+        cmp.theorems,
+        cmp.counterexamples,
         errors,
-        extract_exit_code: extract_code,
-        lean_exit_code: cmp.report.exit_code,
-        diagnostics: tail_chars(&cmp.command_output.combined(), DIAGNOSTICS_TAIL_BYTES),
-        doctor,
-        baseline_audit,
-        comparator: Some(cmp.report),
+        structured,
+        extract_code,
+        lean_code,
+        diag_text,
+        ctx.doctor,
+        ctx.runtime_inspection.report,
+        ctx.baseline_audit,
+        Some(cmp.report),
         coverage,
-        pending_obligations: pending,
-    })
+        pending,
+        contract.theorems.len(),
+    )
+}
+
+fn build_strict_stages(
+    mode: VerificationMode,
+    contract: &ResolvedContract,
+    extract_code: Option<i32>,
+    cmp: &ComparatorReport,
+    static_diags: &[StructuredDiagnostic],
+    coverage: Option<&CoverageReport>,
+) -> StageBreakdown {
+    let thm_count = contract.theorems.len();
+    let assemble_failed = static_diags
+        .iter()
+        .any(|d| d.stage == DiagnosticStage::Assemble);
+    let assemble = if assemble_failed {
+        StageOutcome::failed(
+            None,
+            1,
+            0,
+            1,
+            Some("forbidden construct detected in assembled Model.lean".to_string()),
+        )
+    } else {
+        StageOutcome::passed(None, 1, None)
+    };
+    let lean = if assemble_failed {
+        StageOutcome::not_run()
+    } else if cmp.lean_build_passed {
+        StageOutcome::passed(Some(0), thm_count, None)
+    } else {
+        StageOutcome::failed(cmp.exit_code, thm_count.max(1), 0, thm_count.max(1), None)
+    };
+    let lean_kernel = build_lean_kernel_stage(cmp, thm_count);
+    let nanoda_kernel = build_nanoda_kernel_stage(mode, cmp, thm_count);
+    let unmapped = build_coverage_stage(contract.coverage.enabled, coverage);
+
+    StageBreakdown {
+        extract: StageOutcome::passed(extract_code, 1, None),
+        assemble,
+        lean,
+        lean_kernel,
+        nanoda_kernel,
+        unmapped,
+    }
+}
+
+fn build_lean_kernel_stage(cmp: &ComparatorReport, thm_count: usize) -> StageOutcome {
+    if cmp.lean_kernel_accepted {
+        StageOutcome::passed(Some(0), thm_count, None)
+    } else if cmp.lean_kernel_ran {
+        StageOutcome::failed(
+            cmp.exit_code,
+            thm_count.max(1),
+            0,
+            thm_count.max(1),
+            Some("Lean default kernel did not accept candidate solution".to_string()),
+        )
+    } else {
+        StageOutcome::not_run()
+    }
+}
+
+fn build_nanoda_kernel_stage(
+    mode: VerificationMode,
+    cmp: &ComparatorReport,
+    thm_count: usize,
+) -> StageOutcome {
+    if mode != VerificationMode::Critical {
+        return StageOutcome::not_applicable(
+            "nanoda external kernel applies only to critical mode",
+        );
+    }
+    if cmp.nanoda_kernel_accepted == Some(true) {
+        StageOutcome::passed(Some(0), thm_count, None)
+    } else if cmp.nanoda_kernel_ran {
+        StageOutcome::failed(
+            cmp.exit_code,
+            thm_count.max(1),
+            0,
+            thm_count.max(1),
+            Some("external kernel nanoda_bin did not accept candidate solution".to_string()),
+        )
+    } else {
+        StageOutcome::not_run()
+    }
+}
+
+fn build_coverage_stage(enabled: bool, coverage: Option<&CoverageReport>) -> StageOutcome {
+    if !enabled {
+        return StageOutcome::not_applicable("obligation coverage disabled in contract");
+    }
+    let Some(cov) = coverage else {
+        return StageOutcome::not_run();
+    };
+    let s = &cov.summary;
+    let gaps = s.unmapped_functions
+        + s.ungrounded_mappings
+        + s.syn_only_unextracted_functions
+        + s.stale_obligations;
+    let detail = Some(format!(
+        "unmapped={}, ungrounded={}, unextracted={}, stale={}",
+        s.unmapped_functions,
+        s.ungrounded_mappings,
+        s.syn_only_unextracted_functions,
+        s.stale_obligations
+    ));
+    let total = cov.functions.len().max(gaps);
+    if cov.passed {
+        StageOutcome::passed(None, total, detail)
+    } else {
+        let passed = s.contract_covered_theorems_verified_functions + s.waived_functions;
+        StageOutcome::failed(None, total, passed, gaps.max(cov.errors.len()), detail)
+    }
+}
+
+fn collect_coverage_diagnostics(cov: &CoverageReport) -> Vec<StructuredDiagnostic> {
+    let mut diags = Vec::new();
+    for rec in &cov.functions {
+        let category = match rec.registration_status.as_str() {
+            "unmapped" => Some(RootCauseCategory::UnmappedFunction),
+            "mapped_ungrounded" => Some(RootCauseCategory::UngroundedMapping),
+            "syn_only_unextracted" => Some(RootCauseCategory::UnextractedFunction),
+            "waiver_rejected" => Some(RootCauseCategory::InvalidWaiver),
+            _ => None,
+        };
+        if let Some(cat) = category {
+            let span = rec.file.as_ref().map(|f| SourceSpan {
+                file: f.clone(),
+                line: rec.line,
+                col: rec.col,
+                end_line: None,
+                end_col: None,
+            });
+            diags.push(StructuredDiagnostic {
+                stage: DiagnosticStage::Coverage,
+                category: cat,
+                message: format!(
+                    "function `{}` coverage status `{}` (grounding `{}`)",
+                    rec.function, rec.registration_status, rec.mapping_grounding
+                ),
+                span,
+                exit_code: None,
+                symbol: Some(rec.function.clone()),
+            });
+        }
+    }
+    for p in &cov.pending_obligations {
+        if p.source == "contract_only" {
+            diags.push(StructuredDiagnostic {
+                stage: DiagnosticStage::Coverage,
+                category: RootCauseCategory::StaleObligation,
+                message: p.reason.clone(),
+                span: None,
+                exit_code: None,
+                symbol: Some(p.function.clone()),
+            });
+        }
+    }
+    diags
 }
 
 fn check_starter_forbidden(spec_texts: &[String]) -> Option<String> {
@@ -385,48 +702,256 @@ fn failed_coverage_report(error: String) -> CoverageReport {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_lightweight(
-    cfg: &ResolvedVerifyConfig,
-    toolchain: &ResolvedToolchain,
+    mut ctx: VerifyContext<'_>,
     prelude_text: &str,
     helper_texts: &[String],
     spec_texts: &[String],
-    inputs: InputDigests,
-    doctor: DoctorReport,
-    baseline_audit: Option<BaselineAudit>,
 ) -> Result<VerifyReport> {
-    let required_theorems = resolve_theorems(cfg, spec_texts);
-    let isolated = prepare_isolated_crate(&cfg.manifest, cfg.package.as_deref())?;
+    let required_theorems = resolve_theorems(ctx.cfg, spec_texts);
+    let isolated = prepare_isolated_crate(&ctx.cfg.manifest, ctx.cfg.package.as_deref())?;
     let crate_name = isolated.crate_name.clone();
     let result = run_extraction_and_lean(
         &isolated,
-        cfg,
-        toolchain,
+        ctx.cfg,
+        ctx.toolchain,
         prelude_text,
         helper_texts,
         spec_texts,
     )?;
 
+    attach_rust_sources_digest(&mut ctx.inputs, result.rust_sources_sha256.clone());
+    if let Some(ref ext) = result.extracted_lean {
+        ctx.inputs.extracted_lean_sha256 = Some(sha256_bytes(ext.as_bytes()));
+    }
+    if let Some(ref model) = result.model_lean {
+        ctx.inputs.model_lean_sha256 = Some(sha256_bytes(model.as_bytes()));
+    }
+
     Ok(build_lightweight_report(
-        cfg,
+        ctx,
         &crate_name,
-        inputs,
-        doctor,
-        baseline_audit,
+        &isolated.crate_dir,
         &required_theorems,
         result,
     ))
 }
 
-fn load_prelude(cfg: &ResolvedVerifyConfig) -> Result<(String, Option<String>)> {
-    let Some(path) = &cfg.prelude else {
-        return Ok((DEFAULT_PRELUDE.to_string(), None));
+fn build_lightweight_report(
+    ctx: VerifyContext<'_>,
+    crate_name: &str,
+    crate_dir: &Path,
+    required_theorems: &[String],
+    result: ExtractionResult,
+) -> VerifyReport {
+    let extract_code = Some(result.extract_output.exit_code);
+    let mut stages = StageBreakdown::not_run_all(false, false);
+
+    if result.extract_output.timed_out || result.extract_output.exit_code != 0 {
+        let msg = format_extract_failure(&result.extract_output);
+        stages.extract = StageOutcome::failed(extract_code, 1, 0, 1, Some(msg.clone()));
+        let diags = classify_extract_diagnostics(&result.extract_output, Some(crate_dir));
+        return build_report_from_parts(
+            ctx.cfg,
+            crate_name.to_string(),
+            false,
+            ctx.inputs,
+            stages,
+            Vec::new(),
+            Vec::new(),
+            vec![msg],
+            diags,
+            extract_code,
+            None,
+            tail_chars(&result.extract_output.combined(), DIAGNOSTICS_TAIL_BYTES),
+            ctx.doctor,
+            ctx.runtime_inspection.report,
+            ctx.baseline_audit,
+            None,
+            None,
+            Vec::new(),
+            required_theorems.len(),
+        );
+    }
+
+    stages.extract = StageOutcome::passed(extract_code, 1, None);
+    if let Some(err) = result.assembly_error {
+        stages.assemble = StageOutcome::failed(None, 1, 0, 1, Some(err.clone()));
+        let diags = if result.external_def_diagnostics.is_empty() {
+            vec![simple_diag(
+                DiagnosticStage::Assemble,
+                RootCauseCategory::AssemblyError,
+                err.clone(),
+            )]
+        } else {
+            result.external_def_diagnostics
+        };
+        return build_report_from_parts(
+            ctx.cfg,
+            crate_name.to_string(),
+            false,
+            ctx.inputs,
+            stages,
+            Vec::new(),
+            Vec::new(),
+            vec![err],
+            diags,
+            extract_code,
+            None,
+            tail_chars(&result.extract_output.combined(), DIAGNOSTICS_TAIL_BYTES),
+            ctx.doctor,
+            ctx.runtime_inspection.report,
+            ctx.baseline_audit,
+            None,
+            None,
+            Vec::new(),
+            required_theorems.len(),
+        );
+    }
+
+    stages.assemble = StageOutcome::passed(None, 1, None);
+    finalize_lightweight_lean(
+        ctx,
+        crate_name,
+        required_theorems,
+        extract_code,
+        stages,
+        result,
+    )
+}
+
+fn finalize_lightweight_lean(
+    ctx: VerifyContext<'_>,
+    crate_name: &str,
+    required_theorems: &[String],
+    extract_code: Option<i32>,
+    mut stages: StageBreakdown,
+    result: ExtractionResult,
+) -> VerifyReport {
+    let Some(lean_out) = result.lean_output else {
+        stages.lean = StageOutcome::not_run();
+        return build_report_from_parts(
+            ctx.cfg,
+            crate_name.to_string(),
+            false,
+            ctx.inputs,
+            stages,
+            Vec::new(),
+            Vec::new(),
+            vec!["lean process did not run".to_string()],
+            Vec::new(),
+            extract_code,
+            None,
+            String::new(),
+            ctx.doctor,
+            ctx.runtime_inspection.report,
+            ctx.baseline_audit,
+            None,
+            None,
+            Vec::new(),
+            required_theorems.len(),
+        );
     };
-    let text = fs::read_to_string(path)
+
+    let combined = lean_out.combined();
+    let lean_code = if lean_out.timed_out {
+        -1
+    } else {
+        lean_out.exit_code
+    };
+    let mut audit = verify_axioms(
+        &combined,
+        lean_code,
+        required_theorems,
+        &ctx.cfg.allowed_axioms,
+    );
+    if lean_out.timed_out {
+        audit.errors.push("lean verification timed out".to_string());
+    }
+    let counterexamples = extract_counterexamples(&combined);
+    let mut structured = Vec::new();
+    let mut static_errors = Vec::new();
+    if let Some(ref model) = result.model_lean {
+        for d in detect_forbidden_lean_constructs("Model.lean", model, DiagnosticStage::Assemble) {
+            static_errors.push(d.message.clone());
+            structured.push(d);
+        }
+    }
+    audit.errors.extend(static_errors);
+    let passed = audit.errors.is_empty()
+        && !audit.theorems.is_empty()
+        && audit.theorems.iter().all(|t| t.verified);
+
+    let thm_total = required_theorems.len().max(1);
+    if lean_code == 0 && !lean_out.timed_out {
+        stages.lean = StageOutcome::passed(Some(0), thm_total, None);
+    } else {
+        stages.lean = StageOutcome::failed(Some(lean_code), thm_total, 0, thm_total, None);
+    }
+    stages.lean_kernel = if passed {
+        StageOutcome::passed(Some(0), audit.theorems.len(), None)
+    } else {
+        let verified_ok = audit.theorems.iter().filter(|t| t.verified).count();
+        StageOutcome::failed(
+            Some(lean_code),
+            audit.theorems.len().max(1),
+            verified_ok,
+            audit.theorems.len().max(1).saturating_sub(verified_ok),
+            None,
+        )
+    };
+
+    if !passed {
+        structured.extend(classify_lean_diagnostics(
+            &combined,
+            Some(lean_code),
+            DiagnosticStage::Lean,
+        ));
+    }
+
+    build_report_from_parts(
+        ctx.cfg,
+        crate_name.to_string(),
+        passed,
+        ctx.inputs,
+        stages,
+        audit.theorems,
+        counterexamples,
+        audit.errors,
+        structured,
+        extract_code,
+        Some(lean_out.exit_code),
+        tail_chars(&combined, DIAGNOSTICS_TAIL_BYTES),
+        ctx.doctor,
+        ctx.runtime_inspection.report,
+        ctx.baseline_audit,
+        None,
+        None,
+        Vec::new(),
+        required_theorems.len(),
+    )
+}
+
+fn load_prelude(cfg: &ResolvedVerifyConfig) -> Result<(String, String, String)> {
+    let Some(path) = &cfg.prelude else {
+        let builtin = cfg.runtime.profile.builtin_prelude().to_string();
+        let source = match cfg.runtime.profile {
+            RuntimeProfile::MinimalPrelude => "builtin_minimal_prelude",
+            RuntimeProfile::AeneasCore => "aeneas_core_runtime",
+        };
+        let sha = sha256_bytes(builtin.as_bytes());
+        return Ok((builtin, source.to_string(), sha));
+    };
+    let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read Lean prelude {}", path.display()))?;
+    let text =
+        if cfg.runtime.profile == RuntimeProfile::AeneasCore && !raw.contains("import Aeneas") {
+            format!("{}\n{raw}", cfg.runtime.profile.builtin_prelude())
+        } else {
+            raw
+        };
     let sha = sha256_bytes(text.as_bytes());
-    Ok((text, Some(sha)))
+    Ok((text, "custom_file".to_string(), sha))
 }
 
 fn load_text_files(
@@ -450,17 +975,56 @@ fn load_text_files(
     Ok((texts, digests))
 }
 
-fn safe_input_digests(cfg: &ResolvedVerifyConfig) -> InputDigests {
+fn attach_rust_sources_digest(inputs: &mut InputDigests, map: BTreeMap<String, String>) {
+    if !map.is_empty() {
+        let mut hasher = Sha256::new();
+        for (rel, sha) in &map {
+            hasher.update(rel.as_bytes());
+            hasher.update(b"=");
+            hasher.update(sha.as_bytes());
+            hasher.update(b"\n");
+        }
+        inputs.rust_sources_closure_sha256 = Some(format!("{:x}", hasher.finalize()));
+    }
+    inputs.rust_sources_sha256 = map;
+}
+
+fn safe_input_digests(
+    cfg: &ResolvedVerifyConfig,
+    doctor: &DoctorReport,
+    runtime: &RuntimeProbeReport,
+) -> InputDigests {
+    let (prelude_source, prelude_sha) = match &cfg.prelude {
+        Some(p) => ("custom_file".to_string(), sha256_file(p).ok()),
+        None => {
+            let src = match cfg.runtime.profile {
+                RuntimeProfile::MinimalPrelude => "builtin_minimal_prelude",
+                RuntimeProfile::AeneasCore => "aeneas_core_runtime",
+            };
+            let sha = sha256_bytes(cfg.runtime.profile.builtin_prelude().as_bytes());
+            (src.to_string(), Some(sha))
+        }
+    };
     InputDigests {
         manifest_sha256: sha256_file(&cfg.manifest).unwrap_or_default(),
-        prelude_sha256: cfg.prelude.as_deref().and_then(|p| sha256_file(p).ok()),
+        prelude_source,
+        prelude_sha256: prelude_sha,
         helpers_sha256: BTreeMap::new(),
         specs_sha256: BTreeMap::new(),
+        rust_sources_sha256: BTreeMap::new(),
+        rust_sources_closure_sha256: None,
+        extracted_lean_sha256: None,
+        model_lean_sha256: None,
         contract_sha256: cfg.contract.as_ref().map(|c| c.contract_sha256.clone()),
         baseline_contract_sha256: cfg
             .baseline_contract
             .as_ref()
             .map(|b| b.contract_sha256.clone()),
+        runtime_profile: cfg.runtime.profile,
+        runtime_manifest_sha256: runtime.manifest_sha256.clone(),
+        runtime_bundle_sha256: runtime.bundle_sha256.clone(),
+        tool_lock_sha256: cfg.runtime.tool_lock_sha256.clone(),
+        toolchain_digest_sha256: doctor.toolchain_digest_sha256.clone(),
     }
 }
 
@@ -484,22 +1048,31 @@ fn build_baseline_failure_report(
     cfg: &ResolvedVerifyConfig,
     inputs: InputDigests,
     doctor: DoctorReport,
+    runtime: RuntimeProbeReport,
     audit: BaselineAudit,
 ) -> VerifyReport {
     let errors = audit.violations.clone();
+    let structured: Vec<StructuredDiagnostic> = errors
+        .iter()
+        .map(|e| {
+            simple_diag(
+                DiagnosticStage::Baseline,
+                RootCauseCategory::BaselineViolation,
+                e.clone(),
+            )
+        })
+        .collect();
     let diag = errors.join("\n");
-    build_error_report(
+    build_early_failure(
         cfg,
         cfg.package.as_deref().unwrap_or("unknown"),
         inputs,
         doctor,
+        runtime,
         Some(audit),
-        None,
-        None,
         cfg.required_theorems.len(),
-        None,
-        None,
         errors,
+        structured,
         diag,
     )
 }
@@ -508,178 +1081,180 @@ fn failed_preflight_report(
     cfg: &ResolvedVerifyConfig,
     inputs: InputDigests,
     doctor: DoctorReport,
+    runtime: RuntimeProbeReport,
     baseline_audit: Option<BaselineAudit>,
 ) -> VerifyReport {
-    let errors: Vec<String> = doctor
+    let mut errors: Vec<String> = doctor
         .tools
         .iter()
         .filter_map(|t| t.error.clone())
         .collect();
-    build_error_report(
+    let mut structured: Vec<StructuredDiagnostic> = doctor
+        .tools
+        .iter()
+        .filter_map(|t| {
+            t.error.as_ref().map(|err| StructuredDiagnostic {
+                stage: DiagnosticStage::Preflight,
+                category: RootCauseCategory::MissingTool,
+                message: err.clone(),
+                span: None,
+                exit_code: None,
+                symbol: Some(t.name.clone()),
+            })
+        })
+        .collect();
+    for err in &runtime.errors {
+        if !errors.contains(err) {
+            errors.push(err.clone());
+        }
+    }
+    structured.extend(runtime.diagnostics.clone());
+    let diag = runtime.import_probe_diagnostic.clone().unwrap_or_else(|| {
+        "preflight tool/runtime check failed; run `gateprobes-rust-lean doctor`".to_string()
+    });
+    build_early_failure(
         cfg,
         cfg.package.as_deref().unwrap_or("unknown"),
         inputs,
         doctor,
+        runtime,
         baseline_audit,
-        None,
-        None,
         cfg.required_theorems.len(),
-        None,
-        None,
         errors,
-        "preflight tool check failed; run `gateprobes-rust-lean doctor`".to_string(),
+        structured,
+        diag,
     )
 }
 
-fn build_lightweight_report(
+#[allow(clippy::too_many_arguments)]
+fn build_early_failure(
     cfg: &ResolvedVerifyConfig,
     crate_name: &str,
     inputs: InputDigests,
     doctor: DoctorReport,
+    runtime: RuntimeProbeReport,
     baseline_audit: Option<BaselineAudit>,
-    required_theorems: &[String],
-    result: crate::extract::ExtractionResult,
+    required_count: usize,
+    errors: Vec<String>,
+    structured: Vec<StructuredDiagnostic>,
+    diagnostics: String,
 ) -> VerifyReport {
-    let extract_code = Some(result.extract_output.exit_code);
-    if result.extract_output.timed_out || result.extract_output.exit_code != 0 {
-        return build_error_report(
-            cfg,
-            crate_name,
-            inputs,
-            doctor,
-            baseline_audit,
-            None,
-            None,
-            required_theorems.len(),
-            extract_code,
-            None,
-            vec![format_extract_failure(&result.extract_output)],
-            tail_chars(&result.extract_output.combined(), DIAGNOSTICS_TAIL_BYTES),
-        );
-    }
-
-    if let Some(err) = result.assembly_error {
-        return build_error_report(
-            cfg,
-            crate_name,
-            inputs,
-            doctor,
-            baseline_audit,
-            None,
-            None,
-            required_theorems.len(),
-            extract_code,
-            None,
-            vec![err],
-            tail_chars(&result.extract_output.combined(), DIAGNOSTICS_TAIL_BYTES),
-        );
-    }
-
-    let Some(lean_out) = result.lean_output else {
-        return build_error_report(
-            cfg,
-            crate_name,
-            inputs,
-            doctor,
-            baseline_audit,
-            None,
-            None,
-            required_theorems.len(),
-            extract_code,
-            None,
-            vec!["lean process did not run".to_string()],
-            String::new(),
-        );
-    };
-
-    let combined = lean_out.combined();
-    let lean_code = if lean_out.timed_out {
-        -1
-    } else {
-        lean_out.exit_code
-    };
-    let mut audit = verify_axioms(&combined, lean_code, required_theorems, &cfg.allowed_axioms);
-    if lean_out.timed_out {
-        audit.errors.push("lean verification timed out".to_string());
-    }
-    let counterexamples = extract_counterexamples(&combined);
-    let passed = audit.errors.is_empty()
-        && !audit.theorems.is_empty()
-        && audit.theorems.iter().all(|t| t.verified);
-    let verified_count = if passed {
-        audit.theorems.iter().filter(|t| t.verified).count()
-    } else {
-        0
-    };
-
-    VerifyReport {
-        schema: "gateprobes-rust-lean/v1".to_string(),
-        mode: cfg.mode,
-        passed,
-        crate_name: crate_name.to_string(),
-        allowed_kernel_axioms: cfg.allowed_axioms.iter().cloned().collect(),
+    let needs_nanoda = cfg.mode == VerificationMode::Critical;
+    let needs_cov = cfg
+        .contract
+        .as_ref()
+        .map(|c| c.coverage.enabled)
+        .unwrap_or(false);
+    let stages = StageBreakdown::not_run_all(needs_nanoda, needs_cov);
+    build_report_from_parts(
+        cfg,
+        crate_name.to_string(),
+        false,
         inputs,
-        summary: VerifySummary {
-            required_theorems: required_theorems.len(),
-            verified_theorems: verified_count,
-            counterexample_count: counterexamples.len(),
-            error_count: audit.errors.len(),
-            pending_obligation_count: 0,
-        },
-        theorems: audit.theorems,
-        counterexamples,
-        errors: audit.errors,
-        extract_exit_code: extract_code,
-        lean_exit_code: Some(lean_out.exit_code),
-        diagnostics: tail_chars(&combined, DIAGNOSTICS_TAIL_BYTES),
+        stages,
+        Vec::new(),
+        Vec::new(),
+        errors,
+        structured,
+        None,
+        None,
+        diagnostics,
         doctor,
+        runtime,
         baseline_audit,
-        comparator: None,
-        coverage: None,
-        pending_obligations: Vec::new(),
-    }
+        None,
+        None,
+        Vec::new(),
+        required_count,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_error_report(
+fn build_report_from_parts(
     cfg: &ResolvedVerifyConfig,
-    crate_name: &str,
+    crate_name: String,
+    passed: bool,
     inputs: InputDigests,
+    stages: StageBreakdown,
+    theorems: Vec<TheoremReport>,
+    counterexamples: Vec<String>,
+    errors: Vec<String>,
+    structured_diagnostics: Vec<StructuredDiagnostic>,
+    extract_exit_code: Option<i32>,
+    lean_exit_code: Option<i32>,
+    diagnostics: String,
     doctor: DoctorReport,
+    runtime: RuntimeProbeReport,
     baseline_audit: Option<BaselineAudit>,
     comparator: Option<ComparatorReport>,
     coverage: Option<CoverageReport>,
-    required_count: usize,
-    extract_code: Option<i32>,
-    lean_code: Option<i32>,
-    errors: Vec<String>,
-    diagnostics: String,
+    pending_obligations: Vec<PendingObligation>,
+    required_theorems: usize,
 ) -> VerifyReport {
+    let verified_theorems = if passed {
+        theorems.iter().filter(|t| t.verified).count()
+    } else {
+        0
+    };
+    let (unmapped_functions, ungrounded_mappings, unextracted_functions) = coverage
+        .as_ref()
+        .map(|c| {
+            (
+                c.summary.unmapped_functions,
+                c.summary.ungrounded_mappings,
+                c.summary.syn_only_unextracted_functions,
+            )
+        })
+        .unwrap_or((0, 0, 0));
+
     VerifyReport {
         schema: "gateprobes-rust-lean/v1".to_string(),
         mode: cfg.mode,
-        passed: false,
-        crate_name: crate_name.to_string(),
+        runtime_profile: cfg.runtime.profile,
+        diagnostic_only: cfg.mode == VerificationMode::Lightweight,
+        passed,
+        crate_name,
         allowed_kernel_axioms: cfg.allowed_axioms.iter().cloned().collect(),
         inputs,
         summary: VerifySummary {
-            required_theorems: required_count,
-            verified_theorems: 0,
-            counterexample_count: 0,
+            required_theorems,
+            verified_theorems,
+            counterexample_count: counterexamples.len(),
             error_count: errors.len(),
-            pending_obligation_count: 0,
+            pending_obligation_count: pending_obligations.len(),
+            unmapped_functions,
+            ungrounded_mappings,
+            unextracted_functions,
         },
-        theorems: Vec::new(),
-        counterexamples: Vec::new(),
+        stages,
+        theorems,
+        counterexamples,
         errors,
-        extract_exit_code: extract_code,
-        lean_exit_code: lean_code,
+        structured_diagnostics,
+        extract_exit_code,
+        lean_exit_code,
         diagnostics,
         doctor,
+        runtime,
         baseline_audit,
         comparator,
         coverage,
-        pending_obligations: Vec::new(),
+        pending_obligations,
+    }
+}
+
+fn simple_diag(
+    stage: DiagnosticStage,
+    category: RootCauseCategory,
+    message: String,
+) -> StructuredDiagnostic {
+    StructuredDiagnostic {
+        stage,
+        category,
+        message,
+        span: None,
+        exit_code: None,
+        symbol: None,
     }
 }
 
@@ -687,10 +1262,4 @@ fn sha256_file(path: &Path) -> Result<String> {
     let bytes =
         fs::read(path).with_context(|| format!("failed to read {} for hashing", path.display()))?;
     Ok(sha256_bytes(&bytes))
-}
-
-fn sha256_bytes(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
 }

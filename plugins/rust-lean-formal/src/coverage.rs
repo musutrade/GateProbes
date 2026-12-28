@@ -37,6 +37,10 @@ pub struct FunctionCoverageRecord {
     pub function: String,
     pub source: String,
     pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub col: Option<usize>,
     pub is_public: Option<bool>,
     pub cfg_attrs: Vec<String>,
     pub mapped_theorems: Vec<String>,
@@ -49,6 +53,10 @@ pub struct FunctionCoverageRecord {
 pub struct PendingObligation {
     pub function: String,
     pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub col: Option<usize>,
     pub source: String,
     pub reason: String,
     pub cfg_attrs: Vec<String>,
@@ -928,14 +936,22 @@ fn classify_function(
         (false, true) => "llbc_only",
         (false, false) => "none",
     };
-    let file = syn_info.map(|s| s.rel_file.clone());
+    let file = syn_info
+        .map(|s| s.rel_file.clone())
+        .or_else(|| input.llbc_fns.get(name).and_then(|l| l.rel_file.clone()));
+    let line = syn_info
+        .map(|s| s.line)
+        .or_else(|| input.llbc_fns.get(name).and_then(|l| l.line));
+    let col = syn_info
+        .map(|s| s.col)
+        .or_else(|| input.llbc_fns.get(name).and_then(|l| l.col));
     let is_public = syn_info.map(|s| s.is_public);
     let cfg_attrs = syn_info.map(|s| s.cfg_attrs.clone()).unwrap_or_default();
 
     if source == "syn_only" {
         return handle_syn_only(
             name,
-            file,
+            (file, line, col),
             is_public,
             cfg_attrs,
             input.contract,
@@ -951,13 +967,31 @@ fn classify_function(
 
     if let Some(waiver) = input.contract.waivers.get(name) {
         return handle_waived_fn(
-            name, source, file, is_public, cfg_attrs, waiver, now, summary, pending, errors,
+            name,
+            source,
+            (file, line, col),
+            is_public,
+            cfg_attrs,
+            waiver,
+            now,
+            summary,
+            pending,
+            errors,
         );
     }
 
     if let Some(mapped) = input.contract.obligations.get(name) {
         return handle_mapped_fn(
-            name, source, file, is_public, cfg_attrs, mapped, input, summary, pending, errors,
+            name,
+            source,
+            (file, line, col),
+            is_public,
+            cfg_attrs,
+            mapped,
+            input,
+            summary,
+            pending,
+            errors,
         );
     }
 
@@ -969,6 +1003,8 @@ fn classify_function(
     pending.push(PendingObligation {
         function: name.to_string(),
         file: file.clone(),
+        line,
+        col,
         source: source.to_string(),
         reason,
         cfg_attrs: cfg_attrs.clone(),
@@ -978,6 +1014,8 @@ fn classify_function(
         function: name.to_string(),
         source: source.to_string(),
         file,
+        line,
+        col,
         is_public,
         cfg_attrs,
         mapped_theorems: Vec::new(),
@@ -991,7 +1029,7 @@ fn classify_function(
 fn handle_mapped_fn(
     name: &str,
     source: &str,
-    file: Option<String>,
+    loc: (Option<String>, Option<usize>, Option<usize>),
     is_public: Option<bool>,
     cfg_attrs: Vec<String>,
     mapped: &[String],
@@ -1000,6 +1038,7 @@ fn handle_mapped_fn(
     pending: &mut Vec<PendingObligation>,
     errors: &mut Vec<String>,
 ) -> FunctionCoverageRecord {
+    let (file, line, col) = loc;
     summary.registered_mapped_functions += 1;
     let all_theorems_ok =
         !mapped.is_empty() && mapped.iter().all(|t| input.proved_theorems.contains(t));
@@ -1009,6 +1048,8 @@ fn handle_mapped_fn(
         pending.push(PendingObligation {
             function: name.to_string(),
             file: file.clone(),
+            line,
+            col,
             source: source.to_string(),
             reason: "mapped contract theorem(s) failed comparator/kernel verification".to_string(),
             cfg_attrs: cfg_attrs.clone(),
@@ -1018,6 +1059,8 @@ fn handle_mapped_fn(
             function: name.to_string(),
             source: source.to_string(),
             file,
+            line,
+            col,
             is_public,
             cfg_attrs,
             mapped_theorems: mapped.to_vec(),
@@ -1036,6 +1079,8 @@ fn handle_mapped_fn(
         pending.push(PendingObligation {
             function: name.to_string(),
             file: file.clone(),
+            line,
+            col,
             source: source.to_string(),
             reason,
             cfg_attrs: cfg_attrs.clone(),
@@ -1045,6 +1090,8 @@ fn handle_mapped_fn(
             function: name.to_string(),
             source: source.to_string(),
             file,
+            line,
+            col,
             is_public,
             cfg_attrs,
             mapped_theorems: mapped.to_vec(),
@@ -1059,6 +1106,8 @@ fn handle_mapped_fn(
         function: name.to_string(),
         source: source.to_string(),
         file,
+        line,
+        col,
         is_public,
         cfg_attrs,
         mapped_theorems: mapped.to_vec(),
@@ -1158,7 +1207,7 @@ fn any_fn_reaches_target(
 #[allow(clippy::too_many_arguments)]
 fn handle_syn_only(
     name: &str,
-    file: Option<String>,
+    loc: (Option<String>, Option<usize>, Option<usize>),
     is_public: Option<bool>,
     cfg_attrs: Vec<String>,
     contract: &ResolvedContract,
@@ -1167,6 +1216,7 @@ fn handle_syn_only(
     pending: &mut Vec<PendingObligation>,
     errors: &mut Vec<String>,
 ) -> FunctionCoverageRecord {
+    let (file, line, col) = loc;
     summary.syn_only_unextracted_functions += 1;
     if let Some(waiver) = contract.waivers.get(name) {
         if validate_waiver_runtime(waiver, now).is_none() {
@@ -1175,6 +1225,8 @@ fn handle_syn_only(
                 function: name.to_string(),
                 source: "syn_only".to_string(),
                 file,
+                line,
+                col,
                 is_public,
                 cfg_attrs,
                 mapped_theorems: Vec::new(),
@@ -1192,6 +1244,8 @@ fn handle_syn_only(
     pending.push(PendingObligation {
         function: name.to_string(),
         file: file.clone(),
+        line,
+        col,
         source: "syn_only".to_string(),
         reason,
         cfg_attrs: cfg_attrs.clone(),
@@ -1201,6 +1255,8 @@ fn handle_syn_only(
         function: name.to_string(),
         source: "syn_only".to_string(),
         file,
+        line,
+        col,
         is_public,
         cfg_attrs,
         mapped_theorems: mapped,
@@ -1214,7 +1270,7 @@ fn handle_syn_only(
 fn handle_waived_fn(
     name: &str,
     source: &str,
-    file: Option<String>,
+    loc: (Option<String>, Option<usize>, Option<usize>),
     is_public: Option<bool>,
     cfg_attrs: Vec<String>,
     waiver: &crate::contract::FunctionWaiver,
@@ -1223,11 +1279,14 @@ fn handle_waived_fn(
     pending: &mut Vec<PendingObligation>,
     errors: &mut Vec<String>,
 ) -> FunctionCoverageRecord {
+    let (file, line, col) = loc;
     if let Some(err) = validate_waiver_runtime(waiver, now) {
         errors.push(err.clone());
         pending.push(PendingObligation {
             function: name.to_string(),
             file: file.clone(),
+            line,
+            col,
             source: source.to_string(),
             reason: err,
             cfg_attrs: cfg_attrs.clone(),
@@ -1237,6 +1296,8 @@ fn handle_waived_fn(
             function: name.to_string(),
             source: source.to_string(),
             file,
+            line,
+            col,
             is_public,
             cfg_attrs,
             mapped_theorems: Vec::new(),
@@ -1250,6 +1311,8 @@ fn handle_waived_fn(
         function: name.to_string(),
         source: source.to_string(),
         file,
+        line,
+        col,
         is_public,
         cfg_attrs,
         mapped_theorems: Vec::new(),
@@ -1276,6 +1339,8 @@ fn check_stale_obligations(
             pending.push(PendingObligation {
                 function: func.clone(),
                 file: None,
+                line: None,
+                col: None,
                 source: "contract_only".to_string(),
                 reason,
                 cfg_attrs: Vec::new(),
@@ -1472,5 +1537,15 @@ theorems = ["outer_ok"]
             .find(|f| f.function == "demo::inner")
             .unwrap();
         assert_eq!(inner.mapping_grounding, "transitive_llbc_call");
+        assert_eq!(inner.line, Some(2));
+        assert_eq!(inner.col, Some(0));
+        let pend = report
+            .pending_obligations
+            .iter()
+            .find(|p| p.function == "demo::unrelated")
+            .unwrap();
+        assert_eq!(pend.file.as_deref(), Some("src/lib.rs"));
+        assert_eq!(pend.line, Some(3));
+        assert_eq!(pend.col, Some(0));
     }
 }

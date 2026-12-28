@@ -1,6 +1,9 @@
 use crate::axioms::{validate_allowlist, DEFAULT_ALLOWED_AXIOMS};
 use crate::cli::{VerificationMode, VerifyArgs};
 use crate::contract::{load_formal_contract, ResolvedContract};
+use crate::runtime::{
+    resolve_runtime_config, ResolvedRuntimeConfig, RuntimeConfig, RuntimeProfile,
+};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -23,6 +26,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub lean: LeanConfig,
     #[serde(default)]
+    pub runtime: RuntimeConfig,
+    #[serde(default)]
     pub axioms: AxiomsConfig,
     #[serde(default)]
     pub theorems: TheoremsConfig,
@@ -41,6 +46,7 @@ pub struct CrateConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeanConfig {
+    pub runtime_profile: Option<RuntimeProfile>,
     pub prelude: Option<PathBuf>,
     #[serde(default)]
     pub helpers: Vec<PathBuf>,
@@ -86,6 +92,7 @@ pub struct ResolvedVerifyConfig {
     pub extract_defs: Vec<String>,
     pub hax_timeout_secs: u64,
     pub lean_timeout_secs: u64,
+    pub runtime: ResolvedRuntimeConfig,
     pub contract: Option<ResolvedContract>,
     pub baseline_contract: Option<ResolvedContract>,
     pub require_baseline: bool,
@@ -165,6 +172,10 @@ fn build_config_from_contract(
         .map(|h| h.abs_path.clone())
         .collect();
     let prelude = contract.prelude.as_ref().map(|p| p.abs_path.clone());
+    let mut runtime = contract.runtime.clone();
+    if let Some(cli_prof) = args.runtime_profile {
+        runtime.profile = cli_prof;
+    }
 
     Ok(ResolvedVerifyConfig {
         mode,
@@ -183,6 +194,7 @@ fn build_config_from_contract(
         extract_defs: contract.extract_defs.clone(),
         hax_timeout_secs: args.hax_timeout_secs.unwrap_or(contract.hax_timeout_secs),
         lean_timeout_secs: args.lean_timeout_secs.unwrap_or(contract.lean_timeout_secs),
+        runtime,
         contract: Some(contract),
         baseline_contract,
         require_baseline: args.require_baseline,
@@ -215,6 +227,14 @@ fn build_lightweight_config(
         args.extract_defs.clone()
     };
 
+    let runtime = resolve_runtime_config(
+        &base_dir,
+        file_cfg.lean.runtime_profile,
+        &file_cfg.runtime,
+        args.runtime_profile,
+        None,
+    )?;
+
     Ok(ResolvedVerifyConfig {
         mode,
         base_dir,
@@ -241,6 +261,7 @@ fn build_lightweight_config(
             .lean_timeout_secs
             .or(file_cfg.lean.lean_timeout_secs)
             .unwrap_or(DEFAULT_LEAN_TIMEOUT_SECS),
+        runtime,
         contract: None,
         baseline_contract,
         require_baseline: args.require_baseline,
@@ -279,6 +300,7 @@ fn missing_candidate_for_baseline(
         extract_defs: Vec::new(),
         hax_timeout_secs: DEFAULT_HAX_TIMEOUT_SECS,
         lean_timeout_secs: DEFAULT_LEAN_TIMEOUT_SECS,
+        runtime: ResolvedRuntimeConfig::for_profile(args.runtime_profile.unwrap_or_default()),
         contract: None,
         baseline_contract,
         require_baseline: args.require_baseline,
@@ -455,6 +477,7 @@ mod tests {
         VerifyArgs {
             config: None,
             mode: None,
+            runtime_profile: None,
             contract: None,
             baseline_contract: None,
             require_baseline: false,
