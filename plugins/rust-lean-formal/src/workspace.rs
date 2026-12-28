@@ -332,13 +332,7 @@ pub fn prepare_isolated_workspace(
         ));
     }
 
-    let temp = tempfile::Builder::new()
-        .prefix("hg-rust-lean-")
-        .tempdir()
-        .map_err(|e| {
-            let msg = format!("failed to create isolated temp directory: {e}");
-            WorkspacePrepError::resolution(None, msg.clone(), msg)
-        })?;
+    let (temp, temp_parent_dir) = create_isolated_temp_dir_in(&std::env::temp_dir())?;
     let target_dir = temp.path().join("target");
     let ws_dest = temp.path().join("ws");
 
@@ -366,6 +360,7 @@ pub fn prepare_isolated_workspace(
 
     finalize_isolated_workspace(
         temp,
+        temp_parent_dir,
         ws_dest,
         target_dir,
         located,
@@ -376,9 +371,39 @@ pub fn prepare_isolated_workspace(
     )
 }
 
+/// Canonicalize the stable temporary parent directory BEFORE creating the per-run random
+/// `TempDir` via `tempdir_in(&canonical_parent)`. This ensures `isolated.temp_parent_dir`
+/// (bound into `ExtractCacheKey`), `isolated._temp.path()`, and every derived isolated
+/// subprocess env path (`HOME`/`TMPDIR`/`XDG_*`/`CARGO_HOME`) share the exact same
+/// canonical parent representation even when host `TMPDIR` uses non-canonical spellings
+/// (e.g. `/tmp/./g4-b`) or symlinks.
+pub(crate) fn create_isolated_temp_dir_in(
+    raw_parent: &Path,
+) -> Result<(TempDir, PathBuf), WorkspacePrepError> {
+    let canonical_parent = fs::canonicalize(raw_parent).map_err(|e| {
+        let msg = format!(
+            "failed to canonicalize isolated temp parent {}: {e}",
+            raw_parent.display()
+        );
+        WorkspacePrepError::resolution(None, msg.clone(), msg)
+    })?;
+    let temp = tempfile::Builder::new()
+        .prefix("hg-rust-lean-")
+        .tempdir_in(&canonical_parent)
+        .map_err(|e| {
+            let msg = format!(
+                "failed to create isolated temp directory in {}: {e}",
+                canonical_parent.display()
+            );
+            WorkspacePrepError::resolution(None, msg.clone(), msg)
+        })?;
+    Ok((temp, canonical_parent))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_isolated_workspace(
     temp: TempDir,
+    temp_parent_dir: PathBuf,
     ws_dest: PathBuf,
     target_dir: PathBuf,
     located: LocatedWorkspace,
@@ -408,22 +433,6 @@ fn finalize_isolated_workspace(
         .map(|p| (p.package_name.clone(), p.resolved_features.clone()))
         .collect();
 
-    let temp_parent_dir = temp
-        .path()
-        .parent()
-        .ok_or_else(|| {
-            let msg = format!("isolated temp dir {} has no parent", temp.path().display());
-            WorkspacePrepError::resolution(None, msg.clone(), msg)
-        })
-        .and_then(|parent| {
-            fs::canonicalize(parent).map_err(|e| {
-                let msg = format!(
-                    "failed to canonicalize isolated temp parent {}: {e}",
-                    parent.display()
-                );
-                WorkspacePrepError::resolution(None, msg.clone(), msg)
-            })
-        })?;
     Ok(IsolatedWorkspace {
         _temp: temp,
         temp_parent_dir,

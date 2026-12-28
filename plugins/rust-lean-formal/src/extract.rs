@@ -7274,4 +7274,75 @@ build_helper = { path = "build_helper" }
         let created = validate_cache_root_with_forbidden(&ok_dir, None, &forbidden).unwrap();
         assert!(created.is_dir());
     }
+
+    #[test]
+    fn g4_rework4_canonical_temp_parent_unifies_non_canonical_and_symlink_tmpdir() {
+        use crate::workspace::create_isolated_temp_dir_in;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_b = dir.path().join("g4-b");
+        fs::create_dir_all(&real_b).unwrap();
+        let canonical_b = fs::canonicalize(&real_b).unwrap();
+        let dot_b = dir.path().join(".").join("g4-b");
+
+        let mut inputs = vec![("canonical", real_b.clone()), ("dot_segment", dot_b)];
+        #[cfg(unix)]
+        {
+            let sym_b = dir.path().join("sym-g4-b");
+            std::os::unix::fs::symlink(&real_b, &sym_b).unwrap();
+            inputs.push(("symlink", sym_b));
+        }
+
+        let base_env = BTreeMap::new();
+        let expected_prefix = format!("{}/hg-rust-lean-", canonical_b.display());
+        let mut seen_leaves = BTreeSet::new();
+
+        for (label, raw_parent) in inputs {
+            let (temp, temp_parent_dir) = create_isolated_temp_dir_in(&raw_parent)
+                .unwrap_or_else(|e| panic!("{label}: unexpected error: {e}"));
+            assert_eq!(
+                temp_parent_dir, canonical_b,
+                "{label}: temp_parent_dir must equal canonical parent"
+            );
+            assert_eq!(
+                temp.path().parent(),
+                Some(temp_parent_dir.as_path()),
+                "{label}: temp.path().parent() must equal canonical temp_parent_dir"
+            );
+            let temp_str = temp.path().to_string_lossy().into_owned();
+            assert!(
+                temp_str.starts_with(&expected_prefix),
+                "{label}: temp path `{temp_str}` must start with `{expected_prefix}`"
+            );
+            assert!(
+                !temp_str.contains("/./"),
+                "{label}: temp path `{temp_str}` must not keep `/./` segment"
+            );
+            assert!(
+                seen_leaves.insert(temp_str.clone()),
+                "{label}: per-run temp dir must preserve unique random leaf"
+            );
+
+            let target_dir = temp.path().join("target");
+            let env = build_isolated_cargo_env(&base_env, temp.path(), &target_dir, &[]).unwrap();
+            for key in [
+                "HOME",
+                "TMPDIR",
+                "XDG_DATA_HOME",
+                "XDG_CACHE_HOME",
+                "CARGO_HOME",
+                "CARGO_TARGET_DIR",
+            ] {
+                let val = env.get(key).unwrap();
+                assert!(
+                    val.starts_with(&expected_prefix),
+                    "{label}: {key}=`{val}` must use canonical prefix `{expected_prefix}`"
+                );
+                assert!(
+                    !val.contains("/./"),
+                    "{label}: {key}=`{val}` must not retain non-canonical segments"
+                );
+            }
+        }
+    }
 }
