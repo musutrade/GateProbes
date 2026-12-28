@@ -126,6 +126,10 @@ pub struct ResolvedContract {
     pub manifest: PathBuf,
     pub manifest_rel: String,
     pub package: Option<String>,
+    pub features: Vec<String>,
+    pub no_default_features: bool,
+    pub cfg: Vec<String>,
+    pub require_lockfile: bool,
     pub include_namespaces: Option<String>,
     pub charon_args: Option<String>,
     pub aeneas_args: Option<String>,
@@ -199,6 +203,10 @@ pub fn load_formal_contract(path: &Path) -> Result<ResolvedContract> {
         manifest,
         manifest_rel,
         package: parsed.crate_cfg.package,
+        features: parsed.crate_cfg.features,
+        no_default_features: parsed.crate_cfg.no_default_features,
+        cfg: parsed.crate_cfg.cfg,
+        require_lockfile: parsed.crate_cfg.require_lockfile,
         include_namespaces: parsed.crate_cfg.include_namespaces,
         charon_args: parsed.crate_cfg.charon_args,
         aeneas_args: parsed.crate_cfg.aeneas_args,
@@ -584,10 +592,37 @@ pub fn verify_against_baseline(
     verify_against_baseline_with_profile(baseline, candidate_mode, effective_profile, candidate)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct EffectiveBuildFlags<'a> {
+    pub features: &'a [String],
+    pub no_default_features: bool,
+    pub cfg: &'a [String],
+    pub require_lockfile: bool,
+}
+
 pub fn verify_against_baseline_with_profile(
     baseline: &ResolvedContract,
     candidate_mode: VerificationMode,
     effective_profile: RuntimeProfile,
+    candidate: Option<&ResolvedContract>,
+) -> BaselineAudit {
+    let empty_build = EffectiveBuildFlags::default();
+    let eff = candidate
+        .map(|c| EffectiveBuildFlags {
+            features: &c.features,
+            no_default_features: c.no_default_features,
+            cfg: &c.cfg,
+            require_lockfile: c.require_lockfile,
+        })
+        .unwrap_or(empty_build);
+    verify_against_baseline_with_build(baseline, candidate_mode, effective_profile, &eff, candidate)
+}
+
+pub fn verify_against_baseline_with_build(
+    baseline: &ResolvedContract,
+    candidate_mode: VerificationMode,
+    effective_profile: RuntimeProfile,
+    effective_build: &EffectiveBuildFlags<'_>,
     candidate: Option<&ResolvedContract>,
 ) -> BaselineAudit {
     let mut violations = Vec::new();
@@ -627,7 +662,7 @@ pub fn verify_against_baseline_with_profile(
     }
 
     check_runtime_against_baseline(baseline, cand, &mut violations);
-    check_axioms_and_scope(baseline, cand, &mut violations);
+    check_axioms_and_scope(baseline, cand, effective_build, &mut violations);
     check_prelude_and_helpers(baseline, cand, &mut violations);
     check_theorems_and_obligations(baseline, cand, &mut violations);
     check_waivers_against_baseline(baseline, cand, &mut violations);
@@ -762,6 +797,7 @@ fn check_monotonic_list(
 fn check_axioms_and_scope(
     baseline: &ResolvedContract,
     cand: &ResolvedContract,
+    effective_build: &EffectiveBuildFlags<'_>,
     violations: &mut Vec<String>,
 ) {
     for ax in &cand.allowed_axioms {
@@ -784,7 +820,53 @@ fn check_axioms_and_scope(
                 .to_string(),
         );
     }
+    check_build_flags_against_baseline(baseline, cand, effective_build, violations);
     check_coverage_scope(baseline, cand, violations);
+}
+
+fn check_build_flags_against_baseline(
+    baseline: &ResolvedContract,
+    cand: &ResolvedContract,
+    effective_build: &EffectiveBuildFlags<'_>,
+    violations: &mut Vec<String>,
+) {
+    let base_feats: BTreeSet<&str> = baseline.features.iter().map(String::as_str).collect();
+    let cand_feats: BTreeSet<&str> = cand.features.iter().map(String::as_str).collect();
+    let eff_feats: BTreeSet<&str> = effective_build
+        .features
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if cand_feats != base_feats || eff_feats != base_feats {
+        violations.push(format!(
+            "extraction `features` modified relative to trusted baseline (expected {:?}, contract {:?}, effective {:?})",
+            baseline.features, cand.features, effective_build.features
+        ));
+    }
+    if cand.no_default_features != baseline.no_default_features
+        || effective_build.no_default_features != baseline.no_default_features
+    {
+        violations.push(format!(
+            "extraction `no_default_features` modified relative to trusted baseline (expected {}, contract {}, effective {})",
+            baseline.no_default_features,
+            cand.no_default_features,
+            effective_build.no_default_features
+        ));
+    }
+    let base_cfgs: BTreeSet<&str> = baseline.cfg.iter().map(String::as_str).collect();
+    let cand_cfgs: BTreeSet<&str> = cand.cfg.iter().map(String::as_str).collect();
+    let eff_cfgs: BTreeSet<&str> = effective_build.cfg.iter().map(String::as_str).collect();
+    if cand_cfgs != base_cfgs || eff_cfgs != base_cfgs {
+        violations.push(format!(
+            "extraction `cfg` flags modified relative to trusted baseline (expected {:?}, contract {:?}, effective {:?})",
+            baseline.cfg, cand.cfg, effective_build.cfg
+        ));
+    }
+    if baseline.require_lockfile && (!cand.require_lockfile || !effective_build.require_lockfile) {
+        violations.push(
+            "extraction `require_lockfile` disabled relative to trusted baseline".to_string(),
+        );
+    }
 }
 
 fn check_coverage_scope(
@@ -1297,5 +1379,85 @@ native_clamp_adapter_sha256 = "{}"
             .violations
             .iter()
             .any(|v| v.contains("native_clamp_adapter") && v.contains("without approval")));
+    }
+
+    #[test]
+    fn baseline_blocks_features_no_default_features_cfg_and_require_lockfile_tampering() {
+        let base_dir = tempdir().unwrap();
+        let base_p = write_sample_contract(base_dir.path(), "critical", "");
+        let base_raw = fs::read_to_string(&base_p).unwrap().replace(
+            "manifest = \"Cargo.toml\"",
+            "manifest = \"Cargo.toml\"\nfeatures = [\"enable_bonus\"]\nno_default_features = true\ncfg = [\"my_mode\"]\nrequire_lockfile = true",
+        );
+        fs::write(&base_p, base_raw).unwrap();
+        let base = load_formal_contract(&base_p).unwrap();
+
+        // Identical candidate + effective flags passes
+        let eff_ok = EffectiveBuildFlags {
+            features: &base.features,
+            no_default_features: base.no_default_features,
+            cfg: &base.cfg,
+            require_lockfile: base.require_lockfile,
+        };
+        let ok_audit = verify_against_baseline_with_build(
+            &base,
+            base.mode,
+            base.runtime.profile,
+            &eff_ok,
+            Some(&base),
+        );
+        assert!(
+            ok_audit.passed,
+            "expected pass, got {:?}",
+            ok_audit.violations
+        );
+
+        // Tamper features via contract
+        let cand_dir = tempdir().unwrap();
+        let cand_p = write_sample_contract(cand_dir.path(), "critical", "");
+        let cand_raw = fs::read_to_string(&cand_p).unwrap().replace(
+            "manifest = \"Cargo.toml\"",
+            "manifest = \"Cargo.toml\"\nfeatures = []\nno_default_features = false\ncfg = []\nrequire_lockfile = false",
+        );
+        fs::write(&cand_p, cand_raw).unwrap();
+        let cand = load_formal_contract(&cand_p).unwrap();
+        let audit = verify_against_baseline(&base, cand.mode, Some(&cand));
+        assert!(!audit.passed);
+        let joined = audit.violations.join("\n");
+        assert!(joined.contains("`features`"), "violations: {joined}");
+        assert!(
+            joined.contains("`no_default_features`"),
+            "violations: {joined}"
+        );
+        assert!(joined.contains("`cfg`"), "violations: {joined}");
+        assert!(
+            joined.contains("`require_lockfile`"),
+            "violations: {joined}"
+        );
+
+        // Tamper via CLI override even when candidate contract matches baseline
+        let eff_cli_tamper = EffectiveBuildFlags {
+            features: &["other_feat".to_string()],
+            no_default_features: false,
+            cfg: &["wrong_cfg".to_string()],
+            require_lockfile: false,
+        };
+        let cli_audit = verify_against_baseline_with_build(
+            &base,
+            base.mode,
+            base.runtime.profile,
+            &eff_cli_tamper,
+            Some(&base),
+        );
+        assert!(!cli_audit.passed);
+        assert!(cli_audit
+            .violations
+            .iter()
+            .any(|v| v.contains("`features`")));
+        assert!(cli_audit
+            .violations
+            .iter()
+            .any(|v| v.contains("`no_default_features`")));
+        assert!(cli_audit.violations.iter().any(|v| v.contains("`cfg`")));
     }
 }

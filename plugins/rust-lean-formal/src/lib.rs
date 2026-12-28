@@ -14,3 +14,4 @@ pub mod runtime;
 pub mod scaffold;
 pub mod toolchain;
 pub mod verify;
+pub mod workspace;

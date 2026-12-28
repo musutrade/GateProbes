@@ -12,11 +12,14 @@ use crate::runtime::{
     RuntimeProfile, SandboxSpec, NATIVE_CLAMP_ADAPTER_LEAN,
 };
 use crate::toolchain::ResolvedToolchain;
+use crate::workspace::{
+    prepare_isolated_workspace, IsolatedWorkspace, WorkspaceBuildOptions, WorkspacePackageCopy,
+    WorkspacePrepError,
+};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tempfile::TempDir;
 
 pub const DEFAULT_PRELUDE: &str = "\
 import Std
@@ -34,15 +37,7 @@ abbrev RustM := Except Unit
 def ok {α : Type} (x : α) : RustM α := .ok x
 ";
 
-const SKIP_DIRS: &[&str] = &["target", ".git", "node_modules"];
-
-#[derive(Debug)]
-pub struct IsolatedCrate {
-    pub _temp: TempDir,
-    pub crate_dir: PathBuf,
-    pub crate_name: String,
-    pub target_dir: PathBuf,
-}
+pub type IsolatedCrate = IsolatedWorkspace;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedLeanDecl {
@@ -90,208 +85,26 @@ pub struct ExtractionResult {
     pub native_clamp_audit: Option<NativeClampAuditReport>,
 }
 
-pub fn prepare_isolated_crate(
-    manifest_path: &Path,
-    package: Option<&str>,
-) -> Result<IsolatedCrate> {
-    let canonical_manifest = fs::canonicalize(manifest_path)
-        .with_context(|| format!("manifest not found: {}", manifest_path.display()))?;
-    let raw = fs::read_to_string(&canonical_manifest)
-        .with_context(|| format!("failed to read {}", canonical_manifest.display()))?;
-    let parsed: toml::Value = toml::from_str(&raw)
-        .with_context(|| format!("invalid Cargo.toml at {}", canonical_manifest.display()))?;
-
-    let (target_manifest, crate_name) =
-        resolve_target_manifest(&canonical_manifest, &parsed, package)?;
-    let target_raw = fs::read_to_string(&target_manifest)?;
-    let target_dir_src = target_manifest
-        .parent()
-        .context("target manifest has no parent")?;
-
-    let temp = tempfile::Builder::new()
-        .prefix("hg-rust-lean-")
-        .tempdir()
-        .context("failed to create isolated temp directory")?;
-    let target_dir = temp.path().join("target");
-
-    let needs_ws = uses_workspace_inheritance(&target_raw) || has_parent_path_dep(&target_raw);
-    let copied_crate_dir = if needs_ws {
-        copy_minimal_workspace(target_dir_src, temp.path())?
-    } else {
-        copy_crate_dir(target_dir_src, temp.path())?;
-        temp.path().to_path_buf()
+pub fn prepare_isolated_crate_for_config(
+    cfg: &ResolvedVerifyConfig,
+    toolchain: &ResolvedToolchain,
+) -> std::result::Result<IsolatedWorkspace, WorkspacePrepError> {
+    let cargo = toolchain.cargo.as_deref().ok_or_else(|| {
+        let msg = "`cargo` executable not found".to_string();
+        WorkspacePrepError::resolution(None, msg.clone(), msg)
+    })?;
+    let opts = WorkspaceBuildOptions {
+        package: cfg.package.as_deref(),
+        features: &cfg.features,
+        no_default_features: cfg.no_default_features,
+        cfg: &cfg.cfg,
+        require_lockfile: cfg.require_lockfile,
     };
-
-    Ok(IsolatedCrate {
-        _temp: temp,
-        crate_dir: copied_crate_dir,
-        crate_name,
-        target_dir,
-    })
-}
-
-fn resolve_target_manifest(
-    manifest_path: &Path,
-    parsed: &toml::Value,
-    package: Option<&str>,
-) -> Result<(PathBuf, String)> {
-    if let Some(name) = parsed
-        .get("package")
-        .and_then(|p| p.get("name"))
-        .and_then(toml::Value::as_str)
-    {
-        if let Some(wanted) = package {
-            if wanted != name {
-                bail!("manifest package `{name}` does not match requested package `{wanted}`");
-            }
-        }
-        return Ok((manifest_path.to_path_buf(), name.to_string()));
-    }
-    let Some(members) = parsed
-        .get("workspace")
-        .and_then(|w| w.get("members"))
-        .and_then(toml::Value::as_array)
-    else {
-        bail!("Cargo.toml has neither [package] nor [workspace].members");
-    };
-    let wanted = package.context("workspace manifest requires --package / crate.package")?;
-    let root = manifest_path.parent().context("manifest has no parent")?;
-    find_workspace_member(root, members, wanted)
-}
-
-fn find_workspace_member(
-    ws_root: &Path,
-    members: &[toml::Value],
-    wanted: &str,
-) -> Result<(PathBuf, String)> {
-    for member in members {
-        let Some(rel) = member.as_str() else {
-            continue;
-        };
-        let candidate = ws_root.join(rel).join("Cargo.toml");
-        if !candidate.is_file() {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&candidate) else {
-            continue;
-        };
-        let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
-            continue;
-        };
-        let pkg_name = val
-            .get("package")
-            .and_then(|p| p.get("name"))
-            .and_then(toml::Value::as_str);
-        if pkg_name == Some(wanted) {
-            return Ok((candidate, wanted.to_string()));
-        }
-    }
-    bail!("package `{wanted}` not found in workspace members")
-}
-
-fn uses_workspace_inheritance(manifest_raw: &str) -> bool {
-    manifest_raw.contains(".workspace = true")
-        || manifest_raw.contains(".workspace=true")
-        || manifest_raw.contains("workspace = true")
-}
-
-fn has_parent_path_dep(manifest_raw: &str) -> bool {
-    manifest_raw.contains("path = \"..") || manifest_raw.contains("path=\"..")
-}
-
-fn copy_minimal_workspace(crate_src: &Path, dest_root: &Path) -> Result<PathBuf> {
-    let Some(ws_root) = find_enclosing_workspace(crate_src) else {
-        copy_crate_dir(crate_src, dest_root)?;
-        return Ok(dest_root.to_path_buf());
-    };
-    let rel_crate = crate_src
-        .strip_prefix(&ws_root)
-        .context("crate is not inside workspace root")?;
-    let copied_crate = dest_root.join(rel_crate);
-    copy_crate_dir(crate_src, &copied_crate)?;
-    copy_workspace_root_files(&ws_root, dest_root, rel_crate)?;
-    Ok(copied_crate)
-}
-
-fn find_enclosing_workspace(start: &Path) -> Option<PathBuf> {
-    let mut cur = start.parent();
-    while let Some(dir) = cur {
-        let manifest = dir.join("Cargo.toml");
-        if manifest.is_file() {
-            if let Ok(raw) = fs::read_to_string(&manifest) {
-                if raw.contains("[workspace]") {
-                    return Some(dir.to_path_buf());
-                }
-            }
-        }
-        cur = dir.parent();
-    }
-    None
-}
-
-fn copy_workspace_root_files(ws_root: &Path, dest_root: &Path, rel_crate: &Path) -> Result<()> {
-    let ws_toml = fs::read_to_string(ws_root.join("Cargo.toml"))?;
-    let mut parsed: toml::Value = toml::from_str(&ws_toml)?;
-    if let Some(ws) = parsed
-        .get_mut("workspace")
-        .and_then(toml::Value::as_table_mut)
-    {
-        let member = rel_crate.to_string_lossy().replace('\\', "/");
-        ws.insert(
-            "members".to_string(),
-            toml::Value::Array(vec![toml::Value::String(member)]),
-        );
-        ws.remove("default-members");
-        ws.remove("exclude");
-    }
-    fs::write(
-        dest_root.join("Cargo.toml"),
-        toml::to_string_pretty(&parsed)?,
-    )?;
-    for optional in ["Cargo.lock", "rust-toolchain.toml", "rust-toolchain"] {
-        let src = ws_root.join(optional);
-        if src.is_file() {
-            fs::copy(&src, dest_root.join(optional))?;
-        }
-    }
-    Ok(())
-}
-
-fn copy_crate_dir(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src).with_context(|| format!("read_dir {}", src.display()))? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let src_path = entry.path();
-        let dst_path = dst.join(&name);
-
-        if entry.file_type()?.is_dir() {
-            if should_skip_dir(&name_str, &src_path) {
-                continue;
-            }
-            copy_crate_dir(&src_path, &dst_path)?;
-        } else if entry.file_type()?.is_file() {
-            fs::copy(&src_path, &dst_path)?;
-        }
-    }
-    Ok(())
-}
-
-fn should_skip_dir(name: &str, full_path: &Path) -> bool {
-    if SKIP_DIRS.contains(&name) {
-        return true;
-    }
-    if name == "reports"
-        && full_path.parent().and_then(|p| p.file_name()) == Some(".harness-gate".as_ref())
-    {
-        return true;
-    }
-    name == "lean" && full_path.parent().and_then(|p| p.file_name()) == Some("proofs".as_ref())
+    prepare_isolated_workspace(&cfg.manifest, &opts, cargo, &toolchain.env)
 }
 
 pub fn run_hax_extraction(
-    isolated: &IsolatedCrate,
+    isolated: &IsolatedWorkspace,
     cfg: &ResolvedVerifyConfig,
     toolchain: &ResolvedToolchain,
 ) -> Result<HaxExtractOnly> {
@@ -300,14 +113,31 @@ pub fn run_hax_extraction(
         .as_deref()
         .context("`cargo` executable not found")?;
 
-    let mut run_env = toolchain.env.clone();
-    run_env.insert(
-        "CARGO_TARGET_DIR".to_string(),
-        isolated.target_dir.to_string_lossy().into_owned(),
-    );
-    run_env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
+    let run_env = build_hax_run_env(isolated, toolchain);
+    let crate_ns = isolated.crate_ident.clone();
+    let rust_sources_sha256 = isolated.rust_sources_sha256.clone();
 
-    let hax_args = build_hax_args(cfg);
+    let mut dep_bodies: Vec<String> = Vec::new();
+    let mut dep_external_imports: Vec<String> = Vec::new();
+    let mut cross_crate_fqns: BTreeMap<String, String> = BTreeMap::new();
+
+    for dep in &isolated.extract_deps {
+        if let Some(early) = extract_workspace_dep(
+            cargo,
+            dep,
+            cfg,
+            &run_env,
+            &crate_ns,
+            &rust_sources_sha256,
+            &mut dep_bodies,
+            &mut dep_external_imports,
+            &mut cross_crate_fqns,
+        )? {
+            return Ok(early);
+        }
+    }
+
+    let hax_args = build_hax_args_for_workspace(cfg, isolated);
     let extract_output = run_with_timeout(
         cargo,
         &hax_args,
@@ -316,8 +146,6 @@ pub fn run_hax_extraction(
         cfg.hax_timeout_secs,
     )?;
 
-    let rust_sources_sha256 = collect_rust_sources_sha256(&isolated.crate_dir);
-    let crate_ns = isolated.crate_name.replace('-', "_");
     if extract_output.timed_out || extract_output.exit_code != 0 {
         return Ok(HaxExtractOnly {
             extract_output,
@@ -332,7 +160,170 @@ pub fn run_hax_extraction(
         });
     }
 
-    match read_and_clean_extraction(&isolated.crate_dir, &crate_ns, cfg) {
+    assemble_target_and_deps(
+        isolated,
+        cfg,
+        extract_output,
+        crate_ns,
+        rust_sources_sha256,
+        dep_bodies,
+        dep_external_imports,
+        &mut cross_crate_fqns,
+    )
+}
+
+fn build_hax_run_env(
+    isolated: &IsolatedWorkspace,
+    toolchain: &ResolvedToolchain,
+) -> BTreeMap<String, String> {
+    let mut run_env = toolchain.env.clone();
+    run_env.insert(
+        "CARGO_TARGET_DIR".to_string(),
+        isolated.target_dir.to_string_lossy().into_owned(),
+    );
+    run_env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
+    if !isolated.validated_cfgs.is_empty() {
+        run_env.remove("RUSTFLAGS");
+        let mut encoded_parts = Vec::with_capacity(isolated.validated_cfgs.len() * 2);
+        for flag in &isolated.validated_cfgs {
+            encoded_parts.push("--cfg".to_string());
+            encoded_parts.push(flag.clone());
+        }
+        run_env.insert(
+            "CARGO_ENCODED_RUSTFLAGS".to_string(),
+            encoded_parts.join("\x1f"),
+        );
+    }
+    run_env
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_workspace_dep(
+    cargo: &Path,
+    dep: &WorkspacePackageCopy,
+    cfg: &ResolvedVerifyConfig,
+    run_env: &BTreeMap<String, String>,
+    target_crate_ns: &str,
+    rust_sources_sha256: &BTreeMap<String, String>,
+    dep_bodies: &mut Vec<String>,
+    dep_external_imports: &mut Vec<String>,
+    cross_crate_fqns: &mut BTreeMap<String, String>,
+) -> Result<Option<HaxExtractOnly>> {
+    let dep_args = build_dep_hax_args(dep);
+    let dep_out = run_with_timeout(
+        cargo,
+        &dep_args,
+        Some(&dep.isolated_dir),
+        run_env,
+        cfg.hax_timeout_secs,
+    )?;
+    if dep_out.timed_out || dep_out.exit_code != 0 {
+        return Ok(Some(HaxExtractOnly {
+            extract_output: dep_out,
+            crate_namespace: target_crate_ns.to_string(),
+            extracted_lean: None,
+            external_imports: Vec::new(),
+            extracted_decls: Vec::new(),
+            assembly_error: None,
+            external_def_diagnostics: Vec::new(),
+            rust_sources_sha256: rust_sources_sha256.clone(),
+            native_clamp_audit: None,
+        }));
+    }
+    match read_and_clean_crate_extraction(
+        &dep.isolated_dir,
+        &dep.crate_ident,
+        &dep.rel_dir,
+        cfg.runtime.profile,
+        cfg.keep_trait_impls,
+        &[],
+    ) {
+        Ok((assembled, external_diags)) => {
+            if !external_diags.is_empty() {
+                let msg = format!(
+                    "workspace dependency `{}` contains unproved external template declarations: {}",
+                    dep.package_name,
+                    external_diags
+                        .iter()
+                        .map(|d| d.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                );
+                return Ok(Some(HaxExtractOnly {
+                    extract_output: dep_out,
+                    crate_namespace: target_crate_ns.to_string(),
+                    extracted_lean: None,
+                    external_imports: Vec::new(),
+                    extracted_decls: Vec::new(),
+                    assembly_error: Some(msg),
+                    external_def_diagnostics: external_diags,
+                    rust_sources_sha256: rust_sources_sha256.clone(),
+                    native_clamp_audit: None,
+                }));
+            }
+            if let Err(err) = record_cross_crate_fqns(
+                &dep.package_name,
+                &assembled.declarations,
+                cross_crate_fqns,
+            ) {
+                return Ok(Some(HaxExtractOnly {
+                    extract_output: dep_out,
+                    crate_namespace: target_crate_ns.to_string(),
+                    extracted_lean: None,
+                    external_imports: Vec::new(),
+                    extracted_decls: Vec::new(),
+                    assembly_error: Some(err.to_string()),
+                    external_def_diagnostics: Vec::new(),
+                    rust_sources_sha256: rust_sources_sha256.clone(),
+                    native_clamp_audit: None,
+                }));
+            }
+            for imp in assembled.external_imports {
+                if !dep_external_imports.contains(&imp) {
+                    dep_external_imports.push(imp);
+                }
+            }
+            if !assembled.body.trim().is_empty() {
+                dep_bodies.push(assembled.body);
+            }
+            Ok(None)
+        }
+        Err(err) => Ok(Some(HaxExtractOnly {
+            extract_output: dep_out,
+            crate_namespace: target_crate_ns.to_string(),
+            extracted_lean: None,
+            external_imports: Vec::new(),
+            extracted_decls: Vec::new(),
+            assembly_error: Some(format!(
+                "failed to assemble workspace dependency `{}`: {err}",
+                dep.package_name
+            )),
+            external_def_diagnostics: Vec::new(),
+            rust_sources_sha256: rust_sources_sha256.clone(),
+            native_clamp_audit: None,
+        })),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_target_and_deps(
+    isolated: &IsolatedWorkspace,
+    cfg: &ResolvedVerifyConfig,
+    extract_output: CommandOutput,
+    crate_ns: String,
+    rust_sources_sha256: BTreeMap<String, String>,
+    mut dep_bodies: Vec<String>,
+    mut external_imports: Vec<String>,
+    cross_crate_fqns: &mut BTreeMap<String, String>,
+) -> Result<HaxExtractOnly> {
+    match read_and_clean_crate_extraction(
+        &isolated.crate_dir,
+        &crate_ns,
+        &isolated.crate_rel_dir,
+        cfg.runtime.profile,
+        cfg.keep_trait_impls,
+        &cfg.extract_defs,
+    ) {
         Ok((assembled, external_diags)) => {
             if !external_diags.is_empty() {
                 let msg = external_diags
@@ -352,6 +343,23 @@ pub fn run_hax_extraction(
                     native_clamp_audit: None,
                 });
             }
+            if let Err(err) = record_cross_crate_fqns(
+                &isolated.crate_name,
+                &assembled.declarations,
+                cross_crate_fqns,
+            ) {
+                return Ok(HaxExtractOnly {
+                    extract_output,
+                    crate_namespace: crate_ns,
+                    extracted_lean: None,
+                    external_imports: Vec::new(),
+                    extracted_decls: Vec::new(),
+                    assembly_error: Some(err.to_string()),
+                    external_def_diagnostics: Vec::new(),
+                    rust_sources_sha256,
+                    native_clamp_audit: None,
+                });
+            }
             let (native_clamp_audit, clamp_err, clamp_diags) =
                 audit_native_clamp_if_enabled(&isolated.crate_dir, &crate_ns, cfg);
             if let Some(msg) = clamp_err {
@@ -367,11 +375,17 @@ pub fn run_hax_extraction(
                     native_clamp_audit,
                 });
             }
+            for imp in assembled.external_imports {
+                if !external_imports.contains(&imp) {
+                    external_imports.push(imp);
+                }
+            }
+            dep_bodies.push(assembled.body);
             Ok(HaxExtractOnly {
                 extract_output,
                 crate_namespace: crate_ns,
-                extracted_lean: Some(assembled.body),
-                external_imports: assembled.external_imports,
+                extracted_lean: Some(dep_bodies.join("\n\n")),
+                external_imports,
                 extracted_decls: assembled.declarations,
                 assembly_error: None,
                 external_def_diagnostics: Vec::new(),
@@ -391,6 +405,22 @@ pub fn run_hax_extraction(
             native_clamp_audit: None,
         }),
     }
+}
+
+fn record_cross_crate_fqns(
+    pkg_name: &str,
+    decls: &[ExtractedLeanDecl],
+    seen: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    for d in decls {
+        if let Some(prev) = seen.insert(d.lean_fqn.clone(), pkg_name.to_string()) {
+            bail!(
+                "ambiguous cross-crate duplicate Lean declaration `{}` defined in `{prev}` and `{pkg_name}`",
+                d.lean_fqn
+            );
+        }
+    }
+    Ok(())
 }
 
 fn audit_native_clamp_if_enabled(
@@ -456,7 +486,10 @@ fn collect_rs_files_rec(root: &Path, cur: &Path, out: &mut BTreeMap<String, Stri
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if path.is_dir() {
-            if SKIP_DIRS.contains(&name_str.as_ref()) || name_str == "proofs" {
+            if matches!(
+                name_str.as_ref(),
+                "target" | ".git" | "node_modules" | "proofs"
+            ) {
                 continue;
             }
             collect_rs_files_rec(root, &path, out);
@@ -588,7 +621,27 @@ pub fn run_extraction_and_lean(
     })
 }
 
+#[cfg(test)]
 fn build_hax_args(cfg: &ResolvedVerifyConfig) -> Vec<String> {
+    build_hax_args_with_extra_features(cfg, true, &[])
+}
+
+fn build_hax_args_for_workspace(
+    cfg: &ResolvedVerifyConfig,
+    isolated: &IsolatedWorkspace,
+) -> Vec<String> {
+    build_hax_args_with_extra_features(
+        cfg,
+        isolated.target_has_default_feature,
+        &isolated.target_resolved_features,
+    )
+}
+
+fn build_hax_args_with_extra_features(
+    cfg: &ResolvedVerifyConfig,
+    has_default_feature: bool,
+    resolved_features: &[String],
+) -> Vec<String> {
     let mut args = vec![
         "--offline".to_string(),
         "hax".to_string(),
@@ -599,13 +652,50 @@ fn build_hax_args(cfg: &ResolvedVerifyConfig) -> Vec<String> {
         args.push(ns.clone());
     }
     args.push("lean".to_string());
-    if let Some(charon) = &cfg.charon_args {
+
+    let extra_feat_charon = format_feature_charon_args(has_default_feature, resolved_features);
+    let combined_charon = match (&cfg.charon_args, extra_feat_charon) {
+        (Some(user), Some(extra)) => Some(format!("{user} {extra}")),
+        (Some(user), None) => Some(user.clone()),
+        (None, Some(extra)) => Some(extra),
+        (None, None) => None,
+    };
+    if let Some(charon) = combined_charon {
         args.push(format!("--charon-args={charon}"));
     }
     if let Some(aeneas) = &cfg.aeneas_args {
         args.push(format!("--aeneas-args={aeneas}"));
     }
     args
+}
+
+fn build_dep_hax_args(dep: &WorkspacePackageCopy) -> Vec<String> {
+    let mut args = vec![
+        "--offline".to_string(),
+        "hax".to_string(),
+        "into".to_string(),
+        "lean".to_string(),
+    ];
+    if let Some(extra) = format_feature_charon_args(dep.has_default_feature, &dep.resolved_features)
+    {
+        args.push(format!("--charon-args={extra}"));
+    }
+    args
+}
+
+fn format_feature_charon_args(
+    has_default_feature: bool,
+    resolved_features: &[String],
+) -> Option<String> {
+    if has_default_feature {
+        return None;
+    }
+    let parts: Vec<String> = resolved_features
+        .iter()
+        .filter(|f| f.as_str() != "default")
+        .map(|f| format!("--rustc-arg='--cfg=feature=\"{f}\"'"))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 const EXTERNAL_RUNTIME_ROOTS: &[&str] = &[
@@ -634,24 +724,27 @@ const AENEAS_PRELUDE_OPEN_LINES: &[&str] = &[
 
 const MODULE_MARKER_PREFIX: &str = "-- [gp-module:";
 
-fn read_and_clean_extraction(
+fn read_and_clean_crate_extraction(
     crate_dir: &Path,
     crate_ns: &str,
-    cfg: &ResolvedVerifyConfig,
+    crate_rel_dir: &str,
+    profile: RuntimeProfile,
+    keep_trait_impls: bool,
+    extract_defs: &[String],
 ) -> Result<(AssembledExtraction, Vec<StructuredDiagnostic>)> {
     let lean_root = crate_dir.join("proofs").join("lean");
-    let derive_sites =
-        if cfg.runtime.profile == RuntimeProfile::MinimalPrelude && !cfg.keep_trait_impls {
-            scan_crate_derive_sites(crate_dir, crate_ns)?
-        } else {
-            Vec::new()
-        };
-    assemble_extraction_from_lean_root_with_derives(
+    let derive_sites = if profile == RuntimeProfile::MinimalPrelude && !keep_trait_impls {
+        scan_crate_derive_sites(crate_dir, crate_ns)?
+    } else {
+        Vec::new()
+    };
+    assemble_extraction_from_lean_root_with_rel(
         &lean_root,
         crate_ns,
-        cfg.runtime.profile,
-        cfg.keep_trait_impls,
-        &cfg.extract_defs,
+        crate_rel_dir,
+        profile,
+        keep_trait_impls,
+        extract_defs,
         &derive_sites,
     )
 }
@@ -667,9 +760,10 @@ pub fn assemble_extraction_from_lean_root(
     keep_trait_impls: bool,
     only_defs: &[String],
 ) -> Result<(AssembledExtraction, Vec<StructuredDiagnostic>)> {
-    assemble_extraction_from_lean_root_with_derives(
+    assemble_extraction_from_lean_root_with_rel(
         lean_root,
         crate_ns,
+        "",
         profile,
         keep_trait_impls,
         only_defs,
@@ -679,7 +773,27 @@ pub fn assemble_extraction_from_lean_root(
 
 pub fn assemble_extraction_from_lean_root_with_derives(
     lean_root: &Path,
+    crate_ns: &str,
+    profile: RuntimeProfile,
+    keep_trait_impls: bool,
+    only_defs: &[String],
+    derive_sites: &[DeriveSite],
+) -> Result<(AssembledExtraction, Vec<StructuredDiagnostic>)> {
+    assemble_extraction_from_lean_root_with_rel(
+        lean_root,
+        crate_ns,
+        "",
+        profile,
+        keep_trait_impls,
+        only_defs,
+        derive_sites,
+    )
+}
+
+pub fn assemble_extraction_from_lean_root_with_rel(
+    lean_root: &Path,
     _crate_ns: &str,
+    crate_rel_dir: &str,
     profile: RuntimeProfile,
     keep_trait_impls: bool,
     only_defs: &[String],
@@ -699,7 +813,10 @@ pub fn assemble_extraction_from_lean_root_with_derives(
         ));
     }
 
-    let raw_modules = discover_and_parse_modules(lean_root, &extraction_dir)?;
+    let mut raw_modules = discover_and_parse_modules(lean_root, &extraction_dir)?;
+    if !crate_rel_dir.is_empty() {
+        normalize_module_source_files(&mut raw_modules, crate_rel_dir);
+    }
     let ordered_names = topo_sort_modules(&raw_modules)?;
     let assembled = render_ordered_modules(
         &ordered_names,
@@ -713,6 +830,26 @@ pub fn assemble_extraction_from_lean_root_with_derives(
         bail!("extracted Lean modules produced zero usable declarations");
     }
     Ok((assembled, Vec::new()))
+}
+
+fn normalize_module_source_files(
+    modules: &mut BTreeMap<String, ParsedLeanModule>,
+    crate_rel_dir: &str,
+) {
+    let prefix = format!("{}/", crate_rel_dir.trim_end_matches('/'));
+    for parsed in modules.values_mut() {
+        for item in &mut parsed.items {
+            if let ModuleItem::Decl {
+                source_file: Some(ref mut sf),
+                ..
+            } = item
+            {
+                if let Some(stripped) = sf.strip_prefix(&prefix) {
+                    *sf = stripped.to_string();
+                }
+            }
+        }
+    }
 }
 
 fn path_metadata_optional(path: &Path) -> Result<Option<fs::Metadata>> {
@@ -3498,6 +3635,10 @@ end demo
             base_dir: PathBuf::from("."),
             manifest: PathBuf::from("Cargo.toml"),
             package: None,
+            features: Vec::new(),
+            no_default_features: false,
+            cfg: Vec::new(),
+            require_lockfile: false,
             include_namespaces: None,
             charon_args: None,
             aeneas_args: None,
@@ -3553,5 +3694,496 @@ end demo
         );
         assert!(!minimal_model.contains("CoreModels.core.cmp.Ord.clamp"));
         assert!(!minimal_model.contains("GateProbesCompat"));
+    }
+
+    fn test_cargo_bin() -> PathBuf {
+        PathBuf::from(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string()))
+    }
+
+    fn test_cargo_env() -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        for key in [
+            "PATH",
+            "HOME",
+            "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
+            "CARGO_HOME",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                env.insert(key.to_string(), val);
+            }
+        }
+        env
+    }
+
+    fn generate_offline_lockfile(ws_root: &Path) {
+        let out = std::process::Command::new(test_cargo_bin())
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(ws_root)
+            .output()
+            .expect("run cargo generate-lockfile --offline");
+        assert!(
+            out.status.success(),
+            "cargo generate-lockfile failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn g3_workspace_closure_resolves_transitive_deps_build_dep_and_prunes_unused() {
+        use crate::workspace::{prepare_isolated_workspace, WorkspaceBuildOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        fs::write(
+            ws.join("Cargo.toml"),
+            r#"[workspace]
+members = ["build_helper", "leaf", "sibling", "consumer", "unused_member"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+leaf = { path = "leaf" }
+sibling = { path = "sibling" }
+build_helper = { path = "build_helper" }
+"#,
+        )
+        .unwrap();
+        for name in [
+            "build_helper",
+            "leaf",
+            "sibling",
+            "consumer",
+            "unused_member",
+        ] {
+            fs::create_dir_all(ws.join(name).join("src")).unwrap();
+        }
+        fs::write(
+            ws.join("build_helper/Cargo.toml"),
+            "[package]\nname = \"build_helper\"\nversion.workspace = true\nedition.workspace = true\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("build_helper/src/lib.rs"),
+            "pub fn emit() { println!(\"cargo::rustc-cfg=from_build\"); }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("leaf/Cargo.toml"),
+            "[package]\nname = \"leaf\"\nversion.workspace = true\nedition.workspace = true\n[features]\ndefault = []\nextra = []\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("leaf/src/lib.rs"),
+            "pub fn bonus() -> u32 { #[cfg(feature = \"extra\")] { 2 } #[cfg(not(feature = \"extra\"))] { 0 } }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("sibling/Cargo.toml"),
+            "[package]\nname = \"sibling\"\nversion.workspace = true\nedition.workspace = true\n[features]\ndefault = []\nbonus = [\"leaf/extra\"]\n[dependencies]\nleaf = { workspace = true }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("sibling/src/lib.rs"),
+            "pub fn is_ready(x: u32, cutoff: u32) -> bool { x + leaf::bonus() >= cutoff }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion.workspace = true\nedition.workspace = true\n[features]\ndefault = [\"orig\"]\norig = []\nenable_bonus = [\"sibling/bonus\"]\n[dependencies]\nsibling = { workspace = true }\n[build-dependencies]\nbuild_helper = { workspace = true }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("consumer/build.rs"),
+            "fn main() { build_helper::emit(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("consumer/src/lib.rs"),
+            "pub fn consumer_ready(x: u32, cutoff: u32) -> bool { sibling::is_ready(x, cutoff) }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("unused_member/Cargo.toml"),
+            "[package]\nname = \"unused_member\"\nversion.workspace = true\nedition.workspace = true\n",
+        )
+        .unwrap();
+        fs::write(ws.join("unused_member/src/lib.rs"), "pub fn dead() {}\n").unwrap();
+
+        generate_offline_lockfile(ws);
+        let expected_lock_sha = sha256_bytes(&fs::read(ws.join("Cargo.lock")).unwrap());
+
+        let feats = vec!["enable_bonus".to_string()];
+        let cfgs = vec!["my_mode".to_string(), "tier=\"pro\"".to_string()];
+        let opts = WorkspaceBuildOptions {
+            package: Some("consumer"),
+            features: &feats,
+            no_default_features: true,
+            cfg: &cfgs,
+            require_lockfile: true,
+        };
+        let iso = prepare_isolated_workspace(
+            &ws.join("Cargo.toml"),
+            &opts,
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .expect("workspace closure resolves");
+
+        assert!(iso.is_workspace);
+        assert_eq!(iso.crate_name, "consumer");
+        assert_eq!(iso.crate_rel_dir, "consumer");
+        assert_eq!(
+            iso.cargo_lock_sha256.as_deref(),
+            Some(expected_lock_sha.as_str())
+        );
+
+        let extract_names: Vec<&str> = iso
+            .extract_deps
+            .iter()
+            .map(|p| p.package_name.as_str())
+            .collect();
+        assert_eq!(extract_names, vec!["leaf", "sibling"]);
+
+        let pkg_names: BTreeSet<&str> = iso
+            .packages
+            .iter()
+            .map(|p| p.package_name.as_str())
+            .collect();
+        assert!(pkg_names.contains("build_helper"));
+        assert!(!pkg_names.contains("unused_member"));
+        assert!(!iso.workspace_root.join("unused_member").exists());
+
+        assert_eq!(
+            iso.resolved_features_by_pkg.get("leaf"),
+            Some(&vec!["default".to_string(), "extra".to_string()])
+        );
+        assert_eq!(
+            iso.resolved_features_by_pkg.get("sibling"),
+            Some(&vec!["bonus".to_string(), "default".to_string()])
+        );
+        assert_eq!(
+            iso.resolved_features_by_pkg.get("consumer"),
+            Some(&vec!["enable_bonus".to_string()])
+        );
+        assert!(!iso.target_has_default_feature);
+        assert_eq!(
+            format_feature_charon_args(
+                iso.target_has_default_feature,
+                &iso.target_resolved_features
+            )
+            .as_deref(),
+            Some("--rustc-arg='--cfg=feature=\"enable_bonus\"'")
+        );
+
+        for expected_key in [
+            "Cargo.toml",
+            "leaf/Cargo.toml",
+            "leaf/src/lib.rs",
+            "sibling/Cargo.toml",
+            "sibling/src/lib.rs",
+            "build_helper/Cargo.toml",
+            "build_helper/src/lib.rs",
+            "consumer/Cargo.toml",
+            "consumer/build.rs",
+            "consumer/src/lib.rs",
+        ] {
+            assert!(
+                iso.rust_sources_sha256.contains_key(expected_key),
+                "closure digests missing {expected_key}; keys={:?}",
+                iso.rust_sources_sha256.keys().collect::<Vec<_>>()
+            );
+        }
+        assert!(!iso
+            .rust_sources_sha256
+            .contains_key("unused_member/src/lib.rs"));
+    }
+
+    #[test]
+    fn g3_workspace_rejects_escape_parent_path_and_symlink_with_zero_outside_reads() {
+        use crate::workspace::{prepare_isolated_workspace, WorkspaceBuildOptions};
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(outside.join("src")).unwrap();
+        fs::write(
+            outside.join("Cargo.toml"),
+            "[package]\nname = \"outside\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            outside.join("src/lib.rs"),
+            "pub fn secret() -> u32 { 99 }\n",
+        )
+        .unwrap();
+        fs::write(outside.join("secret.rs"), "pub fn leak() -> u32 { 7 }\n").unwrap();
+
+        // Make outside/Cargo.toml unreadable (chmod 000) to prove zero out-of-workspace reads.
+        #[cfg(unix)]
+        fs::set_permissions(
+            outside.join("Cargo.toml"),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+
+        let opts = WorkspaceBuildOptions {
+            require_lockfile: true,
+            ..Default::default()
+        };
+
+        // 1) Parent path escape (`../outside`) in crate dependencies (even with require_lockfile=true)
+        fs::create_dir_all(ws.join("consumer/src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"consumer\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\noutside = { path = \"../../outside\" }\n",
+        )
+        .unwrap();
+        fs::write(ws.join("consumer/src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        let err = prepare_isolated_workspace(
+            &ws.join("consumer/Cargo.toml"),
+            &opts,
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(err.category, RootCauseCategory::WorkspaceBoundaryEscape);
+
+        // 2) `[patch.crates-io]` escape in workspace root
+        fs::write(
+            ws.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"consumer\"]\nresolver = \"2\"\n[patch.crates-io]\nfoo = { path = \"../outside\" }\n",
+        )
+        .unwrap();
+        let err_patch = prepare_isolated_workspace(
+            &ws.join("consumer/Cargo.toml"),
+            &opts,
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_patch.category,
+            RootCauseCategory::WorkspaceBoundaryEscape
+        );
+
+        // 3) Symlink inside crate src/ pointing outside workspace
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"consumer\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            symlink(outside.join("secret.rs"), ws.join("consumer/src/leak.rs")).unwrap();
+            let err_sym = prepare_isolated_workspace(
+                &ws.join("consumer/Cargo.toml"),
+                &opts,
+                &test_cargo_bin(),
+                &test_cargo_env(),
+            )
+            .unwrap_err();
+            assert_eq!(err_sym.category, RootCauseCategory::WorkspaceBoundaryEscape);
+            fs::remove_file(ws.join("consumer/src/leak.rs")).unwrap();
+
+            // 4) Symlinked Cargo.lock pointing outside workspace
+            fs::write(outside.join("fake.lock"), "version = 4\n").unwrap();
+            symlink(outside.join("fake.lock"), ws.join("Cargo.lock")).unwrap();
+            let err_lock_sym = prepare_isolated_workspace(
+                &ws.join("consumer/Cargo.toml"),
+                &opts,
+                &test_cargo_bin(),
+                &test_cargo_env(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err_lock_sym.category,
+                RootCauseCategory::WorkspaceBoundaryEscape
+            );
+            fs::remove_file(ws.join("Cargo.lock")).unwrap();
+
+            fs::set_permissions(
+                outside.join("Cargo.toml"),
+                fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn g3_workspace_rejects_missing_dep_lock_mismatch_and_unsupported_dep_or_flags() {
+        use crate::workspace::{prepare_isolated_workspace, WorkspaceBuildOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join("consumer/src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"consumer\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("consumer/src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+
+        // 1) Missing sibling path dependency
+        fs::write(
+            ws.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nghost = { path = \"../ghost\" }\n",
+        )
+        .unwrap();
+        let err_missing = prepare_isolated_workspace(
+            &ws.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_missing.category,
+            RootCauseCategory::MissingWorkspaceDependency
+        );
+
+        // 2) Unsupported git dependency
+        fs::write(
+            ws.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nremote = { git = \"https://example.invalid/repo.git\" }\n",
+        )
+        .unwrap();
+        let err_git = prepare_isolated_workspace(
+            &ws.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(err_git.category, RootCauseCategory::UnsupportedDependency);
+
+        // 3) Offline-unavailable registry dependency
+        fs::write(
+            ws.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nnonexistent_gateprobes_dep_xyz = \"99.99.99\"\n",
+        )
+        .unwrap();
+        let err_reg = prepare_isolated_workspace(
+            &ws.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(err_reg.category, RootCauseCategory::UnsupportedDependency);
+
+        // 4) Missing Cargo.lock when require_lockfile = true
+        fs::write(
+            ws.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let err_req_lock = prepare_isolated_workspace(
+            &ws.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions {
+                require_lockfile: true,
+                ..Default::default()
+            },
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(err_req_lock.category, RootCauseCategory::LockfileError);
+
+        // 5) Lockfile mismatch (Cargo.lock has version 0.1.0, Cargo.toml bumped to 0.2.0)
+        generate_offline_lockfile(&ws);
+        fs::write(
+            ws.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let err_lock_mismatch = prepare_isolated_workspace(
+            &ws.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(err_lock_mismatch.category, RootCauseCategory::LockfileError);
+
+        // 6) Unknown feature rejected cleanly
+        fs::write(
+            ws.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let bad_feats = vec!["nonexistent_feature".to_string()];
+        let err_feat = prepare_isolated_workspace(
+            &ws.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions {
+                features: &bad_feats,
+                ..Default::default()
+            },
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_feat.category,
+            RootCauseCategory::UnsupportedFeatureOrCfg
+        );
+
+        // 7) Forbidden/invalid cfg flags rejected before touching Cargo
+        for bad_cfg in ["test", "hax", "--evil", "feature=\"x\"", "tier=unquoted"] {
+            let cfgs = vec![bad_cfg.to_string()];
+            let err_cfg = prepare_isolated_workspace(
+                &ws.join("consumer/Cargo.toml"),
+                &WorkspaceBuildOptions {
+                    cfg: &cfgs,
+                    ..Default::default()
+                },
+                &test_cargo_bin(),
+                &test_cargo_env(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err_cfg.category,
+                RootCauseCategory::UnsupportedFeatureOrCfg,
+                "cfg `{bad_cfg}` should fail closed"
+            );
+        }
+
+        // 8) Lockless zero-dep standalone crate (fq904 compatibility): does NOT write Cargo.lock
+        let solo = dir.path().join("solo");
+        fs::create_dir_all(solo.join("src")).unwrap();
+        fs::write(
+            solo.join("Cargo.toml"),
+            "[package]\nname = \"solo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(solo.join("src/lib.rs"), "pub fn id(x: u32) -> u32 { x }\n").unwrap();
+        let solo_iso = prepare_isolated_workspace(
+            &solo.join("Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .expect("lockless zero-dep standalone crate must succeed");
+        assert!(
+            !solo.join("Cargo.lock").exists(),
+            "source dir must remain untouched"
+        );
+        assert!(solo_iso.cargo_lock_sha256.is_none());
+        assert!(!solo_iso.is_workspace);
     }
 }

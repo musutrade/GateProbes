@@ -7,12 +7,13 @@ use crate::comparator::{
 };
 use crate::config::{resolve_verify_config, ResolvedVerifyConfig};
 use crate::contract::{
-    verify_against_baseline_with_profile, BaselineAudit, ResolvedContract, STARTER_THEOREM_NAME,
+    verify_against_baseline_with_build, BaselineAudit, EffectiveBuildFlags, ResolvedContract,
+    STARTER_THEOREM_NAME,
 };
 use crate::coverage::{
-    build_lean_const_map, evaluate_obligation_coverage, parse_charon_llbc_with_context,
-    scan_rust_crate_full, CoverageEvalInput, CoverageReport, NativeClampAuditReport,
-    PendingObligation,
+    build_lean_const_map, evaluate_obligation_coverage, parse_charon_llbc_with_workspace_context,
+    scan_rust_crate_full_with_cfg, ActiveCfgFilter, CoverageEvalInput, CoverageReport,
+    NativeClampAuditReport, PendingObligation,
 };
 use crate::diagnostics::{
     classify_extract_diagnostics, classify_lean_diagnostics, detect_forbidden_lean_constructs,
@@ -20,8 +21,8 @@ use crate::diagnostics::{
     StageBreakdown, StageOutcome, StructuredDiagnostic,
 };
 use crate::extract::{
-    prepare_isolated_crate, run_extraction_and_lean, run_hax_extraction, ExtractedLeanDecl,
-    ExtractionResult,
+    prepare_isolated_crate_for_config, run_extraction_and_lean, run_hax_extraction,
+    ExtractedLeanDecl, ExtractionResult,
 };
 use crate::process::tail_chars;
 use crate::runtime::{
@@ -31,6 +32,7 @@ use crate::runtime::{
 use crate::toolchain::{
     discover_toolchain, run_doctor_with_inspection, DoctorReport, ResolvedToolchain,
 };
+use crate::workspace::{IsolatedWorkspace, WorkspacePrepError};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -86,6 +88,14 @@ pub struct InputDigests {
     pub rust_sources_sha256: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rust_sources_closure_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cargo_lock_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_members_closure: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resolved_features: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_cfg: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extracted_lean_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -241,6 +251,10 @@ fn build_initial_inputs(
         specs_sha256: specs_sha,
         rust_sources_sha256: BTreeMap::new(),
         rust_sources_closure_sha256: None,
+        cargo_lock_sha256: None,
+        workspace_members_closure: Vec::new(),
+        resolved_features: BTreeMap::new(),
+        active_cfg: Vec::new(),
         extracted_lean_sha256: None,
         model_lean_sha256: None,
         contract_sha256: cfg.contract.as_ref().map(|c| c.contract_sha256.clone()),
@@ -265,10 +279,17 @@ fn build_initial_inputs(
 
 fn evaluate_baseline_policy(cfg: &ResolvedVerifyConfig) -> Option<BaselineAudit> {
     if let Some(ref baseline) = cfg.baseline_contract {
-        let mut audit = verify_against_baseline_with_profile(
+        let eff_build = EffectiveBuildFlags {
+            features: &cfg.features,
+            no_default_features: cfg.no_default_features,
+            cfg: &cfg.cfg,
+            require_lockfile: cfg.require_lockfile,
+        };
+        let mut audit = verify_against_baseline_with_build(
             baseline,
             cfg.mode,
             cfg.runtime.profile,
+            &eff_build,
             cfg.contract.as_ref(),
         );
         if let Some(ref cfg_err) = cfg.candidate_config_error {
@@ -307,9 +328,20 @@ fn run_strict_or_critical(
     prelude_text: &str,
     spec_texts: &[String],
 ) -> Result<VerifyReport> {
-    let isolated = prepare_isolated_crate(&ctx.cfg.manifest, ctx.cfg.package.as_deref())?;
+    let isolated = match prepare_isolated_crate_for_config(ctx.cfg, ctx.toolchain) {
+        Ok(iso) => iso,
+        Err(ws_err) => {
+            return Ok(build_workspace_prep_failure_report(
+                ctx,
+                ws_err,
+                contract.theorems.len(),
+                contract.coverage.enabled,
+            ));
+        }
+    };
+    attach_workspace_inputs(&mut ctx.inputs, &isolated);
     let crate_name = isolated.crate_name.clone();
-    let crate_ns = crate_name.replace('-', "_");
+    let crate_ns = isolated.crate_ident.clone();
 
     if let Some(starter_err) = check_starter_forbidden(spec_texts) {
         let diag = simple_diag(
@@ -375,9 +407,15 @@ fn run_strict_or_critical(
     })?;
     ctx.inputs.model_lean_sha256 = Some(cmp.report.model_lean_sha256.clone());
 
+    let cfg_filter = ActiveCfgFilter::from_resolved(
+        &isolated.target_resolved_features,
+        &isolated.validated_cfgs,
+    );
     let coverage = run_coverage_phase(
         &isolated.crate_dir,
         &crate_ns,
+        &isolated.crate_rel_dir,
+        &cfg_filter,
         contract,
         ctx.cfg.baseline_contract.as_ref(),
         &extracted.extracted_decls,
@@ -735,9 +773,12 @@ fn check_starter_forbidden(spec_texts: &[String]) -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_coverage_phase(
     isolated_crate_dir: &Path,
     crate_ns: &str,
+    crate_rel_dir: &str,
+    cfg_filter: &ActiveCfgFilter,
     contract: &ResolvedContract,
     baseline_contract: Option<&ResolvedContract>,
     extracted_decls: &[ExtractedLeanDecl],
@@ -747,15 +788,21 @@ fn run_coverage_phase(
     if !contract.coverage.enabled {
         return None;
     }
-    let syn_scan = match scan_rust_crate_full(isolated_crate_dir, crate_ns, &contract.coverage) {
+    let syn_scan = match scan_rust_crate_full_with_cfg(
+        isolated_crate_dir,
+        crate_ns,
+        &contract.coverage,
+        cfg_filter,
+    ) {
         Ok(scan) => scan,
         Err(err) => {
             return Some(failed_coverage_report(format!("syn scan failed: {err}")));
         }
     };
-    let llbc = match parse_charon_llbc_with_context(
+    let llbc = match parse_charon_llbc_with_workspace_context(
         isolated_crate_dir,
         crate_ns,
+        crate_rel_dir,
         &syn_scan.all_fns,
         &syn_scan.derive_sites,
     ) {
@@ -827,7 +874,18 @@ fn run_lightweight(
             diag_text,
         ));
     }
-    let isolated = prepare_isolated_crate(&ctx.cfg.manifest, ctx.cfg.package.as_deref())?;
+    let isolated = match prepare_isolated_crate_for_config(ctx.cfg, ctx.toolchain) {
+        Ok(iso) => iso,
+        Err(ws_err) => {
+            return Ok(build_workspace_prep_failure_report(
+                ctx,
+                ws_err,
+                required_theorems.len(),
+                false,
+            ));
+        }
+    };
+    attach_workspace_inputs(&mut ctx.inputs, &isolated);
     let crate_name = isolated.crate_name.clone();
     let result = run_extraction_and_lean(
         &isolated,
@@ -1135,6 +1193,82 @@ fn load_text_files(
     Ok((texts, digests))
 }
 
+fn attach_workspace_inputs(inputs: &mut InputDigests, isolated: &IsolatedWorkspace) {
+    inputs.cargo_lock_sha256 = isolated.cargo_lock_sha256.clone();
+    if isolated.is_workspace || isolated.packages.len() > 1 {
+        let mut members: Vec<String> = isolated
+            .packages
+            .iter()
+            .map(|p| {
+                if p.rel_dir.is_empty() {
+                    p.package_name.clone()
+                } else {
+                    format!("{} ({})", p.package_name, p.rel_dir)
+                }
+            })
+            .collect();
+        members.sort();
+        inputs.workspace_members_closure = members;
+    }
+    let has_any_feat = isolated
+        .resolved_features_by_pkg
+        .values()
+        .any(|v| !v.is_empty());
+    if has_any_feat || isolated.is_workspace || isolated.packages.len() > 1 {
+        inputs.resolved_features = isolated.resolved_features_by_pkg.clone();
+    }
+    inputs.active_cfg = isolated.validated_cfgs.clone();
+}
+
+fn build_workspace_prep_failure_report(
+    ctx: VerifyContext<'_>,
+    ws_err: WorkspacePrepError,
+    required_count: usize,
+    needs_coverage: bool,
+) -> VerifyReport {
+    let needs_lean_kernel = ctx.cfg.mode.is_strict_or_higher();
+    let needs_nanoda = ctx.cfg.mode == VerificationMode::Critical;
+    let mut stages = StageBreakdown::not_run_all(needs_lean_kernel, needs_nanoda, needs_coverage);
+    stages.extract = StageOutcome::failed(ws_err.exit_code, 1, 0, 1, Some(ws_err.message.clone()));
+    let span = ws_err.path.as_ref().map(|p| SourceSpan {
+        file: p.clone(),
+        line: None,
+        col: None,
+        end_line: None,
+        end_col: None,
+    });
+    let diag = StructuredDiagnostic {
+        stage: DiagnosticStage::Extract,
+        category: ws_err.category,
+        message: ws_err.message.clone(),
+        span,
+        exit_code: ws_err.exit_code,
+        symbol: None,
+    };
+    build_report_from_parts(
+        ctx.cfg,
+        ctx.cfg.package.as_deref().unwrap_or("unknown").to_string(),
+        false,
+        ctx.inputs,
+        stages,
+        Vec::new(),
+        Vec::new(),
+        vec![ws_err.message],
+        vec![diag],
+        ws_err.exit_code,
+        None,
+        tail_chars(&ws_err.raw_diagnostics, DIAGNOSTICS_TAIL_BYTES),
+        ctx.doctor,
+        ctx.runtime_inspection.report,
+        ctx.baseline_audit,
+        None,
+        None,
+        None,
+        Vec::new(),
+        required_count,
+    )
+}
+
 fn attach_rust_sources_digest(inputs: &mut InputDigests, map: BTreeMap<String, String>) {
     if !map.is_empty() {
         let mut hasher = Sha256::new();
@@ -1173,6 +1307,10 @@ fn safe_input_digests(
         specs_sha256: BTreeMap::new(),
         rust_sources_sha256: BTreeMap::new(),
         rust_sources_closure_sha256: None,
+        cargo_lock_sha256: None,
+        workspace_members_closure: Vec::new(),
+        resolved_features: BTreeMap::new(),
+        active_cfg: Vec::new(),
         extracted_lean_sha256: None,
         model_lean_sha256: None,
         contract_sha256: cfg.contract.as_ref().map(|c| c.contract_sha256.clone()),

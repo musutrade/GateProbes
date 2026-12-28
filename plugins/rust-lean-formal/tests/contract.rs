@@ -614,8 +614,11 @@ theorems = ["ready_matches_spec"]
         .expect("run comment/binder spoof check");
     assert!(!out_spoof.status.success());
     let rep_spoof: Value = serde_json::from_slice(&out_spoof.stdout).unwrap();
-    assert_eq!(rep_spoof["passed"], false);
-    assert_eq!(rep_spoof["coverage"]["summary"]["ungrounded_mappings"], 1);
+    assert_eq!(rep_spoof["passed"], false, "rep_spoof={rep_spoof}");
+    assert_eq!(
+        rep_spoof["coverage"]["summary"]["ungrounded_mappings"], 1,
+        "rep_spoof={rep_spoof}"
+    );
     assert!(rep_spoof["pending_obligations"]
         .as_array()
         .unwrap()
@@ -2106,8 +2109,11 @@ theorems = ["eval_b_exact"]
         .expect("run cfg hidden trait impl");
     assert!(!cfg_out.status.success());
     let cfg_rep: Value = serde_json::from_slice(&cfg_out.stdout).unwrap();
-    assert_eq!(cfg_rep["passed"], false);
-    assert_eq!(cfg_rep["summary"]["unextracted_functions"], 1);
+    assert_eq!(cfg_rep["passed"], false, "cfg_rep={cfg_rep}");
+    assert_eq!(
+        cfg_rep["summary"]["unextracted_functions"], 1,
+        "cfg_rep={cfg_rep}"
+    );
 
     // 5. Real business logic (`PolicyB as Evaluator`) moved into an `exclude_paths` file -> REJECT (llbc_only + unmapped)
     let moved_dir = tempdir().unwrap();
@@ -2192,4 +2198,130 @@ fn live_g2_aeneas_core_multimodule_and_traits_dual_kernel() {
         assert_eq!(rep["stages"]["nanoda_kernel"]["status"], "passed");
         assert_eq!(rep["stages"]["unmapped"]["status"], "passed");
     }
+}
+
+#[test]
+fn live_g3_workspace_consumer_sibling_and_security_boundaries() {
+    let Some(tools) = live_tools_dir() else {
+        return;
+    };
+
+    let case =
+        gateprobes_rust_lean::corpus::find_corpus_case("workspace_two_crate_consumer_sibling")
+            .unwrap();
+    let ws_dir = tempdir().unwrap();
+    gateprobes_rust_lean::corpus::materialize_corpus_case(
+        &case,
+        ws_dir.path(),
+        false,
+        gateprobes_rust_lean::runtime::RuntimeProfile::MinimalPrelude,
+        gateprobes_rust_lean::cli::VerificationMode::Critical,
+    )
+    .unwrap();
+    // Generate offline Cargo.lock
+    let lock_out = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(ws_dir.path())
+        .output()
+        .expect("generate lockfile");
+    assert!(lock_out.status.success());
+
+    // 1. Positive dual-kernel critical pass on consumer + sibling workspace
+    let pos_out = Command::new(bin_path())
+        .current_dir(ws_dir.path().join("consumer"))
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--contract",
+            "proofs/formal-contract.toml",
+            "--baseline-contract",
+            "proofs/formal-contract.toml",
+            "--require-baseline",
+        ])
+        .output()
+        .expect("run G3 consumer+sibling positive");
+    assert!(
+        pos_out.status.success(),
+        "G3 consumer+sibling positive failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pos_out.stdout),
+        String::from_utf8_lossy(&pos_out.stderr)
+    );
+    let pos_rep: Value = serde_json::from_slice(&pos_out.stdout).unwrap();
+    assert_eq!(pos_rep["passed"], true);
+    assert_eq!(pos_rep["summary"]["verified_theorems"], 1);
+    assert_eq!(pos_rep["stages"]["lean_kernel"]["status"], "passed");
+    assert_eq!(pos_rep["stages"]["nanoda_kernel"]["status"], "passed");
+    assert_eq!(pos_rep["stages"]["unmapped"]["status"], "passed");
+    assert!(pos_rep["inputs"]["cargo_lock_sha256"].is_string());
+    assert!(pos_rep["inputs"]["rust_sources_sha256"]["sibling/src/lib.rs"].is_string());
+    assert!(pos_rep["inputs"]["rust_sources_sha256"]["consumer/src/lib.rs"].is_string());
+
+    // 2. Sibling logic mutation -> REJECT (verified_theorems = 0)
+    let mut_dir = tempdir().unwrap();
+    gateprobes_rust_lean::corpus::materialize_corpus_case(
+        &case,
+        mut_dir.path(),
+        true,
+        gateprobes_rust_lean::runtime::RuntimeProfile::MinimalPrelude,
+        gateprobes_rust_lean::cli::VerificationMode::Critical,
+    )
+    .unwrap();
+    let _ = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(mut_dir.path())
+        .output()
+        .unwrap();
+    let mut_out = Command::new(bin_path())
+        .current_dir(mut_dir.path().join("consumer"))
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--contract",
+            "proofs/formal-contract.toml",
+        ])
+        .output()
+        .expect("run G3 sibling mutated");
+    assert_eq!(mut_out.status.code(), Some(1));
+    let mut_rep: Value = serde_json::from_slice(&mut_out.stdout).unwrap();
+    assert_eq!(mut_rep["passed"], false);
+    assert_eq!(mut_rep["summary"]["verified_theorems"], 0);
+
+    // 3. Parent-path escape (`../../outside`) -> Fail-Closed exit=1 with workspace_boundary_escape
+    let esc_dir = tempdir().unwrap();
+    let esc_ws = esc_dir.path().join("ws");
+    gateprobes_rust_lean::corpus::materialize_corpus_case(
+        &case,
+        &esc_ws,
+        false,
+        gateprobes_rust_lean::runtime::RuntimeProfile::MinimalPrelude,
+        gateprobes_rust_lean::cli::VerificationMode::Critical,
+    )
+    .unwrap();
+    fs::write(
+        esc_ws.join("consumer/Cargo.toml"),
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\noutside = { path = \"../../outside\" }\n",
+    )
+    .unwrap();
+    let esc_out = Command::new(bin_path())
+        .current_dir(esc_ws.join("consumer"))
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--contract",
+            "proofs/formal-contract.toml",
+        ])
+        .output()
+        .expect("run G3 escape negative");
+    assert_eq!(esc_out.status.code(), Some(1));
+    let esc_rep: Value = serde_json::from_slice(&esc_out.stdout).unwrap();
+    assert_eq!(esc_rep["passed"], false);
+    assert_eq!(esc_rep["summary"]["verified_theorems"], 0);
+    assert_eq!(esc_rep["stages"]["extract"]["status"], "failed");
+    assert_eq!(
+        esc_rep["structured_diagnostics"][0]["category"],
+        "workspace_boundary_escape"
+    );
 }

@@ -140,6 +140,22 @@ pub struct VerifyArgs {
     #[arg(long, alias = "crate")]
     pub package: Option<String>,
 
+    /// Cargo feature(s) to activate for target crate extraction (comma-separated or repeatable).
+    #[arg(long = "features", alias = "feature", value_delimiter = ',')]
+    pub features: Vec<String>,
+
+    /// Do not activate the target crate's `default` feature during extraction.
+    #[arg(long)]
+    pub no_default_features: bool,
+
+    /// Explicit Rust `--cfg` flag(s) to pass during extraction (e.g. `my_mode` or `tier="pro"`).
+    #[arg(long = "cfg")]
+    pub cfgs: Vec<String>,
+
+    /// Fail closed if `Cargo.lock` is missing (otherwise enforced automatically whenever present).
+    #[arg(long)]
+    pub require_lockfile: bool,
+
     /// Optional namespace filter passed to `cargo hax into -i <expr> lean`.
     #[arg(short = 'i', long)]
     pub include_namespaces: Option<String>,

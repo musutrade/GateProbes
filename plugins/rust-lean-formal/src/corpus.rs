@@ -86,7 +86,9 @@ pub fn materialize_corpus_case_with_pins(
     pins: &CorpusRuntimePins<'_>,
 ) -> Result<()> {
     if let Some((sib_name, sib_src)) = case.extra_sibling_crate {
-        return materialize_two_crate_workspace(case, dir, sib_name, sib_src, profile, mode, pins);
+        return materialize_two_crate_workspace(
+            case, dir, sib_name, sib_src, mutated, profile, mode, pins,
+        );
     }
     fs::create_dir_all(dir.join("src"))?;
     fs::create_dir_all(dir.join("proofs"))?;
@@ -128,11 +130,13 @@ pub fn materialize_corpus_case_with_pins(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialize_two_crate_workspace(
     case: &CorpusCase,
     dir: &Path,
     sib_name: &str,
     sib_src: &str,
+    mutated: bool,
     profile: RuntimeProfile,
     mode: VerificationMode,
     pins: &CorpusRuntimePins<'_>,
@@ -148,7 +152,15 @@ fn materialize_two_crate_workspace(
         dir.join(format!("{sib_name}/Cargo.toml")),
         format!("[package]\nname = \"{sib_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
     )?;
-    fs::write(dir.join(format!("{sib_name}/src/lib.rs")), sib_src)?;
+    let effective_sib = if mutated {
+        case.extra_negative_files
+            .first()
+            .map(|(_, s)| *s)
+            .unwrap_or(sib_src)
+    } else {
+        sib_src
+    };
+    fs::write(dir.join(format!("{sib_name}/src/lib.rs")), effective_sib)?;
     fs::write(
         dir.join("consumer/Cargo.toml"),
         format!(
@@ -156,7 +168,12 @@ fn materialize_two_crate_workspace(
             case.crate_name
         ),
     )?;
-    fs::write(dir.join("consumer/src/lib.rs"), case.rust_positive)?;
+    let effective_consumer = if mutated && case.extra_negative_files.is_empty() {
+        case.rust_negative.unwrap_or(case.rust_positive)
+    } else {
+        case.rust_positive
+    };
+    fs::write(dir.join("consumer/src/lib.rs"), effective_consumer)?;
     fs::write(
         dir.join("consumer/proofs/Spec.lean"),
         case.spec_lean
@@ -1398,24 +1415,56 @@ fn case_two_crate_workspace() -> CorpusCase {
         crate_name: "consumer",
         group: "workspace_path_dep",
         description:
-            "Two-package workspace consumer + sibling path dependency (G3 diagnostic case)",
+            "Two-package workspace consumer + sibling path dependency (G3 end-to-end verification)",
         target_profile: RuntimeProfile::MinimalPrelude,
-        expected_minimal_category: Some(RootCauseCategory::CharonExtractError),
+        expected_minimal_category: None,
         rust_positive: "\
 pub fn consumer_ready(x: u32, cutoff: u32) -> bool {
     sibling::is_ready(x, cutoff)
 }
 ",
-        rust_negative: None,
+        rust_negative: Some(
+            "\
+pub fn consumer_ready(x: u32, cutoff: u32) -> bool {
+    !sibling::is_ready(x, cutoff)
+}
+",
+        ),
         extra_source_files: &[],
-        extra_negative_files: &[],
+        extra_negative_files: &[(
+            "sibling/src/lib.rs",
+            "pub fn is_ready(x: u32, cutoff: u32) -> bool { x > cutoff }\n",
+        )],
         extra_sibling_crate: Some((
             "sibling",
             "pub fn is_ready(x: u32, cutoff: u32) -> bool { x >= cutoff }\n",
         )),
-        contract_theorems_toml: None,
-        contract_obligations_toml: None,
-        spec_lean: None,
+        contract_theorems_toml: Some(
+            "\
+[[theorems]]
+name = \"consumer_exact\"
+open_namespaces = [\"consumer\", \"sibling\"]
+statement = \"theorem consumer_exact (x cutoff : UInt32) : consumer.consumer_ready x cutoff = ok (decide (x >= cutoff))\"
+",
+        ),
+        contract_obligations_toml: Some(
+            "\
+[[obligations]]
+function = \"consumer::consumer_ready\"
+theorems = [\"consumer_exact\"]
+",
+        ),
+        spec_lean: Some(
+            "\
+open consumer sibling
+
+theorem consumer_exact (x cutoff : UInt32) :
+    consumer.consumer_ready x cutoff = ok (decide (x >= cutoff)) := by
+  simp [consumer.consumer_ready, sibling.is_ready]
+
+#print axioms consumer_exact
+",
+        ),
         required_symbols: &[],
     }
 }

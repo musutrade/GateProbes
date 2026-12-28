@@ -13,7 +13,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const DOCTOR_TIMEOUT_SECS: u64 = 15;
+const DOCTOR_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedToolchain {

@@ -315,10 +315,60 @@ fn parse_impl_doc_trait_and_target(doc: &str) -> Option<(&str, &str)> {
     (!trait_path.is_empty() && !target_ty.is_empty()).then_some((trait_path, target_ty))
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ActiveCfgFilter {
+    pub features_known: bool,
+    pub active_features: BTreeSet<String>,
+    pub configured_cfg_keys: BTreeSet<String>,
+    pub active_bare_cfgs: BTreeSet<String>,
+    pub active_kv_cfgs: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl ActiveCfgFilter {
+    pub fn from_resolved(features: &[String], cfgs: &[String]) -> Self {
+        let mut out = Self {
+            features_known: true,
+            active_features: features.iter().cloned().collect(),
+            configured_cfg_keys: BTreeSet::new(),
+            active_bare_cfgs: BTreeSet::new(),
+            active_kv_cfgs: BTreeMap::new(),
+        };
+        for raw in cfgs {
+            if let Some((k, v)) = raw.split_once('=') {
+                let key = k.trim().to_string();
+                let val = v.trim().trim_matches('"').to_string();
+                out.configured_cfg_keys.insert(key.clone());
+                out.active_kv_cfgs.entry(key).or_default().insert(val);
+            } else {
+                let key = raw.trim().to_string();
+                if !key.is_empty() {
+                    out.configured_cfg_keys.insert(key.clone());
+                    out.active_bare_cfgs.insert(key);
+                }
+            }
+        }
+        out
+    }
+}
+
 pub fn scan_rust_crate_full(
     crate_root: &Path,
     crate_ident: &str,
     coverage_cfg: &CoverageConfig,
+) -> Result<SynCrateScan> {
+    scan_rust_crate_full_with_cfg(
+        crate_root,
+        crate_ident,
+        coverage_cfg,
+        &ActiveCfgFilter::default(),
+    )
+}
+
+pub fn scan_rust_crate_full_with_cfg(
+    crate_root: &Path,
+    crate_ident: &str,
+    coverage_cfg: &CoverageConfig,
+    cfg_filter: &ActiveCfgFilter,
 ) -> Result<SynCrateScan> {
     let entry_files = resolve_crate_entry_files(crate_root)?;
     let mut all_fns = BTreeMap::new();
@@ -330,6 +380,7 @@ pub fn scan_rust_crate_full(
             &entry,
             &mod_prefix,
             &[],
+            cfg_filter,
             &mut all_fns,
             &mut derive_sites,
         )?;
@@ -378,6 +429,7 @@ fn scan_rust_file(
     file_path: &Path,
     mod_prefix: &[String],
     inherited_cfgs: &[String],
+    cfg_filter: &ActiveCfgFilter,
     out: &mut BTreeMap<String, SynFunctionInfo>,
     derive_sites: &mut Vec<DeriveSite>,
 ) -> Result<()> {
@@ -398,6 +450,7 @@ fn scan_rust_file(
         &parsed.items,
         mod_prefix,
         inherited_cfgs,
+        cfg_filter,
         out,
         derive_sites,
     )
@@ -411,19 +464,27 @@ fn scan_items(
     items: &[Item],
     mod_prefix: &[String],
     inherited_cfgs: &[String],
+    cfg_filter: &ActiveCfgFilter,
     out: &mut BTreeMap<String, SynFunctionInfo>,
     derive_sites: &mut Vec<DeriveSite>,
 ) -> Result<()> {
     for item in items {
         match item {
             Item::Fn(func) => {
-                record_free_fn(func, rel_file, mod_prefix, inherited_cfgs, out)?;
+                record_free_fn(func, rel_file, mod_prefix, inherited_cfgs, cfg_filter, out)?;
             }
             Item::Impl(item_impl) => {
-                record_impl_fns(item_impl, rel_file, mod_prefix, inherited_cfgs, out)?;
+                record_impl_fns(
+                    item_impl,
+                    rel_file,
+                    mod_prefix,
+                    inherited_cfgs,
+                    cfg_filter,
+                    out,
+                )?;
             }
             Item::Struct(s) => {
-                if !has_cfg_test(&s.attrs) {
+                if !has_cfg_test(&s.attrs) && !is_excluded_by_active_cfg(&s.attrs, cfg_filter) {
                     collect_derive_sites(
                         &s.attrs,
                         rel_file,
@@ -434,7 +495,7 @@ fn scan_items(
                 }
             }
             Item::Enum(e) => {
-                if !has_cfg_test(&e.attrs) {
+                if !has_cfg_test(&e.attrs) && !is_excluded_by_active_cfg(&e.attrs, cfg_filter) {
                     collect_derive_sites(
                         &e.attrs,
                         rel_file,
@@ -452,6 +513,7 @@ fn scan_items(
                     item_mod,
                     mod_prefix,
                     inherited_cfgs,
+                    cfg_filter,
                     out,
                     derive_sites,
                 )?;
@@ -539,9 +601,10 @@ fn record_free_fn(
     rel_file: &str,
     mod_prefix: &[String],
     inherited_cfgs: &[String],
+    cfg_filter: &ActiveCfgFilter,
     out: &mut BTreeMap<String, SynFunctionInfo>,
 ) -> Result<()> {
-    if has_cfg_test(&func.attrs) {
+    if has_cfg_test(&func.attrs) || is_excluded_by_active_cfg(&func.attrs, cfg_filter) {
         return Ok(());
     }
     let cfgs = merge_cfgs(inherited_cfgs, &func.attrs);
@@ -571,9 +634,10 @@ fn record_impl_fns(
     rel_file: &str,
     mod_prefix: &[String],
     inherited_cfgs: &[String],
+    cfg_filter: &ActiveCfgFilter,
     out: &mut BTreeMap<String, SynFunctionInfo>,
 ) -> Result<()> {
-    if has_cfg_test(&item_impl.attrs) {
+    if has_cfg_test(&item_impl.attrs) || is_excluded_by_active_cfg(&item_impl.attrs, cfg_filter) {
         return Ok(());
     }
     let ty_name = format_syn_type(&item_impl.self_ty);
@@ -588,7 +652,7 @@ fn record_impl_fns(
         let ImplItem::Fn(method) = member else {
             continue;
         };
-        if has_cfg_test(&method.attrs) {
+        if has_cfg_test(&method.attrs) || is_excluded_by_active_cfg(&method.attrs, cfg_filter) {
             continue;
         }
         let cfgs = merge_cfgs(&impl_cfgs, &method.attrs);
@@ -724,10 +788,11 @@ fn scan_mod_item(
     item_mod: &ItemMod,
     mod_prefix: &[String],
     inherited_cfgs: &[String],
+    cfg_filter: &ActiveCfgFilter,
     out: &mut BTreeMap<String, SynFunctionInfo>,
     derive_sites: &mut Vec<DeriveSite>,
 ) -> Result<()> {
-    if has_cfg_test(&item_mod.attrs) {
+    if has_cfg_test(&item_mod.attrs) || is_excluded_by_active_cfg(&item_mod.attrs, cfg_filter) {
         return Ok(());
     }
     let mut next_prefix = mod_prefix.to_vec();
@@ -742,33 +807,55 @@ fn scan_mod_item(
             inline_items,
             &next_prefix,
             &next_cfgs,
+            cfg_filter,
             out,
             derive_sites,
         );
     }
 
-    let child_file =
-        resolve_submodule_file(current_file, &item_mod.ident.to_string(), &item_mod.attrs)?;
+    let child_file = resolve_submodule_file(
+        crate_root,
+        current_file,
+        &item_mod.ident.to_string(),
+        &item_mod.attrs,
+    )?;
     scan_rust_file(
         crate_root,
         &child_file,
         &next_prefix,
         &next_cfgs,
+        cfg_filter,
         out,
         derive_sites,
     )
 }
 
 fn resolve_submodule_file(
+    crate_root: &Path,
     parent_file: &Path,
     mod_name: &str,
     attrs: &[Attribute],
 ) -> Result<PathBuf> {
     let parent_dir = parent_file.parent().unwrap_or_else(|| Path::new("."));
     if let Some(custom_rel) = extract_path_attr(attrs) {
-        let candidate = parent_dir.join(custom_rel);
-        if candidate.is_file() {
-            return Ok(candidate);
+        if Path::new(&custom_rel).is_absolute() {
+            bail!(
+                "module `{mod_name}` declared absolute `#[path = \"{custom_rel}\"]` outside crate root"
+            );
+        }
+        let candidate = parent_dir.join(&custom_rel);
+        let canon_root = fs::canonicalize(crate_root)
+            .with_context(|| format!("canonicalize crate root {}", crate_root.display()))?;
+        if let Ok(canon_cand) = fs::canonicalize(&candidate) {
+            if !canon_cand.starts_with(&canon_root) {
+                bail!(
+                    "module `{mod_name}` declared `#[path = \"{custom_rel}\"]` escaping crate root {}",
+                    canon_root.display()
+                );
+            }
+            if canon_cand.is_file() {
+                return Ok(canon_cand);
+            }
         }
         bail!(
             "module `{mod_name}` declared `#[path = ...]` pointing to missing file {}",
@@ -829,6 +916,106 @@ fn has_cfg_test(attrs: &[Attribute]) -> bool {
             || tokens.contains(",test)")
             || tokens.contains(",test,")
     })
+}
+
+fn is_excluded_by_active_cfg(attrs: &[Attribute], filter: &ActiveCfgFilter) -> bool {
+    if !filter.features_known && filter.configured_cfg_keys.is_empty() {
+        return false;
+    }
+    for attr in attrs {
+        if !attr.path().is_ident("cfg") {
+            continue;
+        }
+        if let Ok(meta) = attr.parse_args::<syn::Meta>() {
+            if eval_cfg_meta(&meta, filter) == Some(false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn eval_cfg_meta(meta: &syn::Meta, filter: &ActiveCfgFilter) -> Option<bool> {
+    match meta {
+        syn::Meta::Path(path) => {
+            let ident = path.get_ident()?.to_string();
+            if filter.configured_cfg_keys.contains(&ident) {
+                Some(filter.active_bare_cfgs.contains(&ident))
+            } else {
+                None
+            }
+        }
+        syn::Meta::NameValue(nv) => eval_cfg_name_value(nv, filter),
+        syn::Meta::List(list) => eval_cfg_list(list, filter),
+    }
+}
+
+fn eval_cfg_name_value(nv: &syn::MetaNameValue, filter: &ActiveCfgFilter) -> Option<bool> {
+    let key = nv.path.get_ident()?.to_string();
+    let syn::Expr::Lit(expr_lit) = &nv.value else {
+        return None;
+    };
+    let syn::Lit::Str(lit) = &expr_lit.lit else {
+        return None;
+    };
+    let val = lit.value();
+    if key == "feature" {
+        return filter
+            .features_known
+            .then(|| filter.active_features.contains(&val));
+    }
+    if filter.configured_cfg_keys.contains(&key) {
+        return Some(
+            filter
+                .active_kv_cfgs
+                .get(&key)
+                .is_some_and(|set| set.contains(&val)),
+        );
+    }
+    None
+}
+
+fn eval_cfg_list(list: &syn::MetaList, filter: &ActiveCfgFilter) -> Option<bool> {
+    let op = list.path.get_ident()?.to_string();
+    let nested = list
+        .parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
+        .ok()?;
+    match op.as_str() {
+        "not" if nested.len() == 1 => eval_cfg_meta(&nested[0], filter).map(|b| !b),
+        "all" => eval_cfg_all(&nested, filter),
+        "any" => eval_cfg_any(&nested, filter),
+        _ => None,
+    }
+}
+
+fn eval_cfg_all(
+    items: &Punctuated<syn::Meta, Token![,]>,
+    filter: &ActiveCfgFilter,
+) -> Option<bool> {
+    let mut all_true = true;
+    for item in items {
+        match eval_cfg_meta(item, filter) {
+            Some(false) => return Some(false),
+            Some(true) => {}
+            None => all_true = false,
+        }
+    }
+    all_true.then_some(true)
+}
+
+fn eval_cfg_any(
+    items: &Punctuated<syn::Meta, Token![,]>,
+    filter: &ActiveCfgFilter,
+) -> Option<bool> {
+    let mut all_false = true;
+    for item in items {
+        match eval_cfg_meta(item, filter) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => all_false = false,
+        }
+    }
+    all_false.then_some(false)
 }
 
 fn merge_cfgs(inherited: &[String], attrs: &[Attribute]) -> Vec<String> {
@@ -932,6 +1119,22 @@ pub fn parse_charon_llbc_with_context(
     all_syn_fns: &BTreeMap<String, SynFunctionInfo>,
     derive_sites: &[DeriveSite],
 ) -> Result<LlbcParseResult> {
+    parse_charon_llbc_with_workspace_context(
+        isolated_crate_dir,
+        crate_ident,
+        "",
+        all_syn_fns,
+        derive_sites,
+    )
+}
+
+pub fn parse_charon_llbc_with_workspace_context(
+    isolated_crate_dir: &Path,
+    crate_ident: &str,
+    crate_rel_dir: &str,
+    all_syn_fns: &BTreeMap<String, SynFunctionInfo>,
+    derive_sites: &[DeriveSite],
+) -> Result<LlbcParseResult> {
     let llbc_path = find_llbc_file(isolated_crate_dir, crate_ident)?;
     let raw = fs::read_to_string(&llbc_path)
         .with_context(|| format!("failed to read Charon LLBC {}", llbc_path.display()))?;
@@ -942,7 +1145,7 @@ pub fn parse_charon_llbc_with_context(
     let translated = parsed
         .get("translated")
         .context("LLBC missing `translated` object")?;
-    let file_table = parse_llbc_file_table(translated)?;
+    let file_table = parse_llbc_file_table_for_crate(translated, crate_rel_dir)?;
     let mut ty_dedup_table = BTreeMap::new();
     collect_llbc_type_dedup_values(translated, &mut ty_dedup_table);
     let type_decls = parse_llbc_type_decls(translated);
@@ -1354,9 +1557,21 @@ fn validate_llbc_envelope(parsed: &Value, crate_ident: &str, llbc_path: &Path) -
 }
 
 fn parse_llbc_file_table(translated: &Value) -> Result<BTreeMap<u64, String>> {
+    parse_llbc_file_table_for_crate(translated, "")
+}
+
+fn parse_llbc_file_table_for_crate(
+    translated: &Value,
+    crate_rel_dir: &str,
+) -> Result<BTreeMap<u64, String>> {
     let mut map = BTreeMap::new();
     let Some(files) = translated.get("files").and_then(Value::as_array) else {
         return Ok(map);
+    };
+    let strip_prefix = if crate_rel_dir.is_empty() {
+        None
+    } else {
+        Some(format!("{}/", crate_rel_dir.trim_end_matches('/')))
     };
     for file in files {
         let Some(id) = file.get("id").and_then(Value::as_u64) else {
@@ -1367,7 +1582,12 @@ fn parse_llbc_file_table(translated: &Value) -> Result<BTreeMap<u64, String>> {
             .and_then(|n| n.get("Local"))
             .and_then(Value::as_str);
         if let Some(rel) = local_name {
-            map.insert(id, rel.replace('\\', "/"));
+            let norm = rel.replace('\\', "/");
+            let final_rel = match &strip_prefix {
+                Some(pfx) => norm.strip_prefix(pfx).unwrap_or(&norm).to_string(),
+                None => norm,
+            };
+            map.insert(id, final_rel);
         }
     }
     Ok(map)
@@ -6701,5 +6921,84 @@ theorems = ["b_ok"]
             "sparse null slots and explicit is_local=false externals must not be falsely rejected: {:?}",
             rep.rejected_calls
         );
+    }
+
+    #[test]
+    fn active_cfg_filter_evaluates_features_and_configured_cfgs_while_preserving_not_hax_detection()
+    {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"cfg_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            r#"
+#[cfg(feature = "bonus")]
+pub fn pick() -> u32 { 2 }
+
+#[cfg(not(feature = "bonus"))]
+pub fn pick() -> u32 { 1 }
+
+#[cfg(my_mode)]
+pub fn mode_only() -> u32 { 7 }
+
+#[cfg(not(my_mode))]
+pub fn mode_only() -> u32 { 0 }
+
+#[cfg(not(hax))]
+pub fn hidden_from_hax() -> u32 { 9 }
+"#,
+        )
+        .unwrap();
+
+        let filter =
+            ActiveCfgFilter::from_resolved(&["bonus".to_string()], &["my_mode".to_string()]);
+        let scan = scan_rust_crate_full_with_cfg(
+            dir.path(),
+            "cfg_demo",
+            &CoverageConfig::default(),
+            &filter,
+        )
+        .unwrap();
+        assert_eq!(scan.all_fns["cfg_demo::pick"].line, 3);
+        assert_eq!(scan.all_fns["cfg_demo::mode_only"].line, 9);
+        // `#[cfg(not(hax))]` MUST remain visible so coverage catches `syn_only_unextracted`!
+        assert!(scan.all_fns.contains_key("cfg_demo::hidden_from_hax"));
+    }
+
+    #[test]
+    fn rejects_escaping_mod_path_attr_and_normalizes_workspace_llbc_file_table() {
+        let dir = tempdir().unwrap();
+        let outside = dir.path().join("outside.rs");
+        fs::write(&outside, "pub fn leak() -> u32 { 1 }\n").unwrap();
+        let crate_dir = dir.path().join("crate_a");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            "#[path = \"../../outside.rs\"]\nmod leak;\n",
+        )
+        .unwrap();
+        let err = scan_rust_crate_full(&crate_dir, "crate_a", &CoverageConfig::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("escaping crate root"), "err={err}");
+
+        let translated = serde_json::json!({
+            "files": [
+                { "id": 0, "name": { "Local": "crates/consumer/src/lib.rs" } },
+                { "id": 1, "name": { "Local": "sibling/src/lib.rs" } }
+            ]
+        });
+        let ft = parse_llbc_file_table_for_crate(&translated, "crates/consumer").unwrap();
+        assert_eq!(ft.get(&0).map(String::as_str), Some("src/lib.rs"));
+        assert_eq!(ft.get(&1).map(String::as_str), Some("sibling/src/lib.rs"));
     }
 }
