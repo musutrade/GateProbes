@@ -1875,3 +1875,303 @@ fn live_aeneas_core_strict_critical_model_equivalence_tool_lock_and_baseline_tam
         .to_ascii_lowercase()
         .contains("offline"));
 }
+
+#[test]
+fn live_g2_business_trait_impl_coverage_negatives_and_derive_separation() {
+    let Some(tools) = live_tools_dir() else {
+        return;
+    };
+
+    // Fast minimal_prelude business trait impl crate covering same-name cross-type/cross-trait
+    // methods + derived helper impls, verifying positive PASS and all coverage negatives end-to-end.
+    let base_rs = r#"#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PolicyA { pub floor: u32 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PolicyB { pub cap: u32 }
+pub trait Evaluator { fn evaluate(&self, x: u32) -> u32; }
+pub trait Scorer { fn evaluate(&self, x: u32) -> u32; }
+impl Evaluator for PolicyA {
+    fn evaluate(&self, x: u32) -> u32 { if x >= self.floor { x } else { self.floor } }
+}
+impl Scorer for PolicyA {
+    fn evaluate(&self, x: u32) -> u32 { if x <= self.floor { x } else { self.floor } }
+}
+impl Evaluator for PolicyB {
+    fn evaluate(&self, x: u32) -> u32 { if x <= self.cap { x } else { self.cap } }
+}
+"#;
+    let base_spec = r#"open g2_min_traits
+
+theorem eval_a_exact (p : g2_min_traits.PolicyA) (x : Std.U32) :
+    g2_min_traits.PolicyA.Insts.G2_min_traitsEvaluator.evaluate p x =
+      ok (if p.floor ≤ x then x else p.floor) := by
+  unfold g2_min_traits.PolicyA.Insts.G2_min_traitsEvaluator.evaluate
+  by_cases h : p.floor ≤ x <;> simp [h, ok]
+
+theorem scorer_a_exact (p : g2_min_traits.PolicyA) (x : Std.U32) :
+    g2_min_traits.PolicyA.Insts.G2_min_traitsScorer.evaluate p x =
+      ok (if x ≤ p.floor then x else p.floor) := by
+  unfold g2_min_traits.PolicyA.Insts.G2_min_traitsScorer.evaluate
+  by_cases h : x ≤ p.floor <;> simp [h, ok]
+
+theorem eval_b_exact (p : g2_min_traits.PolicyB) (x : Std.U32) :
+    g2_min_traits.PolicyB.Insts.G2_min_traitsEvaluator.evaluate p x =
+      ok (if x ≤ p.cap then x else p.cap) := by
+  unfold g2_min_traits.PolicyB.Insts.G2_min_traitsEvaluator.evaluate
+  by_cases h : x ≤ p.cap <;> simp [h, ok]
+
+#print axioms eval_a_exact
+#print axioms scorer_a_exact
+#print axioms eval_b_exact
+"#;
+    let prelude = "import Std\nabbrev Std.U32 := UInt32\nabbrev RustM := Except Unit\ndef ok {α : Type} (x : α) : RustM α := .ok x\n";
+    let base_contract = r#"version = 1
+mode = "critical"
+
+[crate]
+manifest = "Cargo.toml"
+
+[lean]
+prelude = "proofs/Prelude.lean"
+specs = ["proofs/Spec.lean"]
+
+[axioms]
+allowed = ["propext", "Classical.choice", "Quot.sound"]
+
+[coverage]
+enabled = true
+visibility = "all"
+
+[[theorems]]
+name = "eval_a_exact"
+open_namespaces = ["g2_min_traits"]
+statement = """
+theorem eval_a_exact (p : g2_min_traits.PolicyA) (x : Std.U32) :
+    g2_min_traits.PolicyA.Insts.G2_min_traitsEvaluator.evaluate p x =
+      ok (if p.floor ≤ x then x else p.floor)
+"""
+
+[[theorems]]
+name = "scorer_a_exact"
+open_namespaces = ["g2_min_traits"]
+statement = """
+theorem scorer_a_exact (p : g2_min_traits.PolicyA) (x : Std.U32) :
+    g2_min_traits.PolicyA.Insts.G2_min_traitsScorer.evaluate p x =
+      ok (if x ≤ p.floor then x else p.floor)
+"""
+
+[[theorems]]
+name = "eval_b_exact"
+open_namespaces = ["g2_min_traits"]
+statement = """
+theorem eval_b_exact (p : g2_min_traits.PolicyB) (x : Std.U32) :
+    g2_min_traits.PolicyB.Insts.G2_min_traitsEvaluator.evaluate p x =
+      ok (if x ≤ p.cap then x else p.cap)
+"""
+
+[[obligations]]
+function = "g2_min_traits::<PolicyA as Evaluator>::evaluate"
+theorems = ["eval_a_exact"]
+
+[[obligations]]
+function = "g2_min_traits::<PolicyA as Scorer>::evaluate"
+theorems = ["scorer_a_exact"]
+
+[[obligations]]
+function = "g2_min_traits::<PolicyB as Evaluator>::evaluate"
+theorems = ["eval_b_exact"]
+"#;
+
+    let setup = |dir: &Path, rs: &str, contract: &str| {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("proofs")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"g2_min_traits\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), rs).unwrap();
+        fs::write(dir.join("proofs/Prelude.lean"), prelude).unwrap();
+        fs::write(dir.join("proofs/Spec.lean"), base_spec).unwrap();
+        fs::write(dir.join("proofs/formal-contract.toml"), contract).unwrap();
+    };
+
+    // 1. Positive PASS: all 3 business trait impls verified by dual kernels; derives skipped cleanly
+    let pos_dir = tempdir().unwrap();
+    setup(pos_dir.path(), base_rs, base_contract);
+    let pos_out = Command::new(bin_path())
+        .current_dir(pos_dir.path())
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--contract",
+            "proofs/formal-contract.toml",
+        ])
+        .output()
+        .expect("run trait positive");
+    assert!(
+        pos_out.status.success(),
+        "trait positive failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pos_out.stdout),
+        String::from_utf8_lossy(&pos_out.stderr)
+    );
+    let pos_rep: Value = serde_json::from_slice(&pos_out.stdout).unwrap();
+    assert_eq!(pos_rep["passed"], true);
+    assert_eq!(pos_rep["summary"]["verified_theorems"], 3);
+    assert!(
+        pos_rep["coverage"]["summary"]["skipped_derived_helper_impls"]
+            .as_u64()
+            .unwrap()
+            >= 4
+    );
+
+    // 2. Missing trait impl obligation -> REJECT (unmapped_functions = 1)
+    let miss_dir = tempdir().unwrap();
+    let miss_contract = base_contract.replace(
+        "[[obligations]]\nfunction = \"g2_min_traits::<PolicyB as Evaluator>::evaluate\"\ntheorems = [\"eval_b_exact\"]\n",
+        "",
+    );
+    setup(miss_dir.path(), base_rs, &miss_contract);
+    let miss_out = Command::new(bin_path())
+        .current_dir(miss_dir.path())
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--contract",
+            "proofs/formal-contract.toml",
+        ])
+        .output()
+        .expect("run missing trait impl");
+    assert!(!miss_out.status.success());
+    let miss_rep: Value = serde_json::from_slice(&miss_out.stdout).unwrap();
+    assert_eq!(miss_rep["passed"], false);
+    assert_eq!(miss_rep["summary"]["verified_theorems"], 0);
+    assert_eq!(miss_rep["summary"]["unmapped_functions"], 1);
+
+    // 3. Wrong mapping (Scorer mapped to Evaluator's theorem) -> REJECT (ungrounded_mappings = 1)
+    let wrong_dir = tempdir().unwrap();
+    let wrong_contract = base_contract.replace(
+        "function = \"g2_min_traits::<PolicyA as Scorer>::evaluate\"\ntheorems = [\"scorer_a_exact\"]",
+        "function = \"g2_min_traits::<PolicyA as Scorer>::evaluate\"\ntheorems = [\"eval_a_exact\"]",
+    );
+    setup(wrong_dir.path(), base_rs, &wrong_contract);
+    let wrong_out = Command::new(bin_path())
+        .current_dir(wrong_dir.path())
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--contract",
+            "proofs/formal-contract.toml",
+        ])
+        .output()
+        .expect("run wrong trait mapping");
+    assert!(!wrong_out.status.success());
+    let wrong_rep: Value = serde_json::from_slice(&wrong_out.stdout).unwrap();
+    assert_eq!(wrong_rep["passed"], false);
+    assert_eq!(wrong_rep["summary"]["verified_theorems"], 0);
+    assert_eq!(wrong_rep["summary"]["ungrounded_mappings"], 1);
+    assert_eq!(wrong_rep["summary"]["mapped_unproved_functions"], 0);
+
+    // 4. #[cfg(not(hax))] hidden trait impl -> REJECT (syn_only_unextracted_functions = 1)
+    let cfg_dir = tempdir().unwrap();
+    let cfg_rs = format!(
+        "{base_rs}\n#[cfg(not(hax))]\nimpl Scorer for PolicyB {{ fn evaluate(&self, x: u32) -> u32 {{ x }} }}\n"
+    );
+    setup(cfg_dir.path(), &cfg_rs, base_contract);
+    let cfg_out = Command::new(bin_path())
+        .current_dir(cfg_dir.path())
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--contract",
+            "proofs/formal-contract.toml",
+        ])
+        .output()
+        .expect("run cfg hidden trait impl");
+    assert!(!cfg_out.status.success());
+    let cfg_rep: Value = serde_json::from_slice(&cfg_out.stdout).unwrap();
+    assert_eq!(cfg_rep["passed"], false);
+    assert_eq!(cfg_rep["summary"]["unextracted_functions"], 1);
+
+    // 5. Business logic moved to excluded file -> REJECT (llbc_only + unmapped)
+    let moved_dir = tempdir().unwrap();
+    let moved_rs = format!("pub mod moved;\n{base_rs}");
+    let moved_contract = base_contract.replace(
+        "visibility = \"all\"",
+        "visibility = \"all\"\nexclude_paths = [\"src/moved.rs\"]",
+    );
+    setup(moved_dir.path(), &moved_rs, &moved_contract);
+    fs::write(
+        moved_dir.path().join("src/moved.rs"),
+        "pub fn sneaked(x: u32) -> u32 { x }\n",
+    )
+    .unwrap();
+    let moved_out = Command::new(bin_path())
+        .current_dir(moved_dir.path())
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--contract",
+            "proofs/formal-contract.toml",
+        ])
+        .output()
+        .expect("run moved out of scope");
+    assert!(!moved_out.status.success());
+    let moved_rep: Value = serde_json::from_slice(&moved_out.stdout).unwrap();
+    assert_eq!(moved_rep["passed"], false);
+    assert_eq!(moved_rep["coverage"]["summary"]["llbc_only_functions"], 1);
+    assert_eq!(moved_rep["summary"]["unmapped_functions"], 1);
+}
+
+#[test]
+fn live_g2_aeneas_core_multimodule_and_traits_dual_kernel() {
+    let Some(tools) = live_tools_dir() else {
+        return;
+    };
+    let Some(rt_dir) = live_runtime_bundle_dir() else {
+        return;
+    };
+
+    for (case_id, expected_theorems) in [("module_result_exact", 3), ("trait_result_exact", 4)] {
+        let case = gateprobes_rust_lean::corpus::find_corpus_case(case_id).unwrap();
+        let dir = tempdir().unwrap();
+        gateprobes_rust_lean::corpus::materialize_corpus_case(
+            &case,
+            dir.path(),
+            false,
+            gateprobes_rust_lean::runtime::RuntimeProfile::AeneasCore,
+            gateprobes_rust_lean::cli::VerificationMode::Critical,
+        )
+        .unwrap();
+        let out = Command::new(bin_path())
+            .current_dir(dir.path())
+            .args([
+                "--tools-dir",
+                tools.to_str().unwrap(),
+                "--runtime-bundle",
+                rt_dir.to_str().unwrap(),
+                "verify",
+                "--contract",
+                "proofs/formal-contract.toml",
+            ])
+            .output()
+            .expect("run live g2 aeneas_core case");
+        assert!(
+            out.status.success(),
+            "G2 case {case_id} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(rep["passed"], true);
+        assert_eq!(rep["summary"]["verified_theorems"], expected_theorems);
+        assert_eq!(rep["stages"]["lean_kernel"]["status"], "passed");
+        assert_eq!(rep["stages"]["nanoda_kernel"]["status"], "passed");
+        assert_eq!(rep["stages"]["unmapped"]["status"], "passed");
+    }
+}

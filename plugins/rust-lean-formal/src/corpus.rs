@@ -16,6 +16,8 @@ pub struct CorpusCase {
     pub expected_minimal_category: Option<RootCauseCategory>,
     pub rust_positive: &'static str,
     pub rust_negative: Option<&'static str>,
+    pub extra_source_files: &'static [(&'static str, &'static str)],
+    pub extra_negative_files: &'static [(&'static str, &'static str)],
     pub extra_sibling_crate: Option<(&'static str, &'static str)>,
     pub contract_theorems_toml: Option<&'static str>,
     pub contract_obligations_toml: Option<&'static str>,
@@ -23,9 +25,9 @@ pub struct CorpusCase {
     pub required_symbols: &'static [&'static str],
 }
 
-/// Built-in G0/G1 regression corpus covering scalar, Option, min/max/clamp, RangeInclusive,
-/// checked/saturating arithmetic, closure/slice, two-package workspace, and the original float
-/// comparison control sample (`valid_quote`/`observed_trading` `> 0.`).
+/// Built-in G0/G1/G2 regression corpus covering scalar, Option, min/max/clamp, RangeInclusive,
+/// checked/saturating arithmetic, closure/slice (`embargo_gap` native gap + supported scan),
+/// multi-module assembly, business trait impls, two-package workspace, and float control sample.
 pub fn builtin_corpus() -> Vec<CorpusCase> {
     vec![
         case_scalar_in_mmdd_window(),
@@ -36,6 +38,9 @@ pub fn builtin_corpus() -> Vec<CorpusCase> {
         case_checked_add_exact(),
         case_saturating_sub_exact(),
         case_closure_slice_embargo_gap(),
+        case_embargo_gap_scan_exact(),
+        case_module_result_exact(),
+        case_trait_result_exact(),
         case_two_crate_workspace(),
         case_float_valid_quote_control(),
     ]
@@ -98,6 +103,18 @@ pub fn materialize_corpus_case_with_pins(
         case.rust_positive
     };
     fs::write(dir.join("src/lib.rs"), rust_src)?;
+    let extra_files = if mutated && !case.extra_negative_files.is_empty() {
+        case.extra_negative_files
+    } else {
+        case.extra_source_files
+    };
+    for (rel, content) in extra_files {
+        let dest = dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(dest, content)?;
+    }
 
     let spec = case
         .spec_lean
@@ -222,6 +239,8 @@ pub fn in_mmdd_window(mmdd: u32, start: u32, end: u32) -> bool {
 }
 ",
         ),
+        extra_source_files: &[],
+        extra_negative_files: &[],
         extra_sibling_crate: None,
         contract_theorems_toml: Some(
             r#"[[theorems]]
@@ -285,6 +304,8 @@ pub fn effective_watermark(a: Option<u32>, b: Option<u32>, cutoff: u32) -> Optio
 }
 ",
         ),
+        extra_source_files: &[],
+        extra_negative_files: &[],
         extra_sibling_crate: None,
         contract_theorems_toml: Some(
             r#"[[theorems]]
@@ -398,6 +419,8 @@ pub fn cap_unsigned(a: u32, b: u32, floor: u32) -> u32 {
 }
 ",
         ),
+        extra_source_files: &[],
+        extra_negative_files: &[],
         extra_sibling_crate: None,
         contract_theorems_toml: Some(
             r#"[[theorems]]
@@ -520,6 +543,8 @@ pub fn clamp_i64_ufcs(x: i64, lo: i64, hi: i64) -> i64 {
 }
 ",
         rust_negative: None,
+        extra_source_files: &[],
+        extra_negative_files: &[],
         extra_sibling_crate: None,
         contract_theorems_toml: Some(
             r#"[[theorems]]
@@ -558,6 +583,8 @@ pub fn in_inclusive(v: u64, lo: u64, hi: u64) -> bool {
 }
 ",
         ),
+        extra_source_files: &[],
+        extra_negative_files: &[],
         extra_sibling_crate: None,
         contract_theorems_toml: Some(
             r#"[[theorems]]
@@ -619,6 +646,8 @@ pub fn safe_add(a: u32, b: u32) -> Option<u32> {
 }
 ",
         ),
+        extra_source_files: &[],
+        extra_negative_files: &[],
         extra_sibling_crate: None,
         contract_theorems_toml: Some(
             r#"[[theorems]]
@@ -682,6 +711,8 @@ pub fn safe_sub(a: u32, b: u32) -> u32 {
 }
 ",
         ),
+        extra_source_files: &[],
+        extra_negative_files: &[],
         extra_sibling_crate: None,
         contract_theorems_toml: Some(
             r#"[[theorems]]
@@ -722,7 +753,7 @@ fn case_closure_slice_embargo_gap() -> CorpusCase {
         id: "closure_slice_embargo_gap",
         crate_name: "corpus_embargo",
         group: "closure_slice",
-        description: "Slice partition_point + closure + saturating_sub (G2 diagnostic case)",
+        description: "Native Slice::partition_point + FnMut closure + saturating_sub (Fail-Closed upstream CoreModels v0.3.46 symbol gap)",
         target_profile: RuntimeProfile::AeneasCore,
         expected_minimal_category: Some(RootCauseCategory::MissingRuntimeSymbol),
         rust_positive: "\
@@ -732,13 +763,631 @@ pub fn embargo_gap(dates: &[u32], cutoff: u32, embargo: usize) -> usize {
 }
 ",
         rust_negative: None,
+        extra_source_files: &[],
+        extra_negative_files: &[],
         extra_sibling_crate: None,
-        contract_theorems_toml: None,
-        contract_obligations_toml: None,
-        spec_lean: None,
+        contract_theorems_toml: Some(
+            r#"[[theorems]]
+name = "embargo_gap_native_probe"
+open_namespaces = ["corpus_embargo"]
+statement = "theorem embargo_gap_native_probe (dates : Slice Std.U32) (cutoff : Std.U32) (embargo : Std.Usize) : corpus_embargo.embargo_gap dates cutoff embargo = corpus_embargo.embargo_gap dates cutoff embargo"
+"#,
+        ),
+        contract_obligations_toml: Some(
+            "[[obligations]]\nfunction = \"corpus_embargo::embargo_gap\"\ntheorems = [\"embargo_gap_native_probe\"]\n",
+        ),
+        spec_lean: Some(
+            "open corpus_embargo\ntheorem embargo_gap_native_probe (dates : Slice Std.U32) (cutoff : Std.U32) (embargo : Std.Usize) : corpus_embargo.embargo_gap dates cutoff embargo = corpus_embargo.embargo_gap dates cutoff embargo := rfl\n#print axioms embargo_gap_native_probe\n",
+        ),
+        required_symbols: &["core.num.Usize.saturating_sub"],
+    }
+}
+
+fn case_embargo_gap_scan_exact() -> CorpusCase {
+    CorpusCase {
+        id: "embargo_gap_scan_exact",
+        crate_name: "corpus_embargo_scan",
+        group: "closure_slice_supported",
+        description: "Explicit slice prefix scan loop + saturating_sub covering empty, all-true, all-false, equal-boundary, underflow, and off-by-one negative (distinct from native partition_point gap)",
+        target_profile: RuntimeProfile::AeneasCore,
+        expected_minimal_category: Some(RootCauseCategory::MissingRuntimeSymbol),
+        rust_positive: "\
+pub fn embargo_gap_scan(dates: &[u32], cutoff: u32, embargo: usize) -> usize {
+    let mut idx: usize = 0;
+    while idx < dates.len() {
+        if dates[idx] <= cutoff {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    idx.saturating_sub(embargo)
+}
+",
+        rust_negative: Some(
+            "\
+pub fn embargo_gap_scan(dates: &[u32], cutoff: u32, embargo: usize) -> usize {
+    let mut idx: usize = 0;
+    while idx < dates.len() {
+        if dates[idx] < cutoff {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    idx.saturating_sub(embargo)
+}
+",
+        ),
+        extra_source_files: &[],
+        extra_negative_files: &[],
+        extra_sibling_crate: None,
+        contract_theorems_toml: Some(
+            r#"[[theorems]]
+name = "embargo_gap_scan_exact"
+open_namespaces = ["corpus_embargo_scan"]
+statement = """
+theorem embargo_gap_scan_exact (dates : Slice Std.U32) (cutoff : Std.U32) (embargo : Std.Usize) :
+    ∃ r, corpus_embargo_scan.embargo_gap_scan dates cutoff embargo = ok r ∧
+      r.val = (dates.val.takeWhile (fun d => decide (d.val ≤ cutoff.val))).length - embargo.val
+"""
+"#,
+        ),
+        contract_obligations_toml: Some(
+            "[[obligations]]\nfunction = \"corpus_embargo_scan::embargo_gap_scan\"\ntheorems = [\"embargo_gap_scan_exact\"]\n",
+        ),
+        spec_lean: Some(
+            r#"open corpus_embargo_scan
+
+private def prefixLeCount (l : List Std.U32) (cutoff : Std.U32) : Nat :=
+  match l with
+  | [] => 0
+  | x :: xs => if x.val ≤ cutoff.val then 1 + prefixLeCount xs cutoff else 0
+
+private lemma prefixLeCount_eq_takeWhile_length (l : List Std.U32) (cutoff : Std.U32) :
+    prefixLeCount l cutoff = (l.takeWhile (fun d => decide (d.val ≤ cutoff.val))).length := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+    unfold prefixLeCount
+    by_cases h : x.val ≤ cutoff.val
+    · simp [List.takeWhile, h, ih]; omega
+    · simp [List.takeWhile, h]
+
+private lemma prefixLeCount_drop_eq (l : List Std.U32) (cutoff : Std.U32) (i : Nat) (hi : i < l.length) :
+    prefixLeCount (l.drop i) cutoff =
+      if (l[i]'hi).val ≤ cutoff.val then 1 + prefixLeCount (l.drop (i + 1)) cutoff else 0 := by
+  rw [List.drop_eq_getElem_cons hi]
+  rfl
+
+private lemma usize_add_one_ok (idx : Std.Usize) (h : idx.val + 1 ≤ Usize.max) :
+    ∃ next, idx + 1#usize = ok next ∧ next.val = idx.val + 1 := by
+  have h1 : (1#usize).val = 1 := by decide
+  have hmax : Usize.max < 2 ^ UScalarTy.Usize.numBits := by
+    have hnb := System.Platform.numBits_eq
+    rcases hnb with h | h <;> simp [Usize.max, UScalarTy.numBits, Usize.numBits, h]
+  have hlt : idx.val + 1 < 2 ^ UScalarTy.Usize.numBits := by omega
+  have hcb : UScalar.check_bounds UScalarTy.Usize (idx.val + 1) = true := by
+    unfold UScalar.check_bounds
+    simp only [decide_eq_true_eq]
+    exact hlt
+  refine ⟨UScalar.ofNatCore (idx.val + 1) hlt, ?_, ?_⟩
+  · change UScalar.add idx 1#usize = ok _
+    unfold UScalar.add UScalar.tryMk UScalar.tryMkOpt RustM.ofOption
+    simp only [h1, hcb, ↓reduceDIte]
+  · rfl
+
+private lemma embargo_loop_exact_aux (dates : Slice Std.U32) (cutoff : Std.U32) :
+    ∀ k (idx : Std.Usize), dates.val.length - idx.val = k → idx.val ≤ dates.val.length →
+      ∃ res, embargo_gap_scan_loop dates cutoff idx = ok res ∧
+        res.val = idx.val + prefixLeCount (dates.val.drop idx.val) cutoff := by
+  intro k
+  induction k with
+  | zero =>
+    intro idx hk hle
+    have heq : idx.val = dates.val.length := by omega
+    refine ⟨idx, ?_, ?_⟩
+    · rw [embargo_gap_scan_loop, loop.eq_1]
+      have hbody : embargo_gap_scan_loop.body dates cutoff idx = ok (done idx) := by
+        unfold embargo_gap_scan_loop.body core.slice.Slice.len rust_primitives.slice.slice_length
+        have hnotlt : ¬ idx.val < dates.val.length := by omega
+        simp [hnotlt, bind_ok]
+      rw [hbody]
+      simp [bind_ok]
+    · simp [heq, prefixLeCount]
+  | succ k' ih =>
+    intro idx hk hle
+    have hlt_nat : idx.val < dates.val.length := by omega
+    have hlt_u : idx < dates.len := hlt_nat
+    have hidx_ok : Slice.index_usize dates idx = ok (dates.val[idx.val]'hlt_nat) := by
+      unfold Slice.index_usize
+      have hget : dates[idx]? = some (dates.val[idx.val]'hlt_nat) := by
+        change dates.val[idx.val]? = some (dates.val[idx.val]'hlt_nat)
+        exact List.getElem?_eq_getElem hlt_nat
+      rw [hget]
+    rw [prefixLeCount_drop_eq dates.val cutoff idx.val hlt_nat]
+    by_cases hle_c : (dates.val[idx.val]'hlt_nat).val ≤ cutoff.val
+    · have hmax : dates.val.length ≤ Usize.max := dates.property
+      obtain ⟨next, hadd_ok, hnext_val⟩ := usize_add_one_ok idx (by omega)
+      obtain ⟨res, hres_eq, hres_val⟩ := ih next (by omega) (by omega)
+      refine ⟨res, ?_, ?_⟩
+      · rw [embargo_gap_scan_loop, loop.eq_1]
+        have hbody : embargo_gap_scan_loop.body dates cutoff idx = ok (cont next) := by
+          unfold embargo_gap_scan_loop.body core.slice.Slice.len rust_primitives.slice.slice_length
+          simp only [bind_ok, hlt_u, ↓reduceIte, hidx_ok]
+          have hle_u : (dates.val[idx.val]'hlt_nat) ≤ cutoff := hle_c
+          simp only [hle_u, ↓reduceIte, hadd_ok, bind_ok]
+        rw [hbody]
+        simp only [bind_ok]
+        exact hres_eq
+      · simp only [hle_c, ↓reduceIte]
+        rw [hnext_val] at hres_val
+        omega
+    · refine ⟨idx, ?_, ?_⟩
+      · rw [embargo_gap_scan_loop, loop.eq_1]
+        have hbody : embargo_gap_scan_loop.body dates cutoff idx = ok (done idx) := by
+          unfold embargo_gap_scan_loop.body core.slice.Slice.len rust_primitives.slice.slice_length
+          simp only [bind_ok, hlt_u, ↓reduceIte, hidx_ok]
+          have hnot_u : ¬ (dates.val[idx.val]'hlt_nat) ≤ cutoff := hle_c
+          simp [hnot_u]
+        rw [hbody]
+        simp [bind_ok]
+      · simp [hle_c]
+
+theorem embargo_gap_scan_exact (dates : Slice Std.U32) (cutoff : Std.U32) (embargo : Std.Usize) :
+    ∃ r, corpus_embargo_scan.embargo_gap_scan dates cutoff embargo = ok r ∧
+      r.val = (dates.val.takeWhile (fun d => decide (d.val ≤ cutoff.val))).length - embargo.val := by
+  have h0 : (0#usize).val = 0 := by decide
+  obtain ⟨idx, hloop, hidx_val⟩ :=
+    embargo_loop_exact_aux dates cutoff dates.val.length 0#usize (by omega) (by omega)
+  simp only [h0, Nat.zero_add, List.drop_zero] at hidx_val
+  refine ⟨UScalar.saturating_sub idx embargo, ?_, ?_⟩
+  · unfold corpus_embargo_scan.embargo_gap_scan
+    rw [hloop]
+    simp [bind_ok]
+    rfl
+  · unfold UScalar.saturating_sub
+    cases idx; cases embargo
+    rename_i a b
+    have ha : a.toNat < 2 ^ System.Platform.numBits := a.isLt
+    simp only [UScalar.val, BitVec.toNat_ofNat] at hidx_val ⊢
+    change (a.toNat - b.toNat) % 2 ^ System.Platform.numBits = _
+    rw [Nat.mod_eq_of_lt (by omega), hidx_val, prefixLeCount_eq_takeWhile_length]
+    rfl
+
+#print axioms embargo_gap_scan_exact
+"#,
+        ),
+        required_symbols: &["core.slice.Slice.len", "core.num.Usize.saturating_sub"],
+    }
+}
+
+fn case_module_result_exact() -> CorpusCase {
+    CorpusCase {
+        id: "module_result_exact",
+        crate_name: "corpus_multimod",
+        group: "multi_module",
+        description: "Multi-module crate with same-name types/functions in separate modules and cross-module checked arithmetic error branches",
+        target_profile: RuntimeProfile::AeneasCore,
+        expected_minimal_category: Some(RootCauseCategory::MissingRuntimeSymbol),
+        rust_positive: "\
+pub mod alpha;
+pub mod beta;
+
+pub fn combine(x: u32, y: u32) -> Option<u32> {
+    match (alpha::adjust(x), beta::adjust(y)) {
+        (Some(a), Some(b)) => a.checked_add(b),
+        _ => None,
+    }
+}
+",
+        rust_negative: Some(
+            "\
+pub mod alpha;
+pub mod beta;
+
+pub fn combine(x: u32, y: u32) -> Option<u32> {
+    match (alpha::adjust(x), beta::adjust(y)) {
+        (Some(a), Some(b)) => a.checked_add(b),
+        _ => Some(0),
+    }
+}
+",
+        ),
+        extra_source_files: &[
+            (
+                "src/alpha.rs",
+                "\
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Score {
+    pub raw: u32,
+}
+
+pub fn adjust(x: u32) -> Option<u32> {
+    x.checked_add(10)
+}
+",
+            ),
+            (
+                "src/beta.rs",
+                "\
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Score {
+    pub raw: u32,
+}
+
+pub fn adjust(x: u32) -> Option<u32> {
+    x.checked_sub(2)
+}
+",
+            ),
+        ],
+        extra_negative_files: &[
+            (
+                "src/alpha.rs",
+                "\
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Score {
+    pub raw: u32,
+}
+
+pub fn adjust(x: u32) -> Option<u32> {
+    x.checked_add(10)
+}
+",
+            ),
+            (
+                "src/beta.rs",
+                "\
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Score {
+    pub raw: u32,
+}
+
+pub fn adjust(x: u32) -> Option<u32> {
+    x.checked_sub(1)
+}
+",
+            ),
+        ],
+        extra_sibling_crate: None,
+        contract_theorems_toml: Some(
+            r#"[[theorems]]
+name = "alpha_adjust_exact"
+open_namespaces = ["corpus_multimod"]
+statement = """
+theorem alpha_adjust_exact (x : Std.U32) :
+    corpus_multimod.alpha.adjust x =
+      if x.val + 10 > U32.max then ok core.option.Option.None
+      else ok (core.option.Option.Some (UScalar.wrapping_add x 10#u32))
+"""
+
+[[theorems]]
+name = "beta_adjust_exact"
+open_namespaces = ["corpus_multimod"]
+statement = """
+theorem beta_adjust_exact (y : Std.U32) :
+    corpus_multimod.beta.adjust y =
+      if y.val < 2 then ok core.option.Option.None
+      else ok (core.option.Option.Some (UScalar.wrapping_sub y 2#u32))
+"""
+
+[[theorems]]
+name = "module_result_exact"
+open_namespaces = ["corpus_multimod"]
+statement = """
+theorem module_result_exact (x y : Std.U32) :
+    corpus_multimod.combine x y =
+      if x.val + 10 > U32.max ∨ y.val < 2 ∨ (x.val + 10) + (y.val - 2) > U32.max
+      then ok core.option.Option.None
+      else ok (core.option.Option.Some (UScalar.wrapping_add (UScalar.wrapping_add x 10#u32) (UScalar.wrapping_sub y 2#u32)))
+"""
+"#,
+        ),
+        contract_obligations_toml: Some(
+            "[[obligations]]\nfunction = \"corpus_multimod::alpha::adjust\"\ntheorems = [\"alpha_adjust_exact\"]\n\n[[obligations]]\nfunction = \"corpus_multimod::beta::adjust\"\ntheorems = [\"beta_adjust_exact\"]\n\n[[obligations]]\nfunction = \"corpus_multimod::combine\"\ntheorems = [\"module_result_exact\"]\n",
+        ),
+        spec_lean: Some(
+            r#"open corpus_multimod
+
+theorem alpha_adjust_exact (x : Std.U32) :
+    corpus_multimod.alpha.adjust x =
+      if x.val + 10 > U32.max then ok core.option.Option.None
+      else ok (core.option.Option.Some (UScalar.wrapping_add x 10#u32)) := by
+  unfold corpus_multimod.alpha.adjust core.num.U32.checked_add core.num.U32.overflowing_add
+    rust_primitives.arithmetic.overflowing_add_u32 UScalar.overflowing_add
+  simp only [bind_ok]
+  cases x
+  rename_i a
+  simp only [UScalar.wrapping_add, UScalar.val, U32.max, UScalarTy.numBits, U32.numBits,
+    BitVec.uaddOverflow]
+  have h10 : (10#u32).bv.toNat = 10 := by decide
+  rw [h10]
+  by_cases h : 4294967296 ≤ a.toNat + 10
+  · have h2 : 4294967295 < a.toNat + 10 := by omega
+    simp [h, h2]
+  · have h2 : ¬ 4294967295 < a.toNat + 10 := by omega
+    simp [h, h2]
+
+theorem beta_adjust_exact (y : Std.U32) :
+    corpus_multimod.beta.adjust y =
+      if y.val < 2 then ok core.option.Option.None
+      else ok (core.option.Option.Some (UScalar.wrapping_sub y 2#u32)) := by
+  unfold corpus_multimod.beta.adjust core.num.U32.checked_sub core.num.U32.overflowing_sub
+    rust_primitives.arithmetic.overflowing_sub_u32 uoverflowing_sub
+  simp only [bind_ok]
+  cases y
+  rename_i b
+  simp only [UScalar.wrapping_sub, UScalar.val]
+  have h2 : (2#u32).bv.toNat = 2 := by decide
+  simp only [h2]
+  by_cases h : b.toNat < 2
+  · simp [h]
+  · simp [h]
+
+theorem module_result_exact (x y : Std.U32) :
+    corpus_multimod.combine x y =
+      if x.val + 10 > U32.max ∨ y.val < 2 ∨ (x.val + 10) + (y.val - 2) > U32.max
+      then ok core.option.Option.None
+      else ok (core.option.Option.Some (UScalar.wrapping_add (UScalar.wrapping_add x 10#u32) (UScalar.wrapping_sub y 2#u32))) := by
+  unfold corpus_multimod.combine
+  rw [alpha_adjust_exact, beta_adjust_exact]
+  by_cases hx : x.val + 10 > U32.max
+  · simp only [hx, ↓reduceIte, true_or, bind_ok]
+    split_ifs <;> simp [bind_ok]
+  · by_cases hy : y.val < 2
+    · simp [hx, hy, bind_ok]
+    · simp only [hx, hy, ↓reduceIte, false_or, bind_ok]
+      unfold core.num.U32.checked_add core.num.U32.overflowing_add
+        rust_primitives.arithmetic.overflowing_add_u32 UScalar.overflowing_add
+      simp only [bind_ok]
+      have hxval : (UScalar.wrapping_add x 10#u32).val = x.val + 10 := by
+        cases x; rename_i a
+        simp only [UScalar.wrapping_add, UScalar.val, U32.max, UScalarTy.numBits, U32.numBits] at hx ⊢
+        have h10 : (10#u32).bv.toNat = 10 := by decide
+        change (a.toNat + (10#u32).bv.toNat) % 2 ^ 32 = a.toNat + 10
+        rw [h10]
+        exact Nat.mod_eq_of_lt (by omega)
+      have hyval : (UScalar.wrapping_sub y 2#u32).val = y.val - 2 := by
+        cases y; rename_i b
+        simp only [UScalar.wrapping_sub, UScalar.val] at hy ⊢
+        have h2 : (2#u32).bv.toNat = 2 := by decide
+        have hb : b.toNat < 2 ^ 32 := b.isLt
+        change (2 ^ 32 - (2#u32).bv.toNat + b.toNat) % 2 ^ 32 = b.toNat - 2
+        rw [h2]
+        have : 2 ^ 32 - 2 + b.toNat = 2 ^ 32 + (b.toNat - 2) := by omega
+        rw [this, Nat.add_mod_left]
+        exact Nat.mod_eq_of_lt (by omega)
+      have hover : (BitVec.uaddOverflow (UScalar.wrapping_add x 10#u32).bv (UScalar.wrapping_sub y 2#u32).bv) =
+          decide ((x.val + 10) + (y.val - 2) > U32.max) := by
+        simp only [BitVec.uaddOverflow, U32.max, UScalarTy.numBits, U32.numBits]
+        change decide (4294967296 ≤ (UScalar.wrapping_add x 10#u32).val + (UScalar.wrapping_sub y 2#u32).val) =
+          decide (4294967295 < (x.val + 10) + (y.val - 2))
+        rw [hxval, hyval]
+        by_cases hc : 4294967296 ≤ (x.val + 10) + (y.val - 2)
+        · have hc2 : 4294967295 < (x.val + 10) + (y.val - 2) := by omega
+          simp [hc, hc2]
+        · have hc2 : ¬ 4294967295 < (x.val + 10) + (y.val - 2) := by omega
+          simp [hc, hc2]
+      rw [hover]
+      by_cases hsum : (x.val + 10) + (y.val - 2) > U32.max
+      · simp [hsum]
+      · simp only [hsum, ↓reduceIte, decide_false, Bool.false_eq_true]
+        rfl
+
+#print axioms alpha_adjust_exact
+#print axioms beta_adjust_exact
+#print axioms module_result_exact
+"#,
+        ),
         required_symbols: &[
-            "core.slice.Slice.partition_point",
-            "core.num.Usize.saturating_sub",
+            "core.num.U32.checked_add",
+            "core.num.U32.checked_sub",
+            "core.option.Option",
+        ],
+    }
+}
+
+fn case_trait_result_exact() -> CorpusCase {
+    CorpusCase {
+        id: "trait_result_exact",
+        crate_name: "corpus_traits",
+        group: "business_traits",
+        description: "Business trait impls with cross-type and cross-trait same-name methods alongside #[derive(...)] helper impls",
+        target_profile: RuntimeProfile::AeneasCore,
+        expected_minimal_category: Some(RootCauseCategory::MissingRuntimeSymbol),
+        rust_positive: "\
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct PolicyA {
+    pub floor: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PolicyB {
+    pub cap: u32,
+}
+
+pub trait Evaluator {
+    fn evaluate(&self, x: u32) -> u32;
+}
+
+pub trait Scorer {
+    fn evaluate(&self, x: u32) -> u32;
+}
+
+impl Evaluator for PolicyA {
+    fn evaluate(&self, x: u32) -> u32 {
+        core::cmp::max(x, self.floor)
+    }
+}
+
+impl Scorer for PolicyA {
+    fn evaluate(&self, x: u32) -> u32 {
+        x.saturating_sub(self.floor)
+    }
+}
+
+impl Evaluator for PolicyB {
+    fn evaluate(&self, x: u32) -> u32 {
+        core::cmp::min(x, self.cap)
+    }
+}
+
+pub fn dispatch_eval(p: &PolicyA, x: u32) -> u32 {
+    <PolicyA as Evaluator>::evaluate(p, x)
+}
+",
+        rust_negative: Some(
+            "\
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct PolicyA {
+    pub floor: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PolicyB {
+    pub cap: u32,
+}
+
+pub trait Evaluator {
+    fn evaluate(&self, x: u32) -> u32;
+}
+
+pub trait Scorer {
+    fn evaluate(&self, x: u32) -> u32;
+}
+
+impl Evaluator for PolicyA {
+    fn evaluate(&self, x: u32) -> u32 {
+        core::cmp::min(x, self.floor)
+    }
+}
+
+impl Scorer for PolicyA {
+    fn evaluate(&self, x: u32) -> u32 {
+        x.saturating_sub(self.floor)
+    }
+}
+
+impl Evaluator for PolicyB {
+    fn evaluate(&self, x: u32) -> u32 {
+        core::cmp::min(x, self.cap)
+    }
+}
+
+pub fn dispatch_eval(p: &PolicyA, x: u32) -> u32 {
+    <PolicyA as Evaluator>::evaluate(p, x)
+}
+",
+        ),
+        extra_source_files: &[],
+        extra_negative_files: &[],
+        extra_sibling_crate: None,
+        contract_theorems_toml: Some(
+            r#"[[theorems]]
+name = "trait_result_exact"
+open_namespaces = ["corpus_traits"]
+statement = """
+theorem trait_result_exact (p : corpus_traits.PolicyA) (x : Std.U32) :
+    corpus_traits.PolicyA.Insts.Corpus_traitsEvaluator.evaluate p x =
+      ok (if x.val < p.floor.val then p.floor else x)
+"""
+
+[[theorems]]
+name = "policy_a_scorer_exact"
+open_namespaces = ["corpus_traits"]
+statement = """
+theorem policy_a_scorer_exact (p : corpus_traits.PolicyA) (x : Std.U32) :
+    ∃ r, corpus_traits.PolicyA.Insts.Corpus_traitsScorer.evaluate p x = ok r ∧
+      r.val = x.val - p.floor.val
+"""
+
+[[theorems]]
+name = "policy_b_evaluator_exact"
+open_namespaces = ["corpus_traits"]
+statement = """
+theorem policy_b_evaluator_exact (p : corpus_traits.PolicyB) (x : Std.U32) :
+    corpus_traits.PolicyB.Insts.Corpus_traitsEvaluator.evaluate p x =
+      ok (if x.val ≤ p.cap.val then x else p.cap)
+"""
+
+[[theorems]]
+name = "dispatch_eval_exact"
+open_namespaces = ["corpus_traits"]
+statement = """
+theorem dispatch_eval_exact (p : corpus_traits.PolicyA) (x : Std.U32) :
+    corpus_traits.dispatch_eval p x =
+      ok (if x.val < p.floor.val then p.floor else x)
+"""
+"#,
+        ),
+        contract_obligations_toml: Some(
+            "[[obligations]]\nfunction = \"corpus_traits::<PolicyA as Evaluator>::evaluate\"\ntheorems = [\"trait_result_exact\"]\n\n[[obligations]]\nfunction = \"corpus_traits::<PolicyA as Scorer>::evaluate\"\ntheorems = [\"policy_a_scorer_exact\"]\n\n[[obligations]]\nfunction = \"corpus_traits::<PolicyB as Evaluator>::evaluate\"\ntheorems = [\"policy_b_evaluator_exact\"]\n\n[[obligations]]\nfunction = \"corpus_traits::dispatch_eval\"\ntheorems = [\"dispatch_eval_exact\"]\n",
+        ),
+        spec_lean: Some(
+            r#"open corpus_traits
+
+theorem trait_result_exact (p : corpus_traits.PolicyA) (x : Std.U32) :
+    corpus_traits.PolicyA.Insts.Corpus_traitsEvaluator.evaluate p x =
+      ok (if x.val < p.floor.val then p.floor else x) := by
+  unfold corpus_traits.PolicyA.Insts.Corpus_traitsEvaluator.evaluate
+    core.cmp.max core.U32.Insts.CoreCmpOrd core.mkUOrd
+  simp only [bind_ok, Ord.compare, compareOfLessAndEq]
+  by_cases hlt : x.val < p.floor.val
+  · simp [hlt]
+  · by_cases heq : x.val = p.floor.val
+    · have h : p.floor = x := by
+        rcases p with ⟨⟨fv⟩⟩
+        rcases x with ⟨xv⟩
+        simp only [UScalar.val] at heq
+        have hbv : fv = xv := BitVec.eq_of_toNat_eq heq.symm
+        subst hbv
+        rfl
+      simp [heq, h]
+    · simp [hlt, heq]
+
+theorem policy_a_scorer_exact (p : corpus_traits.PolicyA) (x : Std.U32) :
+    ∃ r, corpus_traits.PolicyA.Insts.Corpus_traitsScorer.evaluate p x = ok r ∧
+      r.val = x.val - p.floor.val := by
+  refine ⟨UScalar.saturating_sub x p.floor, rfl, ?_⟩
+  unfold UScalar.saturating_sub
+  cases x; cases p; rename_i a f; cases f; rename_i b
+  have ha : a.toNat < 2 ^ 32 := a.isLt
+  simp only [UScalar.val, BitVec.toNat_ofNat]
+  change (a.toNat - b.toNat) % 2 ^ 32 = a.toNat - b.toNat
+  exact Nat.mod_eq_of_lt (by omega)
+
+theorem policy_b_evaluator_exact (p : corpus_traits.PolicyB) (x : Std.U32) :
+    corpus_traits.PolicyB.Insts.Corpus_traitsEvaluator.evaluate p x =
+      ok (if x.val ≤ p.cap.val then x else p.cap) := by
+  unfold corpus_traits.PolicyB.Insts.Corpus_traitsEvaluator.evaluate
+    core.cmp.min core.U32.Insts.CoreCmpOrd core.mkUOrd
+  simp only [bind_ok, Ord.compare, compareOfLessAndEq]
+  by_cases hlt : x.val < p.cap.val
+  · have hle : x.val ≤ p.cap.val := by omega
+    simp [hlt, hle]
+  · by_cases heq : x.val = p.cap.val
+    · have hle : x.val ≤ p.cap.val := by omega
+      simp [hlt, heq, hle]
+    · have hle : ¬ x.val ≤ p.cap.val := by omega
+      simp [hlt, heq, hle]
+
+theorem dispatch_eval_exact (p : corpus_traits.PolicyA) (x : Std.U32) :
+    corpus_traits.dispatch_eval p x =
+      ok (if x.val < p.floor.val then p.floor else x) := by
+  unfold corpus_traits.dispatch_eval
+  exact trait_result_exact p x
+
+#print axioms trait_result_exact
+#print axioms policy_a_scorer_exact
+#print axioms policy_b_evaluator_exact
+#print axioms dispatch_eval_exact
+"#,
+        ),
+        required_symbols: &[
+            "core.cmp.max core.U32.Insts.CoreCmpOrd",
+            "core.cmp.min core.U32.Insts.CoreCmpOrd",
+            "core.num.U32.saturating_sub",
         ],
     }
 }
@@ -758,6 +1407,8 @@ pub fn consumer_ready(x: u32, cutoff: u32) -> bool {
 }
 ",
         rust_negative: None,
+        extra_source_files: &[],
+        extra_negative_files: &[],
         extra_sibling_crate: Some((
             "sibling",
             "pub fn is_ready(x: u32, cutoff: u32) -> bool { x >= cutoff }\n",
@@ -787,6 +1438,8 @@ pub fn observed_trading(vol: f64) -> bool {
 }
 ",
         rust_negative: None,
+        extra_source_files: &[],
+        extra_negative_files: &[],
         extra_sibling_crate: None,
         contract_theorems_toml: None,
         contract_obligations_toml: None,

@@ -746,8 +746,7 @@ fn collect_external_decl_diags(label: &str, content: &str, diags: &mut Vec<Struc
     let stripped = strip_lean_comments_and_strings_preserving_lines(content);
     for (idx, line) in stripped.lines().enumerate() {
         let trimmed = line.trim();
-        let sym = extract_external_decl_symbol(trimmed);
-        if let Some(symbol) = sym {
+        if let Some(symbol) = extract_external_decl_symbol(trimmed) {
             diags.push(StructuredDiagnostic {
                 stage: DiagnosticStage::Assemble,
                 category: RootCauseCategory::MissingExternalDef,
@@ -764,6 +763,31 @@ fn collect_external_decl_diags(label: &str, content: &str, diags: &mut Vec<Struc
                 }),
                 exit_code: None,
                 symbol: Some(symbol),
+            });
+        } else if !trimmed.starts_with("#print axioms")
+            && (contains_lean_word(trimmed, "sorry") || contains_lean_word(trimmed, "admit"))
+        {
+            let kw = if contains_lean_word(trimmed, "sorry") {
+                "sorry"
+            } else {
+                "admit"
+            };
+            diags.push(StructuredDiagnostic {
+                stage: DiagnosticStage::Assemble,
+                category: RootCauseCategory::MissingExternalDef,
+                message: format!(
+                    "external template `{label}` contains unproved `{kw}` hole at line {}; external stubs cannot be treated as verified",
+                    idx + 1
+                ),
+                span: Some(SourceSpan {
+                    file: label.to_string(),
+                    line: Some(idx + 1),
+                    col: None,
+                    end_line: None,
+                    end_col: None,
+                }),
+                exit_code: None,
+                symbol: Some(kw.to_string()),
             });
         }
     }

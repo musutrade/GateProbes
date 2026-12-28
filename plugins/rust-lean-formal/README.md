@@ -63,6 +63,30 @@ gateprobes-rust-lean verify \
   `Solution.lean`, and unbaselined helpers (distinct from comparator's
   ephemeral TempDir `Challenge.lean`).
 
+## Robust Module Assembly & Trait Impl Coverage (G2)
+
+- **Dependency-ordered multi-module assembly**: Replaces blind first-`Extraction/`
+  selection and blank-line block splitting with a structural Lean module parser
+  and topological dependency assembler across `Types.lean`, `Funs.lean`,
+  `FunsExternal.lean`, `Assumptions/*.lean`, and multi-module outputs. Preserves
+  real `import`, `open`, `set_option`, `noncomputable section`, `namespace`
+  scopes, and internal blank lines inside declarations. Fails closed at
+  `stages.assemble` on multiple candidate `Extraction/` directories, missing
+  imported modules, cyclic module dependencies, ambiguous duplicate FQNs, or
+  any unproved `axiom`/`opaque`/`sorry`/`admit` stub in `FunsExternal*` /
+  `TypesExternal*` / `Assumptions/*`.
+- **Business trait impl vs derive separation & 3-way alignment**: Scans both
+  inherent `impl`s and explicit business `trait impl`s (`crate::mod::<Self as Trait>::method`)
+  in `syn` and Charon `.llbc` without blind `Impl::Trait` or `impl_def`/`*.Insts.*`
+  skipping. Excludes only compiler-generated closure impls and `#[derive(...)]`
+  helper impls (verified against `syn` `#[derive(...)]` spans, reported in
+  `coverage.summary.skipped_derived_helper_impls`). Aligns every business trait
+  impl 1-to-1 across `syn`, `.llbc`, and exact Lean elaborated type constants
+  (`*.Insts.<Trait>.<method>`, stored in `coverage.functions[].lean_const`) so
+  same-name methods across types or traits never collide. Hardens
+  `baseline_approved` so baseline registration alone (or mere call reachability)
+  cannot bypass direct elaborated type constant binding.
+
 ## Trust boundaries & anti-downgrade policy
 
 - **Zero-`sorry` committed files**: `formal-contract.toml` stores theorem signatures

@@ -2,7 +2,7 @@ use crate::axioms::{extract_counterexamples, parse_printed_axioms, TheoremReport
 use crate::cli::VerificationMode;
 use crate::contract::ResolvedContract;
 use crate::diagnostics::{detect_forbidden_lean_constructs, DiagnosticStage, StructuredDiagnostic};
-use crate::extract::assemble_model_lean;
+use crate::extract::assemble_model_lean_with_imports;
 use crate::process::{run_with_timeout, CommandOutput};
 use crate::runtime::{
     lean_sysroot_from_bin, run_in_readonly_runtime_sandbox, sha256_bytes, RuntimeBundleInspection,
@@ -79,6 +79,7 @@ pub struct ComparatorInput<'a> {
     pub crate_ns: &'a str,
     pub prelude_text: &'a str,
     pub extracted_body: &'a str,
+    pub external_imports: &'a [String],
     pub spec_texts: &'a [String],
     pub contract: &'a ResolvedContract,
     pub mode: VerificationMode,
@@ -122,10 +123,12 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         .iter()
         .map(|h| h.content.as_str())
         .collect();
-    let model_lean = assemble_model_lean(
+    let model_lean = assemble_model_lean_with_imports(
         input.prelude_text,
         input.crate_ns,
         input.extracted_body,
+        input.external_imports,
+        input.runtime_profile,
         &helper_texts,
     );
     let model_lean_sha256 = sha256_bytes(model_lean.as_bytes());

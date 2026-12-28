@@ -38,11 +38,31 @@ pub struct IsolatedCrate {
     pub target_dir: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedLeanDecl {
+    pub lean_fqn: String,
+    pub module_name: String,
+    pub rust_doc_path: Option<String>,
+    pub source_file: Option<String>,
+    pub source_line: Option<usize>,
+    pub source_col: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AssembledExtraction {
+    pub modules: Vec<String>,
+    pub external_imports: Vec<String>,
+    pub body: String,
+    pub declarations: Vec<ExtractedLeanDecl>,
+}
+
 #[derive(Debug)]
 pub struct HaxExtractOnly {
     pub extract_output: CommandOutput,
     pub crate_namespace: String,
     pub extracted_lean: Option<String>,
+    pub external_imports: Vec<String>,
+    pub extracted_decls: Vec<ExtractedLeanDecl>,
     pub assembly_error: Option<String>,
     pub external_def_diagnostics: Vec<StructuredDiagnostic>,
     pub rust_sources_sha256: BTreeMap<String, String>,
@@ -54,6 +74,8 @@ pub struct ExtractionResult {
     pub lean_output: Option<CommandOutput>,
     pub crate_namespace: String,
     pub extracted_lean: Option<String>,
+    pub external_imports: Vec<String>,
+    pub extracted_decls: Vec<ExtractedLeanDecl>,
     pub model_lean: Option<String>,
     pub assembly_error: Option<String>,
     pub external_def_diagnostics: Vec<StructuredDiagnostic>,
@@ -293,6 +315,8 @@ pub fn run_hax_extraction(
             extract_output,
             crate_namespace: crate_ns,
             extracted_lean: None,
+            external_imports: Vec::new(),
+            extracted_decls: Vec::new(),
             assembly_error: None,
             external_def_diagnostics: Vec::new(),
             rust_sources_sha256,
@@ -300,7 +324,7 @@ pub fn run_hax_extraction(
     }
 
     match read_and_clean_extraction(&isolated.crate_dir, &crate_ns, cfg) {
-        Ok((body, external_diags)) => {
+        Ok((assembled, external_diags)) => {
             if !external_diags.is_empty() {
                 let msg = external_diags
                     .iter()
@@ -311,6 +335,8 @@ pub fn run_hax_extraction(
                     extract_output,
                     crate_namespace: crate_ns,
                     extracted_lean: None,
+                    external_imports: Vec::new(),
+                    extracted_decls: Vec::new(),
                     assembly_error: Some(msg),
                     external_def_diagnostics: external_diags,
                     rust_sources_sha256,
@@ -319,7 +345,9 @@ pub fn run_hax_extraction(
             Ok(HaxExtractOnly {
                 extract_output,
                 crate_namespace: crate_ns,
-                extracted_lean: Some(body),
+                extracted_lean: Some(assembled.body),
+                external_imports: assembled.external_imports,
+                extracted_decls: assembled.declarations,
                 assembly_error: None,
                 external_def_diagnostics: Vec::new(),
                 rust_sources_sha256,
@@ -329,6 +357,8 @@ pub fn run_hax_extraction(
             extract_output,
             crate_namespace: crate_ns,
             extracted_lean: None,
+            external_imports: Vec::new(),
+            extracted_decls: Vec::new(),
             assembly_error: Some(err.to_string()),
             external_def_diagnostics: Vec::new(),
             rust_sources_sha256,
@@ -389,6 +419,8 @@ pub fn run_extraction_and_lean(
             lean_output: None,
             crate_namespace: extracted.crate_namespace,
             extracted_lean: None,
+            external_imports: Vec::new(),
+            extracted_decls: Vec::new(),
             model_lean: None,
             assembly_error: extracted.assembly_error,
             external_def_diagnostics: extracted.external_def_diagnostics,
@@ -397,10 +429,12 @@ pub fn run_extraction_and_lean(
     };
 
     let helper_refs: Vec<&str> = helper_texts.iter().map(String::as_str).collect();
-    let model = assemble_model_lean(
+    let model = assemble_model_lean_with_imports(
         prelude_text,
         &extracted.crate_namespace,
         &extracted_body,
+        &extracted.external_imports,
+        cfg.runtime.profile,
         &helper_refs,
     );
     let mut parts = vec![model.trim_end().to_string()];
@@ -456,6 +490,8 @@ pub fn run_extraction_and_lean(
         lean_output: Some(lean_output),
         crate_namespace: extracted.crate_namespace,
         extracted_lean: Some(extracted_body),
+        external_imports: extracted.external_imports,
+        extracted_decls: extracted.extracted_decls,
         model_lean: Some(model),
         assembly_error: None,
         external_def_diagnostics: extracted.external_def_diagnostics,
@@ -483,116 +519,1129 @@ fn build_hax_args(cfg: &ResolvedVerifyConfig) -> Vec<String> {
     args
 }
 
+const EXTERNAL_RUNTIME_ROOTS: &[&str] = &[
+    "Std",
+    "Init",
+    "Lean",
+    "Aeneas",
+    "CoreModels",
+    "Hax",
+    "Mathlib",
+    "Batteries",
+    "Aesop",
+    "Qq",
+    "Plausible",
+    "ImportGraph",
+    "ProofWidgets",
+    "Cli",
+];
+
+const AENEAS_PRELUDE_OPEN_LINES: &[&str] = &[
+    "open CoreModels Aeneas",
+    "open Aeneas.Std hiding namespace core alloc",
+    "open RustM ControlFlow Error",
+    "open Std.Do",
+];
+
+const STANDARD_CORE_DERIVE_INST_PREFIXES: &[&str] = &[
+    "CoreCloneClone",
+    "CoreMarkerCopy",
+    "CoreCmpPartialEq",
+    "CoreCmpEq",
+    "CoreMarkerStructuralPartialEq",
+    "CoreCmpPartialOrd",
+    "CoreCmpOrd",
+    "CoreDefaultDefault",
+    "CoreFmtDebug",
+    "CoreHashHash",
+    "Serde",
+    "Serde_core",
+];
+
+const MODULE_MARKER_PREFIX: &str = "-- [gp-module:";
+
 fn read_and_clean_extraction(
     crate_dir: &Path,
     crate_ns: &str,
     cfg: &ResolvedVerifyConfig,
-) -> Result<(String, Vec<StructuredDiagnostic>)> {
-    let extraction_dir = find_extraction_dir(&crate_dir.join("proofs").join("lean"))
-        .context("cargo-hax did not generate proofs/lean/<Crate>/Extraction/")?;
-
-    let external_diags = detect_external_template_axioms(&extraction_dir);
-    let mut sections = Vec::new();
-    let types_path = extraction_dir.join("Types.lean");
-    if types_path.is_file() {
-        let raw_types = fs::read_to_string(&types_path)?;
-        let cleaned = clean_extracted_module(&raw_types, crate_ns, false, &[]);
-        if !cleaned.is_empty() {
-            sections.push(cleaned);
-        }
-    }
-
-    let funs_path = extraction_dir.join("Funs.lean");
-    if !funs_path.is_file() {
-        bail!("missing extracted Funs.lean at {}", funs_path.display());
-    }
-    let raw_funs = fs::read_to_string(&funs_path)?;
-    let skip_trait_impls =
-        !cfg.keep_trait_impls && cfg.runtime.profile == RuntimeProfile::MinimalPrelude;
-    let cleaned_funs =
-        clean_extracted_module(&raw_funs, crate_ns, skip_trait_impls, &cfg.extract_defs);
-    if cleaned_funs.is_empty() {
-        bail!("extracted Funs.lean produced zero usable Lean declarations");
-    }
-    sections.push(cleaned_funs);
-    Ok((sections.join("\n\n"), external_diags))
+) -> Result<(AssembledExtraction, Vec<StructuredDiagnostic>)> {
+    let lean_root = crate_dir.join("proofs").join("lean");
+    assemble_extraction_from_lean_root(
+        &lean_root,
+        crate_ns,
+        cfg.runtime.profile,
+        cfg.keep_trait_impls,
+        &cfg.extract_defs,
+    )
 }
 
-fn find_extraction_dir(lean_root: &Path) -> Option<PathBuf> {
-    let entries = fs::read_dir(lean_root).ok()?;
-    let mut candidates = Vec::new();
-    for entry in entries.flatten() {
-        let dir = entry.path().join("Extraction");
-        if dir.join("Funs.lean").is_file() {
-            candidates.push(dir);
-        }
-    }
-    candidates.sort();
-    candidates.into_iter().next()
-}
-
-pub fn clean_extracted_module(
-    source: &str,
-    crate_ns: &str,
-    skip_trait_impls: bool,
+/// Discover, validate, topologically order, and assemble all extracted Lean modules under
+/// `lean_root` (`proofs/lean/`), preserving real `import`/`open`/`namespace` scopes and failing
+/// closed on multiple candidate extraction dirs, missing dependency modules, cyclic imports,
+/// unproved `FunsExternal*` templates, or ambiguous duplicate declarations.
+pub fn assemble_extraction_from_lean_root(
+    lean_root: &Path,
+    _crate_ns: &str,
+    profile: RuntimeProfile,
+    keep_trait_impls: bool,
     only_defs: &[String],
-) -> String {
-    let body = slice_namespace_body(source, crate_ns);
-    let blocks = split_top_level_blocks(&body);
-    let filter_set: BTreeSet<&str> = only_defs.iter().map(String::as_str).collect();
-
-    let kept: Vec<String> = blocks
-        .into_iter()
-        .map(strip_aeneas_attributes)
-        .filter(|block| !block.trim().is_empty())
-        .filter(|block| keep_declaration(block, skip_trait_impls, &filter_set))
-        .collect();
-
-    kept.join("\n\n").trim().to_string()
-}
-
-fn slice_namespace_body(source: &str, crate_ns: &str) -> String {
-    let lines: Vec<&str> = source.lines().collect();
-    let ns_header = format!("namespace {crate_ns}");
-    let ns_end = format!("end {crate_ns}");
-
-    let start = lines
-        .iter()
-        .position(|l| l.trim() == ns_header)
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let end = lines
-        .iter()
-        .rposition(|l| l.trim() == ns_end)
-        .unwrap_or(lines.len());
-
-    if start >= end {
-        return String::new();
+) -> Result<(AssembledExtraction, Vec<StructuredDiagnostic>)> {
+    let (_pkg_name, extraction_dir) = resolve_unique_extraction_dir(lean_root)?;
+    let external_diags = detect_external_template_axioms(&extraction_dir);
+    if !external_diags.is_empty() {
+        return Ok((
+            AssembledExtraction {
+                modules: Vec::new(),
+                external_imports: Vec::new(),
+                body: String::new(),
+                declarations: Vec::new(),
+            },
+            external_diags,
+        ));
     }
-    lines[start..end].join("\n")
+
+    let raw_modules = discover_and_parse_modules(lean_root, &extraction_dir)?;
+    let ordered_names = topo_sort_modules(&raw_modules)?;
+    let assembled = render_ordered_modules(
+        &ordered_names,
+        &raw_modules,
+        profile,
+        keep_trait_impls,
+        only_defs,
+    )?;
+    if assembled.declarations.is_empty() {
+        bail!("extracted Lean modules produced zero usable declarations");
+    }
+    Ok((assembled, Vec::new()))
 }
 
-fn split_top_level_blocks(body: &str) -> Vec<String> {
-    let mut blocks = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
-
-    for line in body.lines() {
-        if line.trim().is_empty() {
-            if !current.is_empty() {
-                blocks.push(current.join("\n"));
-                current.clear();
-            }
-        } else {
-            current.push(line);
+fn resolve_unique_extraction_dir(lean_root: &Path) -> Result<(String, PathBuf)> {
+    let entries = fs::read_dir(lean_root)
+        .with_context(|| format!("cargo-hax did not generate {}", lean_root.display()))?;
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "Extraction" && dir_has_non_template_lean(&path) {
+            candidates.push((String::new(), path));
+            continue;
+        }
+        let ext = path.join("Extraction");
+        if ext.is_dir() && dir_has_non_template_lean(&ext) {
+            candidates.push((name, ext));
         }
     }
-    if !current.is_empty() {
-        blocks.push(current.join("\n"));
+    candidates.sort_by(|a, b| a.1.cmp(&b.1));
+    match candidates.len() {
+        0 => bail!(
+            "cargo-hax did not generate proofs/lean/<Crate>/Extraction/ under {}",
+            lean_root.display()
+        ),
+        1 => Ok(candidates.remove(0)),
+        n => {
+            let dirs: Vec<String> = candidates
+                .iter()
+                .map(|(_, p)| p.display().to_string())
+                .collect();
+            bail!(
+                "ambiguous cargo-hax extraction output: found {n} candidate Extraction/ directories ({}); refusing to pick one blindly",
+                dirs.join(", ")
+            )
+        }
     }
-    blocks
 }
 
-fn strip_aeneas_attributes(block: String) -> String {
+fn dir_has_non_template_lean(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && dir_has_non_template_lean(&path) {
+            return true;
+        }
+        if is_non_template_lean_file(&path) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_non_template_lean_file(path: &Path) -> bool {
+    if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("lean") {
+        return false;
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    !stem.ends_with("_Template")
+}
+
+#[derive(Debug, Clone)]
+struct ParsedLeanModule {
+    name: String,
+    external_imports: Vec<String>,
+    local_imports: Vec<String>,
+    noncomputable_section: bool,
+    header_directives: Vec<String>,
+    items: Vec<ModuleItem>,
+}
+
+#[derive(Debug, Clone)]
+enum ModuleItem {
+    Directive(String),
+    ScopeLine(String),
+    Decl {
+        text: String,
+        short_name: Option<String>,
+        fqn: Option<String>,
+        rust_doc_path: Option<String>,
+        source_file: Option<String>,
+        source_line: Option<usize>,
+        source_col: Option<usize>,
+        is_impl_def: bool,
+    },
+}
+
+fn discover_and_parse_modules(
+    lean_root: &Path,
+    extraction_dir: &Path,
+) -> Result<BTreeMap<String, ParsedLeanModule>> {
+    let mut initial_files = Vec::new();
+    collect_lean_files_rec(extraction_dir, &mut initial_files);
+    initial_files.sort();
+    if initial_files.is_empty() {
+        bail!(
+            "no `.lean` module files found in {}",
+            extraction_dir.display()
+        );
+    }
+
+    let mut queue: Vec<(String, PathBuf)> = initial_files
+        .into_iter()
+        .map(|p| (lean_module_name_from_path(lean_root, &p), p))
+        .collect();
+    let mut parsed_map: BTreeMap<String, ParsedLeanModule> = BTreeMap::new();
+
+    while let Some((mod_name, path)) = queue.pop() {
+        if parsed_map.contains_key(&mod_name) {
+            continue;
+        }
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read extracted Lean module {}", path.display()))?;
+        let parsed = parse_lean_module(&mod_name, &raw)?;
+        for dep in &parsed.local_imports {
+            if parsed_map.contains_key(dep) {
+                continue;
+            }
+            let dep_path = lean_path_from_module_name(lean_root, dep);
+            if !dep_path.is_file() {
+                bail!(
+                    "missing dependency module `{dep}` imported by `{mod_name}` (expected {})",
+                    dep_path.display()
+                );
+            }
+            queue.push((dep.clone(), dep_path));
+        }
+        parsed_map.insert(mod_name, parsed);
+    }
+
+    Ok(parsed_map)
+}
+
+fn collect_lean_files_rec(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_lean_files_rec(&path, out);
+        } else if is_non_template_lean_file(&path) {
+            out.push(path);
+        }
+    }
+}
+
+fn lean_module_name_from_path(lean_root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(lean_root).unwrap_or(path);
+    let no_ext = rel.with_extension("");
+    no_ext
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn lean_path_from_module_name(lean_root: &Path, mod_name: &str) -> PathBuf {
+    let mut p = lean_root.to_path_buf();
+    let parts: Vec<&str> = mod_name.split('.').collect();
+    for (idx, seg) in parts.iter().enumerate() {
+        if idx + 1 == parts.len() {
+            p.push(format!("{seg}.lean"));
+        } else {
+            p.push(seg);
+        }
+    }
+    p
+}
+
+fn is_external_runtime_import(mod_name: &str) -> bool {
+    let root = mod_name.split('.').next().unwrap_or("");
+    EXTERNAL_RUNTIME_ROOTS.contains(&root)
+}
+
+fn topo_sort_modules(modules: &BTreeMap<String, ParsedLeanModule>) -> Result<Vec<String>> {
+    let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, m) in modules {
+        in_degree.entry(name.clone()).or_insert(0);
+        for dep in &m.local_imports {
+            if modules.contains_key(dep) {
+                *in_degree.entry(name.clone()).or_insert(0) += 1;
+                dependents
+                    .entry(dep.clone())
+                    .or_default()
+                    .push(name.clone());
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<String> = in_degree
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut ordered = Vec::with_capacity(modules.len());
+
+    while let Some(next) = ready.pop_first() {
+        ordered.push(next.clone());
+        if let Some(children) = dependents.get(&next) {
+            for child in children {
+                if let Some(deg) = in_degree.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert(child.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if ordered.len() != modules.len() {
+        let stuck: Vec<String> = in_degree
+            .into_iter()
+            .filter_map(|(k, deg)| (deg > 0).then_some(k))
+            .collect();
+        bail!(
+            "cyclic Lean module dependency detected involving: {}",
+            stuck.join(", ")
+        );
+    }
+    Ok(ordered)
+}
+
+#[derive(Debug, Clone)]
+enum ScopeFrame {
+    Namespace(Vec<String>),
+    Section(Option<String>),
+}
+
+struct ModuleParseState {
+    module_name: String,
+    external_imports: Vec<String>,
+    local_imports: Vec<String>,
+    noncomputable_section: bool,
+    header_directives: Vec<String>,
+    items: Vec<ModuleItem>,
+    scope_stack: Vec<ScopeFrame>,
+    in_mutual: bool,
+    seen_body_item: bool,
+    pending_prefix: Vec<String>,
+    active_decl: Option<ActiveDecl>,
+    block_comment_depth: usize,
+}
+
+struct ActiveDecl {
+    lines: Vec<String>,
+    ns_prefix: Vec<String>,
+}
+
+impl ModuleParseState {
+    fn new(module_name: &str) -> Self {
+        Self {
+            module_name: module_name.to_string(),
+            external_imports: Vec::new(),
+            local_imports: Vec::new(),
+            noncomputable_section: false,
+            header_directives: Vec::new(),
+            items: Vec::new(),
+            scope_stack: Vec::new(),
+            in_mutual: false,
+            seen_body_item: false,
+            pending_prefix: Vec::new(),
+            active_decl: None,
+            block_comment_depth: 0,
+        }
+    }
+
+    fn active_ns_prefix(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for frame in &self.scope_stack {
+            if let ScopeFrame::Namespace(parts) = frame {
+                out.extend(parts.iter().cloned());
+            }
+        }
+        out
+    }
+
+    fn flush_active_decl(&mut self) {
+        let Some(mut decl) = self.active_decl.take() else {
+            return;
+        };
+        while decl
+            .lines
+            .last()
+            .map(|l| l.trim().is_empty())
+            .unwrap_or(false)
+        {
+            decl.lines.pop();
+        }
+        let text = decl.lines.join("\n");
+        if text.trim().is_empty() {
+            return;
+        }
+        let item = build_decl_item(text, &decl.ns_prefix);
+        self.items.push(item);
+    }
+}
+
+fn parse_lean_module(module_name: &str, source: &str) -> Result<ParsedLeanModule> {
+    let mut st = ModuleParseState::new(module_name);
+    for line in source.lines() {
+        process_lean_line(&mut st, line)?;
+    }
+    st.flush_active_decl();
+    if st.block_comment_depth > 0 {
+        bail!("unterminated block comment `/-` in module `{module_name}`");
+    }
+    if !st.scope_stack.is_empty() {
+        bail!(
+            "unclosed namespace/section scope in module `{module_name}` ({} open frame(s))",
+            st.scope_stack.len()
+        );
+    }
+    Ok(ParsedLeanModule {
+        name: st.module_name,
+        external_imports: st.external_imports,
+        local_imports: st.local_imports,
+        noncomputable_section: st.noncomputable_section,
+        header_directives: st.header_directives,
+        items: st.items,
+    })
+}
+
+fn process_lean_line(st: &mut ModuleParseState, line: &str) -> Result<()> {
+    let was_in_comment = st.block_comment_depth > 0;
+    let delta_after = update_block_comment_depth(line, st.block_comment_depth);
+    let trimmed = line.trim();
+
+    if was_in_comment {
+        append_comment_continuation(st, line);
+        st.block_comment_depth = delta_after;
+        return Ok(());
+    }
+
+    let col0 = !line.starts_with([' ', '\t']);
+    if col0 && handle_col0_header_or_import(st, trimmed) {
+        st.block_comment_depth = delta_after;
+        return Ok(());
+    }
+
+    if col0 && is_doc_or_attr_start(trimmed) {
+        if !st.in_mutual {
+            st.flush_active_decl();
+        }
+        if st.in_mutual {
+            append_to_active_or_pending(st, line);
+        } else {
+            st.pending_prefix.push(line.to_string());
+        }
+        st.block_comment_depth = delta_after;
+        return Ok(());
+    }
+
+    if col0 && trimmed.starts_with("--") {
+        handle_col0_line_comment(st, line);
+        st.block_comment_depth = delta_after;
+        return Ok(());
+    }
+
+    if col0 && !st.in_mutual {
+        if let Some(handled) = try_handle_col0_scope_or_directive(st, line, trimmed)? {
+            if handled {
+                st.block_comment_depth = delta_after;
+                return Ok(());
+            }
+        }
+    }
+
+    handle_decl_or_body_line(st, line, trimmed, col0);
+    st.block_comment_depth = delta_after;
+    Ok(())
+}
+
+fn append_comment_continuation(st: &mut ModuleParseState, line: &str) {
+    if let Some(ref mut decl) = st.active_decl {
+        decl.lines.push(line.to_string());
+    } else if !st.pending_prefix.is_empty() {
+        st.pending_prefix.push(line.to_string());
+    }
+}
+
+fn append_to_active_or_pending(st: &mut ModuleParseState, line: &str) {
+    if let Some(ref mut decl) = st.active_decl {
+        decl.lines.push(line.to_string());
+    } else {
+        st.pending_prefix.push(line.to_string());
+    }
+}
+
+fn handle_col0_header_or_import(st: &mut ModuleParseState, trimmed: &str) -> bool {
+    if !st.seen_body_item
+        && (trimmed == "module"
+            || trimmed == "@[expose] public section"
+            || trimmed == "public section")
+    {
+        return true;
+    }
+    if let Some(imp) = parse_import_line(trimmed) {
+        if is_external_runtime_import(&imp) {
+            if !st.external_imports.contains(&imp) {
+                st.external_imports.push(imp);
+            }
+        } else if !st.local_imports.contains(&imp) {
+            st.local_imports.push(imp);
+        }
+        return true;
+    }
+    if !st.seen_body_item && trimmed == "noncomputable section" {
+        st.noncomputable_section = true;
+        return true;
+    }
+    false
+}
+
+fn parse_import_line(trimmed: &str) -> Option<String> {
+    let rest = trimmed
+        .strip_prefix("public import ")
+        .or_else(|| trimmed.strip_prefix("private import "))
+        .or_else(|| trimmed.strip_prefix("import "))?;
+    let mod_name = rest.split_whitespace().next()?;
+    (!mod_name.is_empty()).then(|| mod_name.to_string())
+}
+
+fn is_doc_or_attr_start(trimmed: &str) -> bool {
+    trimmed.starts_with("/--") || trimmed.starts_with("/-") || trimmed.starts_with("@[")
+}
+
+fn handle_col0_line_comment(st: &mut ModuleParseState, line: &str) {
+    if let Some(ref mut decl) = st.active_decl {
+        decl.lines.push(line.to_string());
+    }
+}
+
+fn try_handle_col0_scope_or_directive(
+    st: &mut ModuleParseState,
+    line: &str,
+    trimmed: &str,
+) -> Result<Option<bool>> {
+    if let Some(ns) = trimmed.strip_prefix("namespace ") {
+        st.flush_active_decl();
+        st.pending_prefix.clear();
+        st.seen_body_item = true;
+        let parts: Vec<String> = ns
+            .trim()
+            .split('.')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if parts.is_empty() {
+            bail!(
+                "empty `namespace` declaration in module `{}`",
+                st.module_name
+            );
+        }
+        st.scope_stack.push(ScopeFrame::Namespace(parts));
+        st.items.push(ModuleItem::ScopeLine(line.to_string()));
+        return Ok(Some(true));
+    }
+    if trimmed == "section" || trimmed.starts_with("section ") {
+        st.flush_active_decl();
+        st.pending_prefix.clear();
+        st.seen_body_item = true;
+        let sec_name = trimmed
+            .strip_prefix("section ")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        st.scope_stack.push(ScopeFrame::Section(sec_name));
+        st.items.push(ModuleItem::ScopeLine(line.to_string()));
+        return Ok(Some(true));
+    }
+    if trimmed == "end" || trimmed.starts_with("end ") {
+        st.flush_active_decl();
+        st.pending_prefix.clear();
+        pop_scope_frame(st, trimmed)?;
+        st.items.push(ModuleItem::ScopeLine(line.to_string()));
+        return Ok(Some(true));
+    }
+    if is_directive_line(trimmed) {
+        st.flush_active_decl();
+        st.pending_prefix.clear();
+        if !st.seen_body_item && st.scope_stack.is_empty() {
+            st.header_directives.push(trimmed.to_string());
+        } else {
+            st.items.push(ModuleItem::Directive(line.to_string()));
+        }
+        return Ok(Some(true));
+    }
+    Ok(None)
+}
+
+fn pop_scope_frame(st: &mut ModuleParseState, trimmed: &str) -> Result<()> {
+    let Some(frame) = st.scope_stack.pop() else {
+        bail!(
+            "unbalanced `{trimmed}` with no matching namespace/section in module `{}`",
+            st.module_name
+        );
+    };
+    let end_name = trimmed.strip_prefix("end ").map(str::trim);
+    match (&frame, end_name) {
+        (ScopeFrame::Namespace(parts), Some(given)) => {
+            let expected = parts.join(".");
+            if given != expected {
+                bail!(
+                    "mismatched `end {given}` for `namespace {expected}` in module `{}`",
+                    st.module_name
+                );
+            }
+        }
+        (ScopeFrame::Namespace(parts), None) => {
+            bail!(
+                "bare `end` cannot close `namespace {}` in module `{}`",
+                parts.join("."),
+                st.module_name
+            );
+        }
+        (ScopeFrame::Section(Some(sec)), Some(given)) if sec != given => {
+            bail!(
+                "mismatched `end {given}` for `section {sec}` in module `{}`",
+                st.module_name
+            );
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn is_directive_line(trimmed: &str) -> bool {
+    trimmed.starts_with("open ")
+        || trimmed.starts_with("set_option ")
+        || trimmed.starts_with("universe ")
+        || trimmed.starts_with("variable ")
+        || trimmed.starts_with("attribute ")
+}
+
+fn handle_decl_or_body_line(st: &mut ModuleParseState, line: &str, trimmed: &str, col0: bool) {
+    if st.in_mutual {
+        if let Some(ref mut decl) = st.active_decl {
+            decl.lines.push(line.to_string());
+        }
+        if col0 && trimmed == "end" {
+            st.in_mutual = false;
+            st.flush_active_decl();
+        }
+        return;
+    }
+
+    if col0 && is_top_level_decl_start(trimmed) {
+        st.flush_active_decl();
+        st.seen_body_item = true;
+        let mut lines = std::mem::take(&mut st.pending_prefix);
+        lines.push(line.to_string());
+        if trimmed == "mutual" {
+            st.in_mutual = true;
+        }
+        st.active_decl = Some(ActiveDecl {
+            lines,
+            ns_prefix: st.active_ns_prefix(),
+        });
+        return;
+    }
+
+    if let Some(ref mut decl) = st.active_decl {
+        decl.lines.push(line.to_string());
+    } else if !trimmed.is_empty() {
+        st.pending_prefix.push(line.to_string());
+    }
+}
+
+fn is_top_level_decl_start(trimmed: &str) -> bool {
+    if trimmed == "mutual" {
+        return true;
+    }
+    let rest = strip_decl_modifiers(trimmed);
+    for kw in [
+        "def",
+        "abbrev",
+        "theorem",
+        "lemma",
+        "structure",
+        "inductive",
+        "class",
+        "instance",
+        "impl_def",
+        "axiom",
+        "opaque",
+    ] {
+        if rest == kw || rest.starts_with(&format!("{kw} ")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_decl_modifiers(mut s: &str) -> &str {
+    loop {
+        let mut changed = false;
+        for modifier in [
+            "private ",
+            "protected ",
+            "public ",
+            "noncomputable ",
+            "partial ",
+            "unsafe ",
+            "meta ",
+            "local ",
+            "scoped ",
+        ] {
+            if let Some(after) = s.strip_prefix(modifier) {
+                s = after.trim_start();
+                changed = true;
+            }
+        }
+        if !changed {
+            return s;
+        }
+    }
+}
+
+fn update_block_comment_depth(line: &str, mut depth: usize) -> usize {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_string = false;
+    while i < bytes.len() {
+        if depth == 0 {
+            if !in_string && bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                break;
+            }
+            if bytes[i] == b'"' {
+                in_string = !in_string;
+                i += 1;
+                continue;
+            }
+            if in_string && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+        }
+        if !in_string && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'-') {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if !in_string && depth > 0 && bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'/') {
+            depth -= 1;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    depth
+}
+
+fn build_decl_item(text: String, ns_prefix: &[String]) -> ModuleItem {
+    let (rust_doc_path, source_file, source_line, source_col) = extract_doc_metadata(&text);
+    let (is_impl_def, short_name) = extract_decl_kind_and_name(&text);
+    let fqn = short_name.as_ref().map(|short| {
+        if ns_prefix.is_empty() {
+            short.clone()
+        } else {
+            format!("{}.{short}", ns_prefix.join("."))
+        }
+    });
+    ModuleItem::Decl {
+        text,
+        short_name,
+        fqn,
+        rust_doc_path,
+        source_file,
+        source_line,
+        source_col,
+        is_impl_def,
+    }
+}
+
+fn extract_doc_metadata(
+    text: &str,
+) -> (Option<String>, Option<String>, Option<usize>, Option<usize>) {
+    let mut rust_doc_path = None;
+    let mut source_file = None;
+    let mut source_line = None;
+    let mut source_col = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if rust_doc_path.is_none() {
+            if let Some(bracket_start) = trimmed.find('[') {
+                if trimmed.starts_with("/--") || trimmed.starts_with("Trait ") {
+                    if let Some(bracket_end) = trimmed[bracket_start + 1..].find(']') {
+                        let candidate =
+                            &trimmed[bracket_start + 1..bracket_start + 1 + bracket_end];
+                        if candidate.contains("::") {
+                            rust_doc_path = Some(candidate.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if source_file.is_none() {
+            if let Some(pos) = trimmed.find("Source:") {
+                if let Some(span) = crate::diagnostics::parse_aeneas_source_span(&trimmed[pos..]) {
+                    source_file = Some(span.file);
+                    source_line = span.line;
+                    source_col = span.col;
+                }
+            }
+        }
+    }
+    (rust_doc_path, source_file, source_line, source_col)
+}
+
+fn extract_decl_kind_and_name(block: &str) -> (bool, Option<String>) {
+    let lines: Vec<&str> = block.lines().collect();
+    let Some(header_idx) = find_decl_header_index(&lines) else {
+        return (false, None);
+    };
+    let rest = strip_decl_modifiers(lines[header_idx].trim());
+    let is_impl_def = rest == "impl_def" || rest.starts_with("impl_def ");
+    let mut tokens = Vec::new();
+    for line in &lines[header_idx..] {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("--") {
+            continue;
+        }
+        let s = if tokens.is_empty() {
+            strip_decl_modifiers(t)
+        } else {
+            t
+        };
+        for tok in s.split(|c: char| c.is_whitespace() || c == '(' || c == '{' || c == ':') {
+            if !tok.is_empty() {
+                tokens.push(tok);
+            }
+        }
+        if tokens.len() >= 2 {
+            break;
+        }
+    }
+    let name = match tokens.first().copied() {
+        Some(
+            "def" | "abbrev" | "theorem" | "lemma" | "structure" | "inductive" | "class"
+            | "impl_def" | "axiom" | "opaque",
+        ) => tokens.get(1).map(|s| (*s).to_string()),
+        _ => None,
+    };
+    (is_impl_def, name)
+}
+
+fn find_decl_header_index(lines: &[&str]) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if depth > 0 {
+            depth = update_block_comment_depth(line, depth);
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with("--") {
+            continue;
+        }
+        if trimmed.starts_with("/-") {
+            depth = update_block_comment_depth(line, depth);
+            continue;
+        }
+        if trimmed.starts_with("@[") {
+            continue;
+        }
+        return Some(idx);
+    }
+    None
+}
+
+fn render_ordered_modules(
+    ordered_names: &[String],
+    modules: &BTreeMap<String, ParsedLeanModule>,
+    profile: RuntimeProfile,
+    keep_trait_impls: bool,
+    only_defs: &[String],
+) -> Result<AssembledExtraction> {
+    let filter_set: BTreeSet<&str> = only_defs.iter().map(String::as_str).collect();
+    let mut external_imports: Vec<String> = Vec::new();
+    let mut seen_fqns: BTreeMap<String, String> = BTreeMap::new();
+    let mut declarations: Vec<ExtractedLeanDecl> = Vec::new();
+    let mut rendered_sections: Vec<String> = Vec::new();
+
+    for mod_name in ordered_names {
+        let parsed = &modules[mod_name];
+        for imp in &parsed.external_imports {
+            if !external_imports.contains(imp) {
+                external_imports.push(imp.clone());
+            }
+        }
+        let rendered = render_single_module(
+            parsed,
+            profile,
+            keep_trait_impls,
+            &filter_set,
+            &mut seen_fqns,
+            &mut declarations,
+        )?;
+        if !rendered.is_empty() {
+            rendered_sections.push(rendered);
+        }
+    }
+
+    Ok(AssembledExtraction {
+        modules: ordered_names.to_vec(),
+        external_imports,
+        body: rendered_sections.join("\n\n"),
+        declarations,
+    })
+}
+
+fn render_single_module(
+    parsed: &ParsedLeanModule,
+    profile: RuntimeProfile,
+    keep_trait_impls: bool,
+    only_defs: &BTreeSet<&str>,
+    seen_fqns: &mut BTreeMap<String, String>,
+    declarations: &mut Vec<ExtractedLeanDecl>,
+) -> Result<String> {
+    let mut body_parts: Vec<String> = Vec::new();
+    let mut kept_any_decl = false;
+
+    for item in &parsed.items {
+        if let Some(chunk) = render_module_item(
+            item,
+            &parsed.name,
+            profile,
+            keep_trait_impls,
+            only_defs,
+            seen_fqns,
+            declarations,
+            &mut kept_any_decl,
+        )? {
+            body_parts.push(chunk);
+        }
+    }
+
+    if !kept_any_decl {
+        return Ok(String::new());
+    }
+
+    Ok(wrap_module_section(parsed, profile, &body_parts))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_module_item(
+    item: &ModuleItem,
+    mod_name: &str,
+    profile: RuntimeProfile,
+    keep_trait_impls: bool,
+    only_defs: &BTreeSet<&str>,
+    seen_fqns: &mut BTreeMap<String, String>,
+    declarations: &mut Vec<ExtractedLeanDecl>,
+    kept_any_decl: &mut bool,
+) -> Result<Option<String>> {
+    match item {
+        ModuleItem::Directive(line) => {
+            Ok(directive_allowed_for_profile(line.trim(), profile).then(|| line.clone()))
+        }
+        ModuleItem::ScopeLine(line) => Ok(Some(line.clone())),
+        ModuleItem::Decl {
+            text,
+            short_name,
+            fqn,
+            rust_doc_path,
+            source_file,
+            source_line,
+            source_col,
+            is_impl_def,
+        } => {
+            if !should_keep_decl(
+                short_name.as_deref(),
+                fqn.as_deref(),
+                *is_impl_def,
+                profile,
+                keep_trait_impls,
+                only_defs,
+            ) {
+                return Ok(None);
+            }
+            if let Some(ref full_name) = fqn {
+                register_unique_decl(
+                    full_name,
+                    mod_name,
+                    rust_doc_path,
+                    source_file,
+                    *source_line,
+                    *source_col,
+                    seen_fqns,
+                    declarations,
+                )?;
+            }
+            let cleaned = if profile == RuntimeProfile::MinimalPrelude {
+                strip_minimal_aeneas_attributes(text)
+            } else {
+                text.clone()
+            };
+            if cleaned.trim().is_empty() {
+                return Ok(None);
+            }
+            *kept_any_decl = true;
+            Ok(Some(cleaned))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_unique_decl(
+    full_name: &str,
+    mod_name: &str,
+    rust_doc_path: &Option<String>,
+    source_file: &Option<String>,
+    source_line: Option<usize>,
+    source_col: Option<usize>,
+    seen_fqns: &mut BTreeMap<String, String>,
+    declarations: &mut Vec<ExtractedLeanDecl>,
+) -> Result<()> {
+    if let Some(prev_mod) = seen_fqns.insert(full_name.to_string(), mod_name.to_string()) {
+        bail!(
+            "ambiguous duplicate Lean declaration `{full_name}` defined in `{prev_mod}` and `{mod_name}`"
+        );
+    }
+    declarations.push(ExtractedLeanDecl {
+        lean_fqn: full_name.to_string(),
+        module_name: mod_name.to_string(),
+        rust_doc_path: rust_doc_path.clone(),
+        source_file: source_file.clone(),
+        source_line,
+        source_col,
+    });
+    Ok(())
+}
+
+fn wrap_module_section(
+    parsed: &ParsedLeanModule,
+    profile: RuntimeProfile,
+    body_parts: &[String],
+) -> String {
+    let sec_id = sanitize_section_ident(&parsed.name);
+    let mut lines = Vec::new();
+    lines.push(format!("{MODULE_MARKER_PREFIX} {}]", parsed.name));
+    if parsed.noncomputable_section && profile == RuntimeProfile::AeneasCore {
+        lines.push(format!("noncomputable section {sec_id}"));
+    } else {
+        lines.push(format!("section {sec_id}"));
+    }
+    for dir in &parsed.header_directives {
+        if directive_allowed_for_profile(dir, profile) {
+            lines.push(dir.clone());
+        }
+    }
+    lines.push(String::new());
+    lines.push(body_parts.join("\n\n"));
+    lines.push(format!("end {sec_id}"));
+    lines.join("\n")
+}
+
+fn sanitize_section_ident(mod_name: &str) -> String {
+    let mut out = String::from("__gp_mod_");
+    for ch in mod_name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+fn directive_allowed_for_profile(trimmed: &str, profile: RuntimeProfile) -> bool {
+    if profile == RuntimeProfile::AeneasCore {
+        return true;
+    }
+    if AENEAS_PRELUDE_OPEN_LINES.contains(&trimmed) {
+        return false;
+    }
+    if trimmed.starts_with("set_option linter.") {
+        return false;
+    }
+    true
+}
+
+fn should_keep_decl(
+    short_name: Option<&str>,
+    fqn: Option<&str>,
+    is_impl_def: bool,
+    profile: RuntimeProfile,
+    keep_trait_impls: bool,
+    only_defs: &BTreeSet<&str>,
+) -> bool {
+    // Under `aeneas_core`, NEVER filter trait impls or `impl_def`.
+    // Under `minimal_prelude`, ONLY filter standard compiler/derive core trait impls when
+    // `!keep_trait_impls`; business trait impls are NEVER blindly filtered.
+    if profile == RuntimeProfile::MinimalPrelude
+        && !keep_trait_impls
+        && is_standard_core_derive_decl(short_name, is_impl_def)
+    {
+        return false;
+    }
+    if only_defs.is_empty() {
+        return true;
+    }
+    match (short_name, fqn) {
+        (Some(s), Some(f)) => only_defs.contains(s) || only_defs.contains(f),
+        (Some(s), None) => only_defs.contains(s),
+        _ => true,
+    }
+}
+
+fn is_standard_core_derive_decl(short_name: Option<&str>, is_impl_def: bool) -> bool {
+    let Some(name) = short_name else {
+        return is_impl_def;
+    };
+    if let Some((_, after)) = name.split_once(".Insts.") {
+        let trait_seg = after.split('.').next().unwrap_or(after);
+        return STANDARD_CORE_DERIVE_INST_PREFIXES
+            .iter()
+            .any(|prefix| trait_seg.starts_with(prefix));
+    }
+    false
+}
+
+fn strip_minimal_aeneas_attributes(block: &str) -> String {
     block
         .lines()
         .filter(|line| !line.trim_start().starts_with("@[discriminant "))
@@ -600,68 +1649,29 @@ fn strip_aeneas_attributes(block: String) -> String {
         .join("\n")
 }
 
-fn keep_declaration(block: &str, skip_trait_impls: bool, only_defs: &BTreeSet<&str>) -> bool {
-    let decl_line = find_decl_header_line(block);
-    let Some(header) = decl_line else {
-        return false;
+/// Clean a single Lean module string using the blank-line-safe, scope-preserving parser.
+/// Preserves real `open`/`namespace` scopes and internal blank lines inside declarations.
+pub fn clean_extracted_module(
+    source: &str,
+    _crate_ns: &str,
+    skip_core_derive_impls: bool,
+    only_defs: &[String],
+) -> String {
+    let Ok(parsed) = parse_lean_module("Module", source) else {
+        return String::new();
     };
-    if skip_trait_impls && is_trait_impl_declaration(header) {
-        return false;
-    }
-    if only_defs.is_empty() {
-        return true;
-    }
-    extract_def_name(header)
-        .map(|name| only_defs.contains(name.as_str()))
-        .unwrap_or(true)
-}
-
-fn find_decl_header_line(block: &str) -> Option<&str> {
-    let mut in_doc_comment = false;
-    for line in block.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("--") {
-            continue;
-        }
-        if in_doc_comment {
-            if trimmed.contains("-/") {
-                in_doc_comment = false;
-            }
-            continue;
-        }
-        if trimmed.starts_with("/-") {
-            if !trimmed.contains("-/") {
-                in_doc_comment = true;
-            }
-            continue;
-        }
-        if trimmed.starts_with("@[") {
-            continue;
-        }
-        return Some(trimmed);
-    }
-    None
-}
-
-fn is_trait_impl_declaration(header: &str) -> bool {
-    if header.starts_with("impl_def ") {
-        return true;
-    }
-    if let Some(name) = extract_def_name(header) {
-        return name.contains(".Insts.");
-    }
-    false
-}
-
-fn extract_def_name(header: &str) -> Option<String> {
-    let rest = header
-        .strip_prefix("def ")
-        .or_else(|| header.strip_prefix("partial def "))
-        .or_else(|| header.strip_prefix("noncomputable def "))?;
-    let name = rest
-        .split(|c: char| c.is_whitespace() || c == '(' || c == '{' || c == ':')
-        .next()?;
-    (!name.is_empty()).then(|| name.to_string())
+    let filter_set: BTreeSet<&str> = only_defs.iter().map(String::as_str).collect();
+    let mut seen = BTreeMap::new();
+    let mut decls = Vec::new();
+    render_single_module(
+        &parsed,
+        RuntimeProfile::MinimalPrelude,
+        !skip_core_derive_impls,
+        &filter_set,
+        &mut seen,
+        &mut decls,
+    )
+    .unwrap_or_default()
 }
 
 /// Assemble the shared trusted `Model.lean` containing Prelude, extracted crate definitions,
@@ -672,21 +1682,38 @@ pub fn assemble_model_lean(
     extracted_body: &str,
     helpers: &[&str],
 ) -> String {
+    assemble_model_lean_with_imports(
+        prelude,
+        crate_ns,
+        extracted_body,
+        &[],
+        RuntimeProfile::MinimalPrelude,
+        helpers,
+    )
+}
+
+/// Assemble `Model.lean` while hoisting all required `import` directives to the top of the file
+/// and preserving module-scoped `open`/`set_option`/`namespace` sections from `extracted_body`.
+pub fn assemble_model_lean_with_imports(
+    prelude: &str,
+    crate_ns: &str,
+    extracted_body: &str,
+    external_imports: &[String],
+    profile: RuntimeProfile,
+    helpers: &[&str],
+) -> String {
+    let (imports, prelude_rest) = merge_model_imports(prelude, external_imports, profile);
     let mut parts = Vec::new();
-    let trimmed_prelude = prelude.trim_end();
+    if !imports.is_empty() {
+        let import_block: Vec<String> = imports.iter().map(|m| format!("import {m}")).collect();
+        parts.push(import_block.join("\n"));
+    }
+
+    let trimmed_prelude = prelude_rest.trim_end();
     if !trimmed_prelude.is_empty() {
         parts.push(trimmed_prelude.to_string());
     }
-
-    if prelude_leaves_namespace_open(trimmed_prelude, crate_ns) {
-        parts.push(format!("{}\n\nend {crate_ns}", extracted_body.trim()));
-    } else {
-        parts.push(format!(
-            "namespace {crate_ns}\n\n{}\n\nend {crate_ns}",
-            extracted_body.trim()
-        ));
-    }
-
+    push_assembled_body(&mut parts, trimmed_prelude, crate_ns, extracted_body.trim());
     for helper in helpers {
         let trimmed = helper.trim();
         if !trimmed.is_empty() {
@@ -695,6 +1722,58 @@ pub fn assemble_model_lean(
     }
 
     format!("{}\n", parts.join("\n\n"))
+}
+
+fn merge_model_imports(
+    prelude: &str,
+    external_imports: &[String],
+    profile: RuntimeProfile,
+) -> (Vec<String>, String) {
+    let (mut imports, rest) = split_prelude_imports(prelude);
+    if profile == RuntimeProfile::AeneasCore {
+        for imp in external_imports {
+            if !imports.contains(imp) {
+                imports.push(imp.clone());
+            }
+        }
+    }
+    (imports, rest)
+}
+
+fn push_assembled_body(
+    parts: &mut Vec<String>,
+    trimmed_prelude: &str,
+    crate_ns: &str,
+    trimmed_body: &str,
+) {
+    let ns_open = prelude_leaves_namespace_open(trimmed_prelude, crate_ns);
+    if trimmed_body.starts_with(MODULE_MARKER_PREFIX) {
+        if ns_open {
+            parts.push(format!("end {crate_ns}"));
+        }
+        parts.push(trimmed_body.to_string());
+    } else if ns_open {
+        parts.push(format!("{trimmed_body}\n\nend {crate_ns}"));
+    } else {
+        parts.push(format!(
+            "namespace {crate_ns}\n\n{trimmed_body}\n\nend {crate_ns}"
+        ));
+    }
+}
+
+fn split_prelude_imports(prelude: &str) -> (Vec<String>, String) {
+    let mut imports = Vec::new();
+    let mut rest = Vec::new();
+    for line in prelude.lines() {
+        if let Some(imp) = parse_import_line(line.trim()) {
+            if !imports.contains(&imp) {
+                imports.push(imp);
+            }
+        } else {
+            rest.push(line);
+        }
+    }
+    (imports, rest.join("\n"))
 }
 
 pub fn assemble_verify_lean(
@@ -887,6 +1966,9 @@ end sample_kernel
             "checked_add_exact",
             "saturating_sub_exact",
             "closure_slice_embargo_gap",
+            "embargo_gap_scan_exact",
+            "module_result_exact",
+            "trait_result_exact",
             "workspace_two_crate_consumer_sibling",
             "float_valid_quote_observed_trading",
         ] {
@@ -899,6 +1981,9 @@ end sample_kernel
             "range_exact",
             "checked_add_exact",
             "saturating_sub_exact",
+            "embargo_gap_scan_exact",
+            "module_result_exact",
+            "trait_result_exact",
         ] {
             let case = crate::corpus::find_corpus_case(pair_id).unwrap();
             assert!(
@@ -911,6 +1996,274 @@ end sample_kernel
             );
             assert!(case.spec_lean.is_some(), "{pair_id} missing Lean spec");
         }
+    }
+
+    #[test]
+    fn assembles_multi_module_graph_preserving_scopes_same_name_and_internal_blank_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let lean_root = dir.path().join("proofs/lean");
+        let ext = lean_root.join("DemoPkg/Extraction");
+        let assump = lean_root.join("DemoPkg/Assumptions");
+        fs::create_dir_all(&ext).unwrap();
+        fs::create_dir_all(&assump).unwrap();
+
+        fs::write(
+            assump.join("FunsExternal.lean"),
+            "module\npublic import Aeneas\npublic import CoreModels\n",
+        )
+        .unwrap();
+        fs::write(
+            ext.join("FunsExternal.lean"),
+            "module\npublic import DemoPkg.Assumptions.FunsExternal\n",
+        )
+        .unwrap();
+        fs::write(
+            ext.join("Alpha.lean"),
+            r#"module
+public import Aeneas
+public import CoreModels
+open CustomAlphaScope
+
+namespace alpha
+
+/-- [demo_pkg::alpha::eval]:
+    Source: 'src/alpha.rs', lines 3:0-7:1 -/
+def eval (x : Std.U32) : RustM Std.U32 := do
+  let y := x
+
+  ok y
+
+end alpha
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ext.join("Beta.lean"),
+            r#"module
+public import Aeneas
+public import CoreModels
+open CustomBetaScope
+
+namespace beta
+
+/-- [demo_pkg::beta::eval]:
+    Source: 'src/beta.rs', lines 3:0-7:1 -/
+def eval (x : Std.U32) : RustM Std.U32 := do
+  let z := x
+
+  ok z
+
+end beta
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ext.join("Funs.lean"),
+            r#"module
+public import Aeneas
+public import CoreModels
+public import DemoPkg.Extraction.Alpha
+public import DemoPkg.Extraction.Beta
+public import DemoPkg.Extraction.FunsExternal
+noncomputable section
+open alpha
+
+namespace demo_pkg
+
+/-- [demo_pkg::{impl demo_pkg::Evaluator for demo_pkg::PolicyA}::evaluate]:
+    Source: 'src/lib.rs', lines 10:4-12:5 -/
+def
+  PolicyA.Insts.Demo_pkgEvaluator.evaluate (x : Std.U32) : RustM Std.U32 := do
+  let r ← eval x
+
+  ok r
+
+end demo_pkg
+"#,
+        )
+        .unwrap();
+
+        let (assembled, ext_diags) = assemble_extraction_from_lean_root(
+            &lean_root,
+            "demo_pkg",
+            RuntimeProfile::AeneasCore,
+            false,
+            &[],
+        )
+        .unwrap();
+        assert!(ext_diags.is_empty());
+        // Topological order: Alpha, Beta, Assumptions.FunsExternal -> FunsExternal -> Funs
+        let pos_alpha = assembled
+            .modules
+            .iter()
+            .position(|m| m == "DemoPkg.Extraction.Alpha")
+            .unwrap();
+        let pos_beta = assembled
+            .modules
+            .iter()
+            .position(|m| m == "DemoPkg.Extraction.Beta")
+            .unwrap();
+        let pos_funs = assembled
+            .modules
+            .iter()
+            .position(|m| m == "DemoPkg.Extraction.Funs")
+            .unwrap();
+        assert!(pos_alpha < pos_funs);
+        assert!(pos_beta < pos_funs);
+
+        // Real imports/opens/namespaces and internal blank lines preserved
+        assert!(assembled.external_imports.contains(&"Aeneas".to_string()));
+        assert!(assembled
+            .external_imports
+            .contains(&"CoreModels".to_string()));
+        assert!(assembled.body.contains("open CustomAlphaScope"));
+        assert!(assembled.body.contains("open CustomBetaScope"));
+        assert!(assembled.body.contains("open alpha"));
+        assert!(assembled.body.contains("namespace alpha"));
+        assert!(assembled.body.contains("namespace beta"));
+        assert!(assembled.body.contains("let y := x\n\n  ok y"));
+        assert!(assembled.body.contains("let z := x\n\n  ok z"));
+
+        // Same-name `eval` in `alpha` vs `beta` kept distinct; wrapped multi-line business trait impl kept!
+        let fqns: Vec<&str> = assembled
+            .declarations
+            .iter()
+            .map(|d| d.lean_fqn.as_str())
+            .collect();
+        assert!(fqns.contains(&"alpha.eval"));
+        assert!(fqns.contains(&"beta.eval"));
+        assert!(fqns.contains(&"demo_pkg.PolicyA.Insts.Demo_pkgEvaluator.evaluate"));
+
+        // Model assembly hoists imports to top and preserves module sections
+        let model = assemble_model_lean_with_imports(
+            crate::runtime::AENEAS_CORE_PRELUDE,
+            "demo_pkg",
+            &assembled.body,
+            &assembled.external_imports,
+            RuntimeProfile::AeneasCore,
+            &[],
+        );
+        assert!(model.starts_with("import Aeneas\nimport CoreModels"));
+        assert!(model.contains("noncomputable section __gp_mod_DemoPkg_Extraction_Funs"));
+    }
+
+    #[test]
+    fn assembly_fails_closed_on_ambiguous_dirs_missing_dep_duplicate_fqn_and_external_stubs() {
+        // 1. Multiple candidate Extraction/ directories -> Fail-Closed
+        let dir_multi = tempfile::tempdir().unwrap();
+        let lr1 = dir_multi.path().join("proofs/lean");
+        fs::create_dir_all(lr1.join("PkgA/Extraction")).unwrap();
+        fs::create_dir_all(lr1.join("PkgB/Extraction")).unwrap();
+        fs::write(lr1.join("PkgA/Extraction/Funs.lean"), "def a := 1\n").unwrap();
+        fs::write(lr1.join("PkgB/Extraction/Funs.lean"), "def b := 2\n").unwrap();
+        let err_multi = assemble_extraction_from_lean_root(
+            &lr1,
+            "pkg_a",
+            RuntimeProfile::MinimalPrelude,
+            false,
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_multi.contains("ambiguous cargo-hax extraction output"),
+            "unexpected error: {err_multi}"
+        );
+
+        // 2. Missing dependency module -> Fail-Closed
+        let dir_dep = tempfile::tempdir().unwrap();
+        let lr2 = dir_dep.path().join("proofs/lean");
+        fs::create_dir_all(lr2.join("Pkg/Extraction")).unwrap();
+        fs::write(
+            lr2.join("Pkg/Extraction/Funs.lean"),
+            "import Pkg.Extraction.MissingTypes\nnamespace pkg\ndef f := 1\nend pkg\n",
+        )
+        .unwrap();
+        let err_dep = assemble_extraction_from_lean_root(
+            &lr2,
+            "pkg",
+            RuntimeProfile::MinimalPrelude,
+            false,
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_dep.contains("missing dependency module"),
+            "unexpected error: {err_dep}"
+        );
+
+        // 3. Ambiguous duplicate FQN across modules in same namespace -> Fail-Closed
+        let dir_dup = tempfile::tempdir().unwrap();
+        let lr3 = dir_dup.path().join("proofs/lean");
+        fs::create_dir_all(lr3.join("Pkg/Extraction")).unwrap();
+        fs::write(
+            lr3.join("Pkg/Extraction/Types.lean"),
+            "namespace pkg\ndef collide := 1\nend pkg\n",
+        )
+        .unwrap();
+        fs::write(
+            lr3.join("Pkg/Extraction/Funs.lean"),
+            "import Pkg.Extraction.Types\nnamespace pkg\ndef collide := 2\nend pkg\n",
+        )
+        .unwrap();
+        let err_dup = assemble_extraction_from_lean_root(
+            &lr3,
+            "pkg",
+            RuntimeProfile::MinimalPrelude,
+            false,
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_dup.contains("ambiguous duplicate Lean declaration `pkg.collide`"),
+            "unexpected error: {err_dup}"
+        );
+
+        // 4. Multi-file with FunsExternal containing axiom or sorry -> MissingExternalDef rejected
+        let dir_ext = tempfile::tempdir().unwrap();
+        let lr4 = dir_ext.path().join("proofs/lean");
+        fs::create_dir_all(lr4.join("Pkg/Extraction")).unwrap();
+        fs::create_dir_all(lr4.join("Pkg/Assumptions")).unwrap();
+        fs::write(
+            lr4.join("Pkg/Assumptions/FunsExternal.lean"),
+            "module\ndef ext_stub : Nat := by sorry\n",
+        )
+        .unwrap();
+        fs::write(
+            lr4.join("Pkg/Extraction/FunsExternal.lean"),
+            "module\npublic import Pkg.Assumptions.FunsExternal\n",
+        )
+        .unwrap();
+        fs::write(
+            lr4.join("Pkg/Extraction/Funs.lean"),
+            "import Pkg.Extraction.FunsExternal\nnamespace pkg\ndef f := 1\nend pkg\n",
+        )
+        .unwrap();
+        let (_asm, diags) =
+            assemble_extraction_from_lean_root(&lr4, "pkg", RuntimeProfile::AeneasCore, false, &[])
+                .unwrap();
+        assert!(!diags.is_empty());
+        assert_eq!(
+            diags[0].category,
+            crate::diagnostics::RootCauseCategory::MissingExternalDef
+        );
+
+        // 5. Business trait impl is NOT blindly filtered even in minimal_prelude
+        let business_sample = r#"
+namespace demo
+def Policy.Insts.DemoEvaluator.evaluate (x : Std.U32) : RustM Std.U32 := do
+  ok x
+
+impl_def Policy.Insts.CoreCloneClone : core.clone.Clone Policy := {
+  clone := Policy.Insts.CoreCloneClone.clone
+}
+end demo
+"#;
+        let cleaned_min = clean_extracted_module(business_sample, "demo", true, &[]);
+        assert!(cleaned_min.contains("Policy.Insts.DemoEvaluator.evaluate"));
+        assert!(!cleaned_min.contains("CoreCloneClone"));
     }
 
     #[test]

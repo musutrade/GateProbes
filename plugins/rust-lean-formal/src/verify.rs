@@ -10,8 +10,8 @@ use crate::contract::{
     verify_against_baseline_with_profile, BaselineAudit, ResolvedContract, STARTER_THEOREM_NAME,
 };
 use crate::coverage::{
-    evaluate_obligation_coverage, parse_charon_llbc_functions, scan_rust_crate_functions,
-    CoverageEvalInput, CoverageReport, PendingObligation,
+    build_lean_const_map, evaluate_obligation_coverage, parse_charon_llbc_with_context,
+    scan_rust_crate_full, CoverageEvalInput, CoverageReport, PendingObligation,
 };
 use crate::diagnostics::{
     classify_extract_diagnostics, classify_lean_diagnostics, detect_forbidden_lean_constructs,
@@ -19,7 +19,8 @@ use crate::diagnostics::{
     StructuredDiagnostic,
 };
 use crate::extract::{
-    prepare_isolated_crate, run_extraction_and_lean, run_hax_extraction, ExtractionResult,
+    prepare_isolated_crate, run_extraction_and_lean, run_hax_extraction, ExtractedLeanDecl,
+    ExtractionResult,
 };
 use crate::process::tail_chars;
 use crate::runtime::{sha256_bytes, RuntimeBundleInspection, RuntimeProbeReport, RuntimeProfile};
@@ -339,6 +340,7 @@ fn run_strict_or_critical(
         crate_ns: &crate_ns,
         prelude_text,
         extracted_body: &extracted_body,
+        external_imports: &extracted.external_imports,
         spec_texts,
         contract,
         mode: ctx.cfg.mode,
@@ -353,6 +355,7 @@ fn run_strict_or_critical(
         &crate_ns,
         contract,
         ctx.cfg.baseline_contract.as_ref(),
+        &extracted.extracted_decls,
         &cmp.proved_theorems,
         &cmp.elaborated_type_constants,
     );
@@ -707,34 +710,42 @@ fn run_coverage_phase(
     crate_ns: &str,
     contract: &ResolvedContract,
     baseline_contract: Option<&ResolvedContract>,
+    extracted_decls: &[ExtractedLeanDecl],
     proved_theorems: &std::collections::BTreeSet<String>,
     elaborated_type_constants: &BTreeMap<String, std::collections::BTreeSet<String>>,
 ) -> Option<CoverageReport> {
     if !contract.coverage.enabled {
         return None;
     }
-    let syn_fns = match scan_rust_crate_functions(isolated_crate_dir, crate_ns, &contract.coverage)
-    {
-        Ok(fns) => fns,
+    let syn_scan = match scan_rust_crate_full(isolated_crate_dir, crate_ns, &contract.coverage) {
+        Ok(scan) => scan,
         Err(err) => {
             return Some(failed_coverage_report(format!("syn scan failed: {err}")));
         }
     };
-    let (llbc_path, llbc_fns) =
-        match parse_charon_llbc_functions(isolated_crate_dir, crate_ns, &syn_fns) {
-            Ok(pair) => pair,
-            Err(err) => {
-                return Some(failed_coverage_report(format!(
-                    "Charon LLBC verification failed: {err}"
-                )));
-            }
-        };
+    let llbc = match parse_charon_llbc_with_context(
+        isolated_crate_dir,
+        crate_ns,
+        &syn_scan.all_fns,
+        &syn_scan.derive_spans,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            return Some(failed_coverage_report(format!(
+                "Charon LLBC verification failed: {err}"
+            )));
+        }
+    };
+    let lean_const_by_function =
+        build_lean_const_map(&llbc.functions, &syn_scan.all_fns, extracted_decls);
     Some(evaluate_obligation_coverage(&CoverageEvalInput {
         contract,
         baseline_contract,
-        syn_fns: &syn_fns,
-        llbc_fns: &llbc_fns,
-        llbc_path: Some(&llbc_path),
+        syn_fns: &syn_scan.filtered_fns,
+        llbc_fns: &llbc.functions,
+        llbc_path: Some(&llbc.llbc_path),
+        skipped_derived_helper_impls: llbc.skipped_derived_helper_impls,
+        lean_const_by_function: &lean_const_by_function,
         proved_theorems,
         elaborated_type_constants,
     }))
