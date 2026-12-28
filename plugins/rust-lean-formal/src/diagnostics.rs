@@ -890,6 +890,19 @@ fn strip_lean_guillemets(src: &str) -> String {
     src.chars().filter(|&c| c != '«' && c != '»').collect()
 }
 
+const DECL_MODIFIERS: &[&str] = &[
+    "private",
+    "protected",
+    "noncomputable",
+    "unsafe",
+    "partial",
+    "nonrec",
+    "public",
+    "meta",
+    "local",
+    "scoped",
+];
+
 #[allow(clippy::too_many_arguments)]
 fn process_compat_alias_segment(
     file_label: &str,
@@ -902,6 +915,21 @@ fn process_compat_alias_segment(
     diags: &mut Vec<StructuredDiagnostic>,
 ) {
     let rest = strip_decl_modifiers_loop(trimmed);
+    if rest.is_empty() {
+        return;
+    }
+    if rest == "mutual" {
+        let entry =
+            if state.active_cmd == ActiveUserCmd::PendingWeakNsCmd && !state.weak_ns.is_empty() {
+                UserScopeEntry::Namespace(std::mem::take(&mut state.weak_ns))
+            } else {
+                state.weak_ns.clear();
+                UserScopeEntry::Section(None)
+            };
+        state.scope_stack.push(entry);
+        state.active_cmd = ActiveUserCmd::None;
+        return;
+    }
 
     if let Some((kw, tail)) = match_keyword_prefix(rest, META_OR_INSTANCE_KEYWORDS, true) {
         let effective_ns = active_ns_for_new_cmd(active_ns, state);
@@ -1130,8 +1158,9 @@ fn check_compat_alias_target(
     ns_stack: &[String],
     diags: &mut Vec<StructuredDiagnostic>,
 ) {
-    let cleaned = raw_name.strip_prefix("_root_.").unwrap_or(raw_name);
-    let fqn = if raw_name.starts_with("_root_.") || ns_stack.is_empty() {
+    let normalized = normalize_lean_decl_id(raw_name);
+    let cleaned = normalized.strip_prefix("_root_.").unwrap_or(normalized);
+    let fqn = if normalized.starts_with("_root_.") || ns_stack.is_empty() {
         cleaned.to_string()
     } else {
         format!("{}.{cleaned}", ns_stack.join("."))
@@ -1144,6 +1173,11 @@ fn check_compat_alias_target(
             &format!("{kw} {fqn}"),
         ));
     }
+}
+
+fn normalize_lean_decl_id(raw: &str) -> &str {
+    let without_univ = raw.split(".{").next().unwrap_or(raw);
+    without_univ.trim_end_matches('.')
 }
 
 fn is_forbidden_compat_alias_fqn(fqn: &str) -> bool {
@@ -1224,19 +1258,12 @@ fn line_has_decl_construct(line: &str, kw: &str) -> bool {
 fn strip_decl_modifiers_loop(mut rest: &str) -> &str {
     loop {
         let mut changed = false;
-        for modifier in [
-            "private ",
-            "protected ",
-            "noncomputable ",
-            "unsafe ",
-            "partial ",
-            "public ",
-            "meta ",
-            "local ",
-            "scoped ",
-        ] {
-            if let Some(after) = rest.strip_prefix(modifier) {
-                rest = after.trim_start();
+        for &modifier in DECL_MODIFIERS {
+            if rest == modifier {
+                return "";
+            }
+            if let Some(after) = strip_kw_ws(rest, modifier) {
+                rest = after;
                 changed = true;
             }
         }
@@ -1248,7 +1275,7 @@ fn strip_decl_modifiers_loop(mut rest: &str) -> &str {
 
 fn has_decl_keyword(trimmed: &str, kw: &str) -> bool {
     let rest = strip_decl_modifiers_loop(trimmed);
-    rest == kw || rest.starts_with(&format!("{kw} "))
+    rest == kw || strip_kw_ws(rest, kw).is_some()
 }
 
 fn contains_lean_word(text: &str, word: &str) -> bool {
@@ -1431,10 +1458,11 @@ fn parse_external_decl_start(trimmed: &str) -> Option<(&'static str, Option<Stri
 }
 
 fn first_lean_decl_token(s: &str) -> Option<String> {
-    let tok = s
+    let raw = s
         .trim_start()
-        .split(|c: char| c.is_whitespace() || c == '(' || c == '{' || c == ':')
+        .split(|c: char| c.is_whitespace() || c == '(' || c == '{' || c == '[' || c == ':')
         .next()?;
+    let tok = normalize_lean_decl_id(raw);
     (!tok.is_empty()).then(|| tok.to_string())
 }
 
@@ -1782,6 +1810,15 @@ theorem i64_exact (x lo hi : Std.I64) : clamp_method_i64.clamp_fn x lo hi = ok x
             // Attribute argument referencing `GateProbesCompat` (including guillemet escape)
             "@[inherit_doc GateProbesCompat.NativeClamp.ClampScope]\ndef benign_doc_holder : Nat := 0\n",
             "@[inherit_doc «GateProbesCompat».NativeClamp.ClampScope]\ndef benign_doc_holder2 : Nat := 0\n",
+            // `with_weak_namespace` + standalone/multi-line `declModifiers` + `@[...]`
+            "with_weak_namespace CoreModels.core.cmp.Ord\n  noncomputable\n  abbrev clamp := CoreModels.core.cmp.clamp\n",
+            "with_weak_namespace CoreModels.core.cmp.Ord\n  @[inline]\n  private\n  noncomputable\n  nonrec\n  abbrev\n    clamp := CoreModels.core.cmp.clamp\n",
+            "with_weak_namespace CoreModels.core.cmp.Ord\n  mutual\n    def clamp := CoreModels.core.cmp.clamp\n  end\n",
+            // Lean `declId` universe parameter suffixes `.{u}` / `.{u, v}`
+            "abbrev CoreModels.core.cmp.Ord.clamp.{u} := CoreModels.core.cmp.clamp\n",
+            "abbrev CoreModels.core.cmp.Ord.clamp.{u, v} := CoreModels.core.cmp.clamp\n",
+            "namespace CoreModels.core.cmp.Ord\nabbrev clamp.{u} := CoreModels.core.cmp.clamp\nend CoreModels.core.cmp.Ord\n",
+            "with_weak_namespace CoreModels.core.cmp.Ord\n  noncomputable\n  abbrev clamp.{u} := CoreModels.core.cmp.clamp\n",
         ];
         for attack in attacks {
             let diags =
@@ -1793,11 +1830,14 @@ theorem i64_exact (x lo hi : Std.I64) : clamp_method_i64.clamp_fn x lo hi = ok x
             assert_eq!(diags[0].category, RootCauseCategory::ForbiddenConstruct);
         }
 
-        // `with_weak_namespace` only applies to its single command; a subsequent top-level benign
-        // `clamp` outside `Ord` namespace + proof referencing `core.cmp.Ord.clamp` remain allowed.
+        // `with_weak_namespace` (including multi-line modifiers) only applies to its single
+        // command; a subsequent top-level benign `clamp` outside `Ord` namespace + proof
+        // referencing `core.cmp.Ord.clamp` remain allowed.
         let scoped_benign = r#"
 with_weak_namespace CoreModels.core.cmp.Ord
-  theorem benign_ord_helper : True := trivial
+  private
+  noncomputable
+  theorem benign_ord_helper.{u} : True := trivial
 
 def clamp (x : Nat) : Nat := x
 

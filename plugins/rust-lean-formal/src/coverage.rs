@@ -2986,7 +2986,7 @@ pub fn verify_llbc_native_clamp_json(
     let mut visited_funs = BTreeSet::new();
 
     for (idx, decl) in ctx.fun_decls.iter().enumerate() {
-        if !is_local_fun_decl(decl) {
+        if !classify_llbc_decl_locality(decl, "fun_decls", idx, &mut rejected_calls) {
             continue;
         }
         visited_funs.insert(idx);
@@ -3037,16 +3037,7 @@ fn audit_local_global_decls(
     rejected: &mut Vec<String>,
 ) {
     for (idx, gd) in ctx.global_decls.iter().enumerate() {
-        if gd.is_null() {
-            continue;
-        }
-        if !gd.is_object() {
-            rejected.push(format!(
-                "LLBC `global_decls[{idx}]` is malformed non-object entry (failing closed under native_clamp_adapter)"
-            ));
-            continue;
-        }
-        if !is_local_fun_decl(gd) {
+        if !classify_llbc_decl_locality(gd, "global_decls", idx, rejected) {
             continue;
         }
         let gname = format_llbc_fun_display_name(gd);
@@ -3180,13 +3171,37 @@ fn collect_llbc_trait_ref_dedup_values<'a>(val: &'a Value, out: &mut BTreeMap<u6
     }
 }
 
-fn is_local_fun_decl(decl: &Value) -> bool {
-    !decl.is_null()
-        && decl
-            .get("item_meta")
-            .and_then(|m| m.get("is_local"))
-            .and_then(Value::as_bool)
-            == Some(true)
+fn classify_llbc_decl_locality(
+    decl: &Value,
+    table: &str,
+    idx: usize,
+    rejected: &mut Vec<String>,
+) -> bool {
+    if decl.is_null() {
+        return false;
+    }
+    if !decl.is_object() {
+        rejected.push(format!(
+            "LLBC `{table}[{idx}]` is malformed non-object entry (failing closed under native_clamp_adapter)"
+        ));
+        return false;
+    }
+    let Some(item_meta) = decl.get("item_meta").and_then(Value::as_object) else {
+        rejected.push(format!(
+            "LLBC `{table}[{idx}]` is missing object `item_meta` (failing closed under native_clamp_adapter)"
+        ));
+        return false;
+    };
+    match item_meta.get("is_local").and_then(Value::as_bool) {
+        Some(true) => true,
+        Some(false) => false,
+        None => {
+            rejected.push(format!(
+                "LLBC `{table}[{idx}]` is missing boolean `item_meta.is_local` (failing closed under native_clamp_adapter)"
+            ));
+            false
+        }
+    }
 }
 
 fn format_llbc_fun_display_name(decl: &Value) -> String {
@@ -6603,7 +6618,7 @@ theorems = ["b_ok"]
                             },
                             "args": []
                         },
-                        "dest": { "kind": { "Local": 0 }, "ty": i64_ty }
+                        "dest": { "kind": { "Local": 0 }, "ty": i64_ty.clone() }
                     }
                 }
             }));
@@ -6616,5 +6631,75 @@ theorems = ["b_ok"]
             .rejected_calls
             .iter()
             .any(|r| r.contains("unresolvable method selector on trait")));
+
+        // Three-state `item_meta.is_local` checks on `global_decls` and `fun_decls`:
+        // 1) missing `is_local` on non-null global_decl -> fail closed
+        let mut missing_gd_local = mixed_fndef.clone();
+        missing_gd_local["translated"]["global_decls"][0]["item_meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("is_local");
+        let rep = verify_llbc_native_clamp_json(&missing_gd_local, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "global_decl missing item_meta.is_local must fail closed"
+        );
+        assert!(rep
+            .rejected_calls
+            .iter()
+            .any(|r| r.contains("global_decls[0]` is missing boolean `item_meta.is_local`")));
+
+        // 2) non-bool `is_local: "true"` on non-null global_decl -> fail closed
+        let mut str_gd_local = mixed_fndef.clone();
+        str_gd_local["translated"]["global_decls"][0]["item_meta"]["is_local"] =
+            serde_json::json!("true");
+        let rep = verify_llbc_native_clamp_json(&str_gd_local, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "global_decl with string item_meta.is_local must fail closed"
+        );
+        assert!(rep
+            .rejected_calls
+            .iter()
+            .any(|r| r.contains("global_decls[0]` is missing boolean `item_meta.is_local`")));
+
+        // 3) missing `is_local` on extra non-null fun_decl -> fail closed
+        let mut missing_fd_local = make_clamp_llbc_fixture(i64_ty.clone(), "ok");
+        missing_fd_local["translated"]["fun_decls"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "item_meta": { "name": [{"Ident": ["demo", 0]}, {"Ident": ["hidden_fn", 0]}] },
+                "body": { "FnDef": { "kind": { "Fun": 1 } } }
+            }));
+        let rep = verify_llbc_native_clamp_json(&missing_fd_local, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "fun_decl missing item_meta.is_local must fail closed"
+        );
+        assert!(rep
+            .rejected_calls
+            .iter()
+            .any(|r| r.contains("fun_decls[2]` is missing boolean `item_meta.is_local`")));
+
+        // 4) sparse `null` slots + explicit `is_local: false` external entries in both tables -> allowed
+        let mut sparse_and_ext = make_clamp_llbc_fixture(i64_ty, "ok");
+        sparse_and_ext["translated"]["fun_decls"]
+            .as_array_mut()
+            .unwrap()
+            .push(Value::Null);
+        sparse_and_ext["translated"]["global_decls"] = serde_json::json!([
+            null,
+            {
+                "item_meta": { "name": [{"Ident": ["core", 0]}, {"Ident": ["EXT_CONST", 0]}], "is_local": false },
+                "value": { "Constant": 0 }
+            }
+        ]);
+        let rep = verify_llbc_native_clamp_json(&sparse_and_ext, "demo", dummy_path).unwrap();
+        assert!(
+            rep.llbc_verified,
+            "sparse null slots and explicit is_local=false externals must not be falsely rejected: {:?}",
+            rep.rejected_calls
+        );
     }
 }
