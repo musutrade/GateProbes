@@ -841,7 +841,7 @@ fn scan_mod_item(
     let next_cfgs = merge_cfgs(inherited_cfgs, &item_mod.attrs);
 
     if let Some((_, inline_items)) = &item_mod.content {
-        let next_dir = match extract_active_path_attr(&item_mod.attrs, cfg_filter) {
+        let next_dir = match extract_active_path_attr(&item_mod.attrs, cfg_filter, &mod_name)? {
             Some(custom_rel) => {
                 resolve_custom_mod_dir(crate_root, scope.attr_base, &mod_name, &custom_rel)?
             }
@@ -919,7 +919,7 @@ fn resolve_submodule_file(
     attrs: &[Attribute],
     cfg_filter: &ActiveCfgFilter,
 ) -> Result<(PathBuf, bool)> {
-    if let Some(custom_rel) = extract_active_path_attr(attrs, cfg_filter) {
+    if let Some(custom_rel) = extract_active_path_attr(attrs, cfg_filter, mod_name)? {
         if Path::new(&custom_rel).is_absolute() {
             bail!(
                 "module `{mod_name}` declared absolute `#[path = \"{custom_rel}\"]` outside crate root"
@@ -961,64 +961,118 @@ fn resolve_submodule_file(
     )
 }
 
-fn extract_active_path_attr(attrs: &[Attribute], filter: &ActiveCfgFilter) -> Option<String> {
+fn extract_active_path_attr(
+    attrs: &[Attribute],
+    filter: &ActiveCfgFilter,
+    mod_name: &str,
+) -> Result<Option<String>> {
     let mut found = None;
     for attr in attrs {
         if attr.path().is_ident("path") {
-            if let Some(s) = parse_syn_path_str(&attr.meta) {
-                found = Some(s);
-            }
+            found = Some(parse_syn_path_str(&attr.meta, mod_name)?);
         } else if attr.path().is_ident("cfg_attr") {
-            if let Some(s) = extract_active_cfg_attr_path(&attr.meta, filter, 0) {
+            if let Some(s) = extract_active_cfg_attr_path(&attr.meta, filter, mod_name, 0)? {
                 found = Some(s);
             }
         }
     }
-    found
+    Ok(found)
 }
 
 fn extract_active_cfg_attr_path(
     meta: &syn::Meta,
     filter: &ActiveCfgFilter,
+    mod_name: &str,
     depth: usize,
-) -> Option<String> {
-    if depth >= 16 {
-        return None;
+) -> Result<Option<String>> {
+    let items = parse_cfg_attr_meta_items(meta, mod_name, depth)?;
+    let inner_items: Vec<&syn::Meta> = items.iter().skip(1).collect();
+    if !metas_may_contain_path(&inner_items, filter, mod_name, depth + 1)? {
+        return Ok(None);
     }
-    let syn::Meta::List(list) = meta else {
-        return None;
-    };
-    let items = list
-        .parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
-        .ok()?;
-    let cond = items.first()?;
-    if eval_cfg_meta(cond, filter) != Some(true) {
-        return None;
+    match eval_cfg_meta(&items[0], filter) {
+        Some(false) => Ok(None),
+        None => bail!(
+            "module `{mod_name}` uses `#[cfg_attr(..., path = ...)]` with an unevaluable cfg predicate; refusing to guess module source file"
+        ),
+        Some(true) => extract_path_from_inner_metas(&inner_items, filter, mod_name, depth + 1),
     }
+}
+
+fn extract_path_from_inner_metas(
+    inner_items: &[&syn::Meta],
+    filter: &ActiveCfgFilter,
+    mod_name: &str,
+    next_depth: usize,
+) -> Result<Option<String>> {
     let mut found = None;
-    for inner in items.iter().skip(1) {
+    for inner in inner_items {
         if inner.path().is_ident("path") {
-            if let Some(s) = parse_syn_path_str(inner) {
-                found = Some(s);
-            }
+            found = Some(parse_syn_path_str(inner, mod_name)?);
         } else if inner.path().is_ident("cfg_attr") {
-            if let Some(s) = extract_active_cfg_attr_path(inner, filter, depth + 1) {
+            if let Some(s) = extract_active_cfg_attr_path(inner, filter, mod_name, next_depth)? {
                 found = Some(s);
             }
         }
     }
-    found
+    Ok(found)
 }
 
-fn parse_syn_path_str(meta: &syn::Meta) -> Option<String> {
+fn parse_cfg_attr_meta_items(
+    meta: &syn::Meta,
+    mod_name: &str,
+    depth: usize,
+) -> Result<Vec<syn::Meta>> {
+    if depth >= 16 {
+        bail!("nested `#[cfg_attr]` depth limit exceeded on module `{mod_name}`");
+    }
+    let syn::Meta::List(list) = meta else {
+        bail!("malformed `#[cfg_attr]` attribute on module `{mod_name}`");
+    };
+    let parsed = list
+        .parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
+        .map_err(|e| {
+            anyhow::anyhow!("cannot statically parse `#[cfg_attr]` on module `{mod_name}`: {e}")
+        })?;
+    if parsed.is_empty() {
+        bail!("empty `#[cfg_attr()]` attribute on module `{mod_name}`");
+    }
+    Ok(parsed.into_iter().collect())
+}
+
+fn metas_may_contain_path(
+    items: &[&syn::Meta],
+    filter: &ActiveCfgFilter,
+    mod_name: &str,
+    depth: usize,
+) -> Result<bool> {
+    for inner in items {
+        if inner.path().is_ident("path") {
+            return Ok(true);
+        }
+        if inner.path().is_ident("cfg_attr") {
+            let nested = parse_cfg_attr_meta_items(inner, mod_name, depth)?;
+            if eval_cfg_meta(&nested[0], filter) == Some(false) {
+                continue;
+            }
+            let nested_inner: Vec<&syn::Meta> = nested.iter().skip(1).collect();
+            if metas_may_contain_path(&nested_inner, filter, mod_name, depth + 1)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn parse_syn_path_str(meta: &syn::Meta, mod_name: &str) -> Result<String> {
     if let syn::Meta::NameValue(nv) = meta {
         if let syn::Expr::Lit(expr_lit) = &nv.value {
             if let syn::Lit::Str(lit_str) = &expr_lit.lit {
-                return Some(lit_str.value());
+                return Ok(lit_str.value());
             }
         }
     }
-    None
+    bail!("unsupported non-literal `#[path]` attribute on module `{mod_name}`")
 }
 
 fn is_excluded_by_active_cfg(attrs: &[Attribute], filter: &ActiveCfgFilter) -> bool {
@@ -7380,6 +7434,107 @@ theorems = ["t_ok"]
                 .contains_key("crate_non_modrs::b::inner::data::flag"),
             "missing non-mod.rs inline submodule function: {:?}",
             scan.all_fns.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn cfg_attr_path_rejects_unknown_cfg_and_honors_known_false_or_true() {
+        let dir = tempdir().unwrap();
+        let crate_dir = dir.path().join("crate_cfg_attr_path");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"crate_cfg_attr_path\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("src/policy.rs"),
+            "pub fn flag() -> bool { false }\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("src/real.rs"),
+            "pub fn flag() -> bool { true }\n#[cfg(not(hax))]\npub fn hidden() -> u32 { 1 }\n",
+        )
+        .unwrap();
+
+        // Unknown cfg `unix` on `#[cfg_attr(unix, path = "real.rs")]` must Fail-Close (never guess policy.rs)
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            "#[cfg_attr(unix, path = \"real.rs\")]\npub mod policy;\n",
+        )
+        .unwrap();
+        let err = scan_rust_crate_full_with_cfg(
+            &crate_dir,
+            "crate_cfg_attr_path",
+            &CoverageConfig::default(),
+            &ActiveCfgFilter::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("unevaluable cfg predicate"),
+            "expected fail-closed unknown cfg_attr path error, got: {err}"
+        );
+
+        // Known False `any()` safely skips real.rs and reads default policy.rs
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            "#[cfg_attr(any(), path = \"real.rs\")]\npub mod policy;\n",
+        )
+        .unwrap();
+        let scan_false = scan_rust_crate_full_with_cfg(
+            &crate_dir,
+            "crate_cfg_attr_path",
+            &CoverageConfig::default(),
+            &ActiveCfgFilter::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            scan_false.all_fns["crate_cfg_attr_path::policy::flag"].rel_file,
+            "src/policy.rs"
+        );
+        assert!(!scan_false
+            .all_fns
+            .contains_key("crate_cfg_attr_path::policy::hidden"));
+
+        // Known True `all()` reads real.rs and discovers both `flag` and `#[cfg(not(hax))] hidden`
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            "#[cfg_attr(all(), path = \"real.rs\")]\npub mod policy;\n",
+        )
+        .unwrap();
+        let scan_true = scan_rust_crate_full_with_cfg(
+            &crate_dir,
+            "crate_cfg_attr_path",
+            &CoverageConfig::default(),
+            &ActiveCfgFilter::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            scan_true.all_fns["crate_cfg_attr_path::policy::flag"].rel_file,
+            "src/real.rs"
+        );
+        assert!(scan_true
+            .all_fns
+            .contains_key("crate_cfg_attr_path::policy::hidden"));
+
+        // Non-path cfg_attr under unknown cfg `unix` remains allowed
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            "#[cfg_attr(unix, allow(dead_code))]\npub mod policy;\n",
+        )
+        .unwrap();
+        let scan_non_path = scan_rust_crate_full_with_cfg(
+            &crate_dir,
+            "crate_cfg_attr_path",
+            &CoverageConfig::default(),
+            &ActiveCfgFilter::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            scan_non_path.all_fns["crate_cfg_attr_path::policy::flag"].rel_file,
+            "src/policy.rs"
         );
     }
 }

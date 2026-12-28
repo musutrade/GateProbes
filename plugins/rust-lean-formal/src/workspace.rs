@@ -10,6 +10,16 @@ use tempfile::TempDir;
 
 const SKIP_DIRS: &[&str] = &["target", ".git", "node_modules"];
 const METADATA_TIMEOUT_SECS: u64 = 120;
+const BUILD_DEP_SECTIONS: &[&str] = &["build-dependencies", "build_dependencies"];
+const NORMAL_AND_BUILD_DEP_SECTIONS: &[&str] =
+    &["dependencies", "build-dependencies", "build_dependencies"];
+const ALL_DEP_SECTIONS: &[&str] = &[
+    "dependencies",
+    "build-dependencies",
+    "build_dependencies",
+    "dev-dependencies",
+    "dev_dependencies",
+];
 
 const FORBIDDEN_CFG_KEYS: &[&str] = &[
     "test",
@@ -173,6 +183,7 @@ struct MetadataPackage {
     manifest_path: PathBuf,
     crate_dir: PathBuf,
     rel_dir: String,
+    target_src_paths: BTreeSet<PathBuf>,
     resolved_features: Vec<String>,
     resolved_dep_enables: BTreeSet<String>,
 }
@@ -337,13 +348,12 @@ pub fn prepare_isolated_workspace(
     let (all_pkgs, extract_dep_ids, target_id) =
         resolve_metadata_closure(&located, &meta_json, &static_res.parsed_manifests, opts)?;
 
+    let mut extra_files_by_dir = static_res.extra_files_by_dir;
+    refine_extra_files_with_metadata_targets(&located, &all_pkgs, &mut extra_files_by_dir)?;
+
     copy_closure_into_dest(&located, &all_pkgs, &ws_dest)?;
-    let rust_sources_sha256 = collect_closure_digests(
-        &located,
-        &all_pkgs,
-        &static_res.extra_files_by_dir,
-        &ws_dest,
-    )?;
+    let rust_sources_sha256 =
+        collect_closure_digests(&located, &all_pkgs, &extra_files_by_dir, &ws_dest)?;
     let pkg_copies = build_package_copies(&all_pkgs, &extract_dep_ids, &target_id, &ws_dest)?;
     apply_isolated_feature_activation(&located, &all_pkgs, &ws_dest, opts)?;
 
@@ -743,7 +753,7 @@ fn manifest_uses_workspace_or_parent_dep(parsed: &toml::Value) -> bool {
             return true;
         }
     }
-    for key in ["dependencies", "build-dependencies", "dev-dependencies"] {
+    for key in ALL_DEP_SECTIONS {
         if let Some(tbl) = parsed.get(key).and_then(toml::Value::as_table) {
             for dep in tbl.values() {
                 if dep.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
@@ -1384,10 +1394,20 @@ fn precheck_manifest_dep_sections(
     queue: &mut VecDeque<(PathBuf, bool)>,
     dep_edges: &mut BTreeMap<PathBuf, BTreeSet<PathBuf>>,
 ) -> Result<(), WorkspacePrepError> {
+    if table_owner.get("build-dependencies").is_some()
+        && table_owner.get("build_dependencies").is_some()
+    {
+        let msg = format!(
+            "`{prefix}` declares both `build-dependencies` and legacy `build_dependencies`"
+        );
+        return Err(WorkspacePrepError::resolution(None, msg.clone(), msg));
+    }
     for (section, strict_dep, track_cycle) in [
         ("dependencies", is_reachable, true),
         ("build-dependencies", is_reachable, true),
+        ("build_dependencies", is_reachable, true),
         ("dev-dependencies", false, false),
+        ("dev_dependencies", false, false),
     ] {
         if let Some(tbl) = table_owner.get(section).and_then(toml::Value::as_table) {
             let lbl = format!("{prefix}{section}");
@@ -1699,7 +1719,7 @@ fn format_cycle_chain(stack: &[&Path], target: &Path) -> String {
 fn precheck_crate_rust_path_attrs(
     crate_dir: &Path,
     ws_root: &Path,
-    _parsed: &toml::Value,
+    parsed: &toml::Value,
     extra_files: &mut BTreeSet<PathBuf>,
 ) -> Result<(), WorkspacePrepError> {
     let explicit_roots: BTreeSet<PathBuf> = extra_files
@@ -1714,27 +1734,69 @@ fn precheck_crate_rust_path_attrs(
         pending.insert((f.clone(), true));
     }
     for f in rs_files {
-        let is_mod_rs = explicit_roots.contains(&f) || is_default_crate_root_file(crate_dir, &f);
+        let is_mod_rs =
+            explicit_roots.contains(&f) || is_statically_possible_root_file(crate_dir, &f, parsed);
         pending.insert((f, is_mod_rs));
     }
+    run_mod_path_worklist(crate_dir, ws_root, pending, extra_files)
+}
+
+fn refine_extra_files_with_metadata_targets(
+    located: &LocatedWorkspace,
+    pkgs: &[MetadataPackage],
+    extra_files_by_dir: &mut BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+) -> Result<(), WorkspacePrepError> {
+    for pkg in pkgs {
+        let mut rs_files = BTreeSet::new();
+        collect_crate_rs_paths(&pkg.crate_dir, &pkg.crate_dir, &mut rs_files)?;
+        let mut pending: BTreeSet<(PathBuf, bool)> = BTreeSet::new();
+        for t in &pkg.target_src_paths {
+            if t.is_file() {
+                pending.insert((t.clone(), true));
+            }
+        }
+        for f in rs_files {
+            if f.file_name().and_then(|n| n.to_str()) == Some("mod.rs") {
+                pending.insert((f, true));
+            } else if !pkg.target_src_paths.contains(&f) {
+                pending.insert((f, false));
+            }
+        }
+        let extra = extra_files_by_dir.entry(pkg.crate_dir.clone()).or_default();
+        run_mod_path_worklist(&pkg.crate_dir, &located.ws_root, pending, extra)?;
+    }
+    Ok(())
+}
+
+fn run_mod_path_worklist(
+    crate_dir: &Path,
+    ws_root: &Path,
+    mut pending: BTreeSet<(PathBuf, bool)>,
+    extra_files: &mut BTreeSet<PathBuf>,
+) -> Result<(), WorkspacePrepError> {
     let mut visited: BTreeSet<(PathBuf, bool)> = BTreeSet::new();
     while let Some((file_path, is_mod_rs)) = pending.pop_first() {
         if !visited.insert((file_path.clone(), is_mod_rs)) {
             continue;
         }
-        let discovered =
-            precheck_single_rust_file_paths(crate_dir, ws_root, &file_path, is_mod_rs)?;
-        for target in discovered {
-            extra_files.insert(target.clone());
-            if target.is_file() && !visited.contains(&(target.clone(), true)) {
-                pending.insert((target, true));
+        let scan = precheck_single_rust_file_paths(crate_dir, ws_root, &file_path, is_mod_rs)?;
+        for target in scan.extra_files {
+            extra_files.insert(target);
+        }
+        for (mod_file, mod_is_root) in scan.discovered_mods {
+            if mod_file.is_file() && !visited.contains(&(mod_file.clone(), mod_is_root)) {
+                pending.insert((mod_file, mod_is_root));
             }
         }
     }
     Ok(())
 }
 
-fn is_default_crate_root_file(crate_dir: &Path, file_path: &Path) -> bool {
+fn is_statically_possible_root_file(
+    crate_dir: &Path,
+    file_path: &Path,
+    parsed: &toml::Value,
+) -> bool {
     if file_path.file_name().and_then(|n| n.to_str()) == Some("mod.rs") {
         return true;
     }
@@ -1745,20 +1807,21 @@ fn is_default_crate_root_file(crate_dir: &Path, file_path: &Path) -> bool {
         .components()
         .filter_map(|c| c.as_os_str().to_str())
         .collect();
-    matches!(
-        comps.as_slice(),
-        ["build.rs"]
-            | ["src", "lib.rs"]
-            | ["src", "main.rs"]
-            | ["src", "bin", _]
-            | ["examples", _]
-            | ["tests", _]
-            | ["benches", _]
-            | ["src", "bin", _, "main.rs"]
-            | ["examples", _, "main.rs"]
-            | ["tests", _, "main.rs"]
-            | ["benches", _, "main.rs"]
-    )
+    let pkg = parsed.get("package");
+    match comps.as_slice() {
+        ["build.rs"] | ["src", "lib.rs"] | ["src", "main.rs"] => true,
+        ["src", "bin", _] | ["src", "bin", _, "main.rs"] => pkg_auto_enabled(pkg, "autobins"),
+        ["examples", _] | ["examples", _, "main.rs"] => pkg_auto_enabled(pkg, "autoexamples"),
+        ["tests", _] | ["tests", _, "main.rs"] => pkg_auto_enabled(pkg, "autotests"),
+        ["benches", _] | ["benches", _, "main.rs"] => pkg_auto_enabled(pkg, "autobenches"),
+        _ => false,
+    }
+}
+
+fn pkg_auto_enabled(pkg: Option<&toml::Value>, key: &str) -> bool {
+    pkg.and_then(|p| p.get(key))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true)
 }
 
 fn collect_crate_rs_paths(
@@ -1794,20 +1857,90 @@ fn collect_crate_rs_paths(
     Ok(())
 }
 
+struct SingleFilePathScan {
+    extra_files: Vec<PathBuf>,
+    discovered_mods: Vec<(PathBuf, bool)>,
+}
+
 fn precheck_single_rust_file_paths(
     crate_dir: &Path,
     ws_root: &Path,
     file_path: &Path,
     is_mod_rs: bool,
-) -> Result<Vec<PathBuf>, WorkspacePrepError> {
+) -> Result<SingleFilePathScan, WorkspacePrepError> {
     let raw = fs::read_to_string(file_path).map_err(|e| {
         let msg = format!("failed to read Rust source {}: {e}", file_path.display());
         WorkspacePrepError::resolution(Some(file_path.display().to_string()), msg.clone(), msg)
     })?;
-    let parsed = match syn::parse_file(&raw) {
-        Ok(f) => f,
+    let (tokens, parsed) = match parse_rust_tokens_and_file(&raw, file_path)? {
+        Some(pair) => pair,
+        None => {
+            return Ok(SingleFilePathScan {
+                extra_files: Vec::new(),
+                discovered_mods: Vec::new(),
+            });
+        }
+    };
+    let mut token_mod_spans = BTreeSet::new();
+    collect_token_stream_mod_spans(tokens, &mut token_mod_spans);
+
+    let parent_dir = file_path.parent().unwrap_or(crate_dir);
+    let inline_child_base = if is_mod_rs {
+        parent_dir.to_path_buf()
+    } else {
+        match file_path.file_stem() {
+            Some(stem) => parent_dir.join(stem),
+            None => parent_dir.to_path_buf(),
+        }
+    };
+    let mut extra_files = Vec::new();
+    let mut discovered_mods = Vec::new();
+    let mut visited_mod_spans = BTreeSet::new();
+    let mut walker = PathAttrWalker {
+        crate_dir,
+        ws_root,
+        source_file: file_path,
+        extra_files: &mut extra_files,
+        discovered_mods: &mut discovered_mods,
+        visited_mod_spans: &mut visited_mod_spans,
+    };
+    let scope = ModDirScope {
+        attr_base: parent_dir,
+        inline_child_base: &inline_child_base,
+    };
+    walker.visit_items(&parsed.items, scope)?;
+    verify_all_mod_tokens_visited(file_path, &token_mod_spans, &visited_mod_spans)?;
+    Ok(SingleFilePathScan {
+        extra_files,
+        discovered_mods,
+    })
+}
+
+fn parse_rust_tokens_and_file(
+    raw: &str,
+    file_path: &Path,
+) -> Result<Option<(proc_macro2::TokenStream, syn::File)>, WorkspacePrepError> {
+    let tokens: proc_macro2::TokenStream = match raw.parse() {
+        Ok(ts) => ts,
         Err(err) => {
-            if raw.contains("path") || raw.contains("cfg_attr") {
+            if raw.contains("path") || raw.contains("cfg_attr") || raw.contains("mod") {
+                let msg = format!(
+                    "failed to tokenize Rust source {} to verify `mod`/`#[path]` attributes: {err}",
+                    file_path.display()
+                );
+                return Err(WorkspacePrepError::resolution(
+                    Some(file_path.display().to_string()),
+                    msg.clone(),
+                    msg,
+                ));
+            }
+            return Ok(None);
+        }
+    };
+    match syn::parse2::<syn::File>(tokens.clone()) {
+        Ok(f) => Ok(Some((tokens, f))),
+        Err(err) => {
+            if raw.contains("path") || raw.contains("cfg_attr") || raw.contains("mod") {
                 let msg = format!(
                     "failed to parse Rust source {} to verify `#[path]` / `#[cfg_attr]` attributes: {err}",
                     file_path.display()
@@ -1818,31 +1951,51 @@ fn precheck_single_rust_file_paths(
                     msg,
                 ));
             }
-            return Ok(Vec::new());
+            Ok(None)
         }
-    };
-    let parent_dir = file_path.parent().unwrap_or(crate_dir);
-    let inline_child_base = if is_mod_rs {
-        parent_dir.to_path_buf()
-    } else {
-        match file_path.file_stem() {
-            Some(stem) => parent_dir.join(stem),
-            None => parent_dir.to_path_buf(),
+    }
+}
+
+fn collect_token_stream_mod_spans(
+    stream: proc_macro2::TokenStream,
+    out: &mut BTreeSet<(usize, usize)>,
+) {
+    for tt in stream {
+        match tt {
+            proc_macro2::TokenTree::Ident(id) if id == "mod" => {
+                let sp = id.span().start();
+                out.insert((sp.line, sp.column));
+            }
+            proc_macro2::TokenTree::Group(g) => {
+                collect_token_stream_mod_spans(g.stream(), out);
+            }
+            _ => {}
         }
-    };
-    let mut discovered = Vec::new();
-    let mut walker = PathAttrWalker {
-        crate_dir,
-        ws_root,
-        source_file: file_path,
-        discovered: &mut discovered,
-    };
-    let scope = ModDirScope {
-        attr_base: parent_dir,
-        inline_child_base: &inline_child_base,
-    };
-    walker.visit_items(&parsed.items, scope)?;
-    Ok(discovered)
+    }
+}
+
+fn verify_all_mod_tokens_visited(
+    file_path: &Path,
+    token_mod_spans: &BTreeSet<(usize, usize)>,
+    visited_mod_spans: &BTreeSet<(usize, usize)>,
+) -> Result<(), WorkspacePrepError> {
+    if let Some(&(line, col)) = token_mod_spans
+        .iter()
+        .find(|sp| !visited_mod_spans.contains(sp))
+    {
+        let msg = format!(
+            "unverified `mod` declaration at {}:{}:{} (for example inside a macro or unsupported syntax position); failing closed so `#[path]`/`#[cfg_attr]` cannot bypass workspace precheck",
+            file_path.display(),
+            line,
+            col
+        );
+        return Err(WorkspacePrepError::resolution(
+            Some(file_path.display().to_string()),
+            msg.clone(),
+            msg,
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -1855,7 +2008,9 @@ struct PathAttrWalker<'a> {
     crate_dir: &'a Path,
     ws_root: &'a Path,
     source_file: &'a Path,
-    discovered: &'a mut Vec<PathBuf>,
+    extra_files: &'a mut Vec<PathBuf>,
+    discovered_mods: &'a mut Vec<(PathBuf, bool)>,
+    visited_mod_spans: &'a mut BTreeSet<(usize, usize)>,
 }
 
 impl PathAttrWalker<'_> {
@@ -1877,14 +2032,71 @@ impl PathAttrWalker<'_> {
     ) -> Result<(), WorkspacePrepError> {
         match item {
             syn::Item::Mod(m) => self.visit_mod(m, scope),
-            syn::Item::Fn(f) => self.visit_block(&f.block, scope),
-            syn::Item::Const(c) => self.visit_expr(&c.expr, scope),
-            syn::Item::Static(s) => self.visit_expr(&s.expr, scope),
-            syn::Item::Impl(i) => self.visit_impl_items(&i.items, scope),
-            syn::Item::Trait(t) => self.visit_trait_items(&t.items, scope),
-            syn::Item::Enum(e) => self.visit_enum_discriminants(e, scope),
+            syn::Item::Fn(f) => {
+                self.visit_signature(&f.sig, scope)?;
+                self.visit_block(&f.block, scope)
+            }
+            syn::Item::Const(c) => {
+                self.visit_generics(&c.generics, scope)?;
+                self.visit_type(&c.ty, scope)?;
+                self.visit_expr(&c.expr, scope)
+            }
+            syn::Item::Static(s) => {
+                self.visit_type(&s.ty, scope)?;
+                self.visit_expr(&s.expr, scope)
+            }
+            syn::Item::Type(t) => {
+                self.visit_generics(&t.generics, scope)?;
+                self.visit_type(&t.ty, scope)
+            }
+            _ => self.visit_adt_or_trait_item(item, scope),
+        }
+    }
+
+    fn visit_adt_or_trait_item(
+        &mut self,
+        item: &syn::Item,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        match item {
+            syn::Item::Struct(s) => {
+                self.visit_generics(&s.generics, scope)?;
+                self.visit_fields(&s.fields, scope)
+            }
+            syn::Item::Union(u) => {
+                self.visit_generics(&u.generics, scope)?;
+                self.visit_fields_named(&u.fields, scope)
+            }
+            syn::Item::Enum(e) => {
+                self.visit_generics(&e.generics, scope)?;
+                self.visit_enum_variants(e, scope)
+            }
+            syn::Item::Impl(i) => self.visit_item_impl(i, scope),
+            syn::Item::Trait(t) => {
+                self.visit_generics(&t.generics, scope)?;
+                self.visit_type_param_bounds(&t.supertraits, scope)?;
+                self.visit_trait_items(&t.items, scope)
+            }
+            syn::Item::TraitAlias(ta) => {
+                self.visit_generics(&ta.generics, scope)?;
+                self.visit_type_param_bounds(&ta.bounds, scope)
+            }
+            syn::Item::ForeignMod(fm) => self.visit_foreign_items(&fm.items, scope),
             _ => Ok(()),
         }
+    }
+
+    fn visit_item_impl(
+        &mut self,
+        item_impl: &syn::ItemImpl,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        self.visit_generics(&item_impl.generics, scope)?;
+        if let Some((_, ref path, _)) = item_impl.trait_ {
+            self.visit_path(path, scope)?;
+        }
+        self.visit_type(&item_impl.self_ty, scope)?;
+        self.visit_impl_items(&item_impl.items, scope)
     }
 
     fn visit_impl_items(
@@ -1894,8 +2106,19 @@ impl PathAttrWalker<'_> {
     ) -> Result<(), WorkspacePrepError> {
         for item in items {
             match item {
-                syn::ImplItem::Fn(f) => self.visit_block(&f.block, scope)?,
-                syn::ImplItem::Const(c) => self.visit_expr(&c.expr, scope)?,
+                syn::ImplItem::Fn(f) => {
+                    self.visit_signature(&f.sig, scope)?;
+                    self.visit_block(&f.block, scope)?;
+                }
+                syn::ImplItem::Const(c) => {
+                    self.visit_generics(&c.generics, scope)?;
+                    self.visit_type(&c.ty, scope)?;
+                    self.visit_expr(&c.expr, scope)?;
+                }
+                syn::ImplItem::Type(t) => {
+                    self.visit_generics(&t.generics, scope)?;
+                    self.visit_type(&t.ty, scope)?;
+                }
                 _ => {}
             }
         }
@@ -1910,13 +2133,23 @@ impl PathAttrWalker<'_> {
         for item in items {
             match item {
                 syn::TraitItem::Fn(f) => {
+                    self.visit_signature(&f.sig, scope)?;
                     if let Some(ref blk) = f.default {
                         self.visit_block(blk, scope)?;
                     }
                 }
                 syn::TraitItem::Const(c) => {
+                    self.visit_generics(&c.generics, scope)?;
+                    self.visit_type(&c.ty, scope)?;
                     if let Some((_, ref expr)) = c.default {
                         self.visit_expr(expr, scope)?;
+                    }
+                }
+                syn::TraitItem::Type(t) => {
+                    self.visit_generics(&t.generics, scope)?;
+                    self.visit_type_param_bounds(&t.bounds, scope)?;
+                    if let Some((_, ref ty)) = t.default {
+                        self.visit_type(ty, scope)?;
                     }
                 }
                 _ => {}
@@ -1925,15 +2158,282 @@ impl PathAttrWalker<'_> {
         Ok(())
     }
 
-    fn visit_enum_discriminants(
+    fn visit_foreign_items(
+        &mut self,
+        items: &[syn::ForeignItem],
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        for item in items {
+            match item {
+                syn::ForeignItem::Fn(f) => self.visit_signature(&f.sig, scope)?,
+                syn::ForeignItem::Static(s) => self.visit_type(&s.ty, scope)?,
+                syn::ForeignItem::Type(t) => self.visit_generics(&t.generics, scope)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_enum_variants(
         &mut self,
         item_enum: &syn::ItemEnum,
         scope: ModDirScope<'_>,
     ) -> Result<(), WorkspacePrepError> {
         for var in &item_enum.variants {
+            self.visit_fields(&var.fields, scope)?;
             if let Some((_, ref expr)) = var.discriminant {
                 self.visit_expr(expr, scope)?;
             }
+        }
+        Ok(())
+    }
+
+    fn visit_fields(
+        &mut self,
+        fields: &syn::Fields,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        match fields {
+            syn::Fields::Named(n) => self.visit_fields_named(n, scope),
+            syn::Fields::Unnamed(u) => {
+                for f in &u.unnamed {
+                    self.visit_type(&f.ty, scope)?;
+                }
+                Ok(())
+            }
+            syn::Fields::Unit => Ok(()),
+        }
+    }
+
+    fn visit_fields_named(
+        &mut self,
+        named: &syn::FieldsNamed,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        for f in &named.named {
+            self.visit_type(&f.ty, scope)?;
+        }
+        Ok(())
+    }
+
+    fn visit_signature(
+        &mut self,
+        sig: &syn::Signature,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        self.visit_generics(&sig.generics, scope)?;
+        for arg in &sig.inputs {
+            match arg {
+                syn::FnArg::Receiver(r) => self.visit_type(&r.ty, scope)?,
+                syn::FnArg::Typed(pt) => self.visit_type(&pt.ty, scope)?,
+            }
+        }
+        self.visit_return_type(&sig.output, scope)
+    }
+
+    fn visit_return_type(
+        &mut self,
+        ret: &syn::ReturnType,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        if let syn::ReturnType::Type(_, ty) = ret {
+            self.visit_type(ty, scope)?;
+        }
+        Ok(())
+    }
+
+    fn visit_generics(
+        &mut self,
+        generics: &syn::Generics,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        for param in &generics.params {
+            match param {
+                syn::GenericParam::Type(tp) => {
+                    self.visit_type_param_bounds(&tp.bounds, scope)?;
+                    if let Some(ref ty) = tp.default {
+                        self.visit_type(ty, scope)?;
+                    }
+                }
+                syn::GenericParam::Const(cp) => {
+                    self.visit_type(&cp.ty, scope)?;
+                    if let Some(ref expr) = cp.default {
+                        self.visit_expr(expr, scope)?;
+                    }
+                }
+                syn::GenericParam::Lifetime(_) => {}
+            }
+        }
+        if let Some(ref wc) = generics.where_clause {
+            for pred in &wc.predicates {
+                if let syn::WherePredicate::Type(pt) = pred {
+                    self.visit_type(&pt.bounded_ty, scope)?;
+                    self.visit_type_param_bounds(&pt.bounds, scope)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_type_param_bounds(
+        &mut self,
+        bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        for bound in bounds {
+            if let syn::TypeParamBound::Trait(tb) = bound {
+                self.visit_path(&tb.path, scope)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_type(
+        &mut self,
+        ty: &syn::Type,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        match ty {
+            syn::Type::Array(t) => {
+                self.visit_type(&t.elem, scope)?;
+                self.visit_expr(&t.len, scope)
+            }
+            syn::Type::Path(t) => {
+                self.visit_qself(&t.qself, scope)?;
+                self.visit_path(&t.path, scope)
+            }
+            syn::Type::Reference(t) => self.visit_type(&t.elem, scope),
+            syn::Type::Ptr(t) => self.visit_type(&t.elem, scope),
+            syn::Type::Slice(t) => self.visit_type(&t.elem, scope),
+            syn::Type::Paren(t) => self.visit_type(&t.elem, scope),
+            syn::Type::Group(t) => self.visit_type(&t.elem, scope),
+            syn::Type::Tuple(t) => self.visit_type_iter(t.elems.iter(), scope),
+            syn::Type::BareFn(t) => {
+                self.visit_type_iter(t.inputs.iter().map(|i| &i.ty), scope)?;
+                self.visit_return_type(&t.output, scope)
+            }
+            syn::Type::TraitObject(t) => self.visit_type_param_bounds(&t.bounds, scope),
+            syn::Type::ImplTrait(t) => self.visit_type_param_bounds(&t.bounds, scope),
+            _ => Ok(()),
+        }
+    }
+
+    fn visit_type_iter<'t, I>(
+        &mut self,
+        iter: I,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError>
+    where
+        I: IntoIterator<Item = &'t syn::Type>,
+    {
+        for ty in iter {
+            self.visit_type(ty, scope)?;
+        }
+        Ok(())
+    }
+
+    fn visit_qself(
+        &mut self,
+        qself: &Option<syn::QSelf>,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        if let Some(qs) = qself {
+            self.visit_type(&qs.ty, scope)?;
+        }
+        Ok(())
+    }
+
+    fn visit_path(
+        &mut self,
+        path: &syn::Path,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        for seg in &path.segments {
+            match &seg.arguments {
+                syn::PathArguments::None => {}
+                syn::PathArguments::AngleBracketed(ab) => {
+                    self.visit_angle_bracketed_args(ab, scope)?;
+                }
+                syn::PathArguments::Parenthesized(p) => {
+                    self.visit_type_iter(p.inputs.iter(), scope)?;
+                    self.visit_return_type(&p.output, scope)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_angle_bracketed_args(
+        &mut self,
+        ab: &syn::AngleBracketedGenericArguments,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        for arg in &ab.args {
+            match arg {
+                syn::GenericArgument::Type(ty) => self.visit_type(ty, scope)?,
+                syn::GenericArgument::Const(expr) => self.visit_expr(expr, scope)?,
+                syn::GenericArgument::AssocType(a) => {
+                    if let Some(ref g) = a.generics {
+                        self.visit_angle_bracketed_args(g, scope)?;
+                    }
+                    self.visit_type(&a.ty, scope)?;
+                }
+                syn::GenericArgument::AssocConst(a) => {
+                    if let Some(ref g) = a.generics {
+                        self.visit_angle_bracketed_args(g, scope)?;
+                    }
+                    self.visit_expr(&a.value, scope)?;
+                }
+                syn::GenericArgument::Constraint(c) => {
+                    if let Some(ref g) = c.generics {
+                        self.visit_angle_bracketed_args(g, scope)?;
+                    }
+                    self.visit_type_param_bounds(&c.bounds, scope)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_pat(
+        &mut self,
+        pat: &syn::Pat,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError> {
+        match pat {
+            syn::Pat::Type(pt) => {
+                self.visit_pat(&pt.pat, scope)?;
+                self.visit_type(&pt.ty, scope)
+            }
+            syn::Pat::Const(pc) => self.visit_block(&pc.block, scope),
+            syn::Pat::Path(pp) => {
+                self.visit_qself(&pp.qself, scope)?;
+                self.visit_path(&pp.path, scope)
+            }
+            syn::Pat::Paren(p) => self.visit_pat(&p.pat, scope),
+            syn::Pat::Reference(r) => self.visit_pat(&r.pat, scope),
+            syn::Pat::Ident(i) => match i.subpat {
+                Some((_, ref sub)) => self.visit_pat(sub, scope),
+                None => Ok(()),
+            },
+            syn::Pat::Tuple(t) => self.visit_pat_iter(t.elems.iter(), scope),
+            syn::Pat::Slice(s) => self.visit_pat_iter(s.elems.iter(), scope),
+            syn::Pat::Or(o) => self.visit_pat_iter(o.cases.iter(), scope),
+            _ => Ok(()),
+        }
+    }
+
+    fn visit_pat_iter<'p, I>(
+        &mut self,
+        iter: I,
+        scope: ModDirScope<'_>,
+    ) -> Result<(), WorkspacePrepError>
+    where
+        I: IntoIterator<Item = &'p syn::Pat>,
+    {
+        for p in iter {
+            self.visit_pat(p, scope)?;
         }
         Ok(())
     }
@@ -1948,6 +2448,7 @@ impl PathAttrWalker<'_> {
                 syn::Stmt::Item(it) => self.visit_item(it, scope)?,
                 syn::Stmt::Expr(expr, _) => self.visit_expr(expr, scope)?,
                 syn::Stmt::Local(local) => {
+                    self.visit_pat(&local.pat, scope)?;
                     if let Some(ref init) = local.init {
                         self.visit_expr(&init.expr, scope)?;
                         if let Some((_, ref diverge)) = init.diverge {
@@ -1992,12 +2493,17 @@ impl PathAttrWalker<'_> {
                 self.visit_block(&e.body, scope)?;
             }
             syn::Expr::ForLoop(e) => {
+                self.visit_pat(&e.pat, scope)?;
                 self.visit_expr(&e.expr, scope)?;
                 self.visit_block(&e.body, scope)?;
             }
             syn::Expr::If(e) => self.visit_if_expr(e, scope)?,
             syn::Expr::Match(e) => self.visit_match_expr(e, scope)?,
-            syn::Expr::Closure(e) => self.visit_expr(&e.body, scope)?,
+            syn::Expr::Closure(e) => {
+                self.visit_pat_iter(e.inputs.iter(), scope)?;
+                self.visit_return_type(&e.output, scope)?;
+                self.visit_expr(&e.body, scope)?;
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -2023,6 +2529,7 @@ impl PathAttrWalker<'_> {
     ) -> Result<(), WorkspacePrepError> {
         self.visit_expr(&expr_match.expr, scope)?;
         for arm in &expr_match.arms {
+            self.visit_pat(&arm.pat, scope)?;
             if let Some((_, ref guard)) = arm.guard {
                 self.visit_expr(guard, scope)?;
             }
@@ -2045,9 +2552,14 @@ impl PathAttrWalker<'_> {
             }
             syn::Expr::MethodCall(e) => {
                 self.visit_expr(&e.receiver, scope)?;
+                if let Some(ref tf) = e.turbofish {
+                    self.visit_angle_bracketed_args(tf, scope)?;
+                }
                 self.visit_expr_iter(e.args.iter(), scope)?;
             }
             syn::Expr::Struct(e) => {
+                self.visit_qself(&e.qself, scope)?;
+                self.visit_path(&e.path, scope)?;
                 self.visit_expr_iter(e.fields.iter().map(|f| &f.expr), scope)?;
                 if let Some(ref rest) = e.rest {
                     self.visit_expr(rest, scope)?;
@@ -2084,12 +2596,22 @@ impl PathAttrWalker<'_> {
         scope: ModDirScope<'_>,
     ) -> Result<(), WorkspacePrepError> {
         match expr {
+            syn::Expr::Path(e) => {
+                self.visit_qself(&e.qself, scope)?;
+                self.visit_path(&e.path, scope)
+            }
             syn::Expr::Await(e) => self.visit_expr(&e.base, scope),
             syn::Expr::Break(e) => self.visit_opt_expr(e.expr.as_deref(), scope),
-            syn::Expr::Cast(e) => self.visit_expr(&e.expr, scope),
+            syn::Expr::Cast(e) => {
+                self.visit_expr(&e.expr, scope)?;
+                self.visit_type(&e.ty, scope)
+            }
             syn::Expr::Field(e) => self.visit_expr(&e.base, scope),
             syn::Expr::Group(e) => self.visit_expr(&e.expr, scope),
-            syn::Expr::Let(e) => self.visit_expr(&e.expr, scope),
+            syn::Expr::Let(e) => {
+                self.visit_pat(&e.pat, scope)?;
+                self.visit_expr(&e.expr, scope)
+            }
             syn::Expr::Paren(e) => self.visit_expr(&e.expr, scope),
             syn::Expr::RawAddr(e) => self.visit_expr(&e.expr, scope),
             syn::Expr::Reference(e) => self.visit_expr(&e.expr, scope),
@@ -2131,6 +2653,8 @@ impl PathAttrWalker<'_> {
         item_mod: &syn::ItemMod,
         scope: ModDirScope<'_>,
     ) -> Result<(), WorkspacePrepError> {
+        let sp = item_mod.mod_token.span.start();
+        self.visited_mod_spans.insert((sp.line, sp.column));
         let mod_name = item_mod.ident.to_string();
         let label = format!("{}::mod {mod_name} #[path]", self.source_file.display());
         let is_inline = item_mod.content.is_some();
@@ -2144,9 +2668,13 @@ impl PathAttrWalker<'_> {
         let conditional =
             self.validate_mod_paths(&path_attrs.conditional, scope.attr_base, &label, is_inline)?;
         let Some((_, ref inline_items)) = item_mod.content else {
+            if unconditional.is_empty() {
+                self.record_default_out_of_line_mods(scope.inline_child_base, &mod_name);
+            }
             for resolved in unconditional.into_iter().chain(conditional) {
                 if resolved.is_file() {
-                    self.discovered.push(resolved);
+                    self.extra_files.push(resolved.clone());
+                    self.discovered_mods.push((resolved, true));
                 }
             }
             return Ok(());
@@ -2165,6 +2693,17 @@ impl PathAttrWalker<'_> {
             self.visit_items(inline_items, child_scope)?;
         }
         Ok(())
+    }
+
+    fn record_default_out_of_line_mods(&mut self, inline_child_base: &Path, mod_name: &str) {
+        let direct = inline_child_base.join(format!("{mod_name}.rs"));
+        if direct.starts_with(self.crate_dir) && direct.is_file() {
+            self.discovered_mods.push((direct, false));
+        }
+        let nested = inline_child_base.join(mod_name).join("mod.rs");
+        if nested.starts_with(self.crate_dir) && nested.is_file() {
+            self.discovered_mods.push((nested, true));
+        }
     }
 
     fn validate_mod_paths(
@@ -2637,7 +3176,7 @@ fn verify_and_refine_closure_features(
         .collect();
 
     let manifests = load_closure_manifests(pkgs, parsed_manifests)?;
-    let (normal_feats, normal_enables) = compute_normal_graph_features(
+    let normal = compute_normal_graph_features(
         target_id,
         opts,
         &pkg_id_by_name,
@@ -2645,33 +3184,28 @@ fn verify_and_refine_closure_features(
         ws_deps,
         ws_parsed,
     )?;
-    let active_normal_ids: BTreeSet<String> = normal_feats.keys().cloned().collect();
+    let active_normal_ids: BTreeSet<String> = normal.feats.keys().cloned().collect();
     reject_reachable_target_cfg_deps(&active_normal_ids, &manifests, &pkg_by_id)?;
     verify_unvisited_normal_edges_are_inactive_optional(
         &active_normal_ids,
         normal_edges,
-        &normal_enables,
+        &normal.enables,
         &manifests,
         &pkg_by_id,
         ws_deps,
     )?;
 
-    let (build_feats, build_enables) = compute_build_graph_features(
-        &normal_feats,
-        &pkg_id_by_name,
-        &manifests,
-        ws_deps,
-        ws_parsed,
-    )?;
-    let active_build_ids: BTreeSet<String> = build_feats.keys().cloned().collect();
+    let build =
+        compute_build_graph_features(&normal, &pkg_id_by_name, &manifests, ws_deps, ws_parsed)?;
+    let active_build_ids: BTreeSet<String> = build.feats.keys().cloned().collect();
     reject_reachable_target_cfg_deps(&active_build_ids, &manifests, &pkg_by_id)?;
     verify_unvisited_build_edges_are_inactive_optional(
         &active_normal_ids,
         &active_build_ids,
         normal_edges,
         build_edges,
-        &normal_enables,
-        &build_enables,
+        &normal.enables,
+        &build.enables,
         &manifests,
         &pkg_by_id,
         ws_deps,
@@ -2682,8 +3216,8 @@ fn verify_and_refine_closure_features(
         .cloned()
         .collect();
     for pid in &shared_ids {
-        let n_set = &normal_feats[pid];
-        let b_set = &build_feats[pid];
+        let n_set = &normal.feats[pid];
+        let b_set = &build.feats[pid];
         if n_set != b_set {
             let pkg_name = pkg_by_id.get(pid).map(String::as_str).unwrap_or(pid);
             let n_list: Vec<&str> = n_set.iter().map(String::as_str).collect();
@@ -2702,9 +3236,9 @@ fn verify_and_refine_closure_features(
     }
     for pkg in pkgs.iter_mut() {
         let (exact, enables) = if active_normal_ids.contains(&pkg.id) {
-            (&normal_feats[&pkg.id], normal_enables.get(&pkg.id))
+            (&normal.feats[&pkg.id], normal.enables.get(&pkg.id))
         } else {
-            (&build_feats[&pkg.id], build_enables.get(&pkg.id))
+            (&build.feats[&pkg.id], build.enables.get(&pkg.id))
         };
         pkg.resolved_features = exact.iter().cloned().collect();
         pkg.resolved_dep_enables = enables.cloned().unwrap_or_default();
@@ -2728,7 +3262,7 @@ fn verify_unvisited_normal_edges_are_inactive_optional(
         manifests,
         pkg_by_id,
         ws_deps,
-        "dependencies",
+        &["dependencies"],
         "normal",
     )
 }
@@ -2753,7 +3287,7 @@ fn verify_unvisited_build_edges_are_inactive_optional(
         manifests,
         pkg_by_id,
         ws_deps,
-        "build-dependencies",
+        BUILD_DEP_SECTIONS,
         "build",
     )?;
     verify_unvisited_edges_for_section(
@@ -2764,7 +3298,7 @@ fn verify_unvisited_build_edges_are_inactive_optional(
         manifests,
         pkg_by_id,
         ws_deps,
-        "dependencies",
+        &["dependencies"],
         "build",
     )?;
     verify_unvisited_edges_for_section(
@@ -2775,7 +3309,7 @@ fn verify_unvisited_build_edges_are_inactive_optional(
         manifests,
         pkg_by_id,
         ws_deps,
-        "build-dependencies",
+        BUILD_DEP_SECTIONS,
         "build",
     )
 }
@@ -2789,7 +3323,7 @@ fn verify_unvisited_edges_for_section(
     manifests: &BTreeMap<String, toml::Value>,
     pkg_by_id: &BTreeMap<String, String>,
     ws_deps: Option<&toml::map::Map<String, toml::Value>>,
-    section: &str,
+    sections: &[&str],
     graph_kind: &str,
 ) -> Result<(), WorkspacePrepError> {
     let empty_enables = BTreeSet::new();
@@ -2804,7 +3338,7 @@ fn verify_unvisited_edges_for_section(
                 continue;
             }
             let dst_name = pkg_by_id.get(dst_id).map(String::as_str).unwrap_or(dst_id);
-            if !is_only_inactive_optional_dep(manifest, section, dst_name, enables, ws_deps)? {
+            if !is_only_inactive_optional_dep(manifest, sections, dst_name, enables, ws_deps)? {
                 let msg = format!(
                     "cannot reliably reconstruct {graph_kind}-dependency feature set for package `{dst_name}` (for example via target-conditional or unsupported dependency redirection); failing closed instead of falling back to merged metadata features"
                 );
@@ -2817,7 +3351,7 @@ fn verify_unvisited_edges_for_section(
 
 fn is_only_inactive_optional_dep(
     manifest: Option<&toml::Value>,
-    section: &str,
+    sections: &[&str],
     dst_pkg_name: &str,
     enables: &BTreeSet<String>,
     ws_deps: Option<&toml::map::Map<String, toml::Value>>,
@@ -2825,19 +3359,21 @@ fn is_only_inactive_optional_dep(
     let Some(m) = manifest else {
         return Ok(false);
     };
-    let Some(tbl) = m.get(section).and_then(toml::Value::as_table) else {
-        return Ok(false);
-    };
     let mut found_inactive_opt = false;
-    for (dep_key, dep_val) in tbl {
-        if resolve_dep_real_pkg_name(dep_key, dep_val, ws_deps)? != dst_pkg_name {
+    for &section in sections {
+        let Some(tbl) = m.get(section).and_then(toml::Value::as_table) else {
             continue;
+        };
+        for (dep_key, dep_val) in tbl {
+            if resolve_dep_real_pkg_name(dep_key, dep_val, ws_deps)? != dst_pkg_name {
+                continue;
+            }
+            let is_opt = dep_val.get("optional").and_then(toml::Value::as_bool) == Some(true);
+            if !is_opt || enables.contains(dep_key) {
+                return Ok(false);
+            }
+            found_inactive_opt = true;
         }
-        let is_opt = dep_val.get("optional").and_then(toml::Value::as_bool) == Some(true);
-        if !is_opt || enables.contains(dep_key) {
-            return Ok(false);
-        }
-        found_inactive_opt = true;
     }
     Ok(found_inactive_opt)
 }
@@ -2912,7 +3448,7 @@ fn check_target_table_nonempty_deps(
     cfg_expr: &str,
     tgt_val: &toml::Value,
 ) -> Result<(), WorkspacePrepError> {
-    for sec in ["dependencies", "build-dependencies"] {
+    for sec in NORMAL_AND_BUILD_DEP_SECTIONS {
         let Some(tbl) = tgt_val.get(sec).and_then(toml::Value::as_table) else {
             continue;
         };
@@ -2926,10 +3462,11 @@ fn check_target_table_nonempty_deps(
     Ok(())
 }
 
-type GraphFeatureResult = (
-    BTreeMap<String, BTreeSet<String>>,
-    BTreeMap<String, BTreeSet<String>>,
-);
+struct GraphFeatures {
+    feats: BTreeMap<String, BTreeSet<String>>,
+    enables: BTreeMap<String, BTreeSet<String>>,
+    dep_reqs: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+}
 
 fn compute_normal_graph_features(
     target_id: &str,
@@ -2938,9 +3475,10 @@ fn compute_normal_graph_features(
     manifests: &BTreeMap<String, toml::Value>,
     ws_deps: Option<&toml::map::Map<String, toml::Value>>,
     ws_parsed: Option<&toml::Value>,
-) -> Result<GraphFeatureResult, WorkspacePrepError> {
+) -> Result<GraphFeatures, WorkspacePrepError> {
     let mut feats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut enables: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut all_dep_reqs: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     let target_entry = feats.entry(target_id.to_string()).or_default();
@@ -2958,57 +3496,73 @@ fn compute_normal_graph_features(
         &mut visited,
         &mut feats,
         &mut enables,
+        &mut all_dep_reqs,
         &["dependencies"],
         pkg_id_by_name,
         manifests,
         ws_deps,
         ws_parsed,
     )?;
-    Ok((feats, enables))
+    Ok(GraphFeatures {
+        feats,
+        enables,
+        dep_reqs: all_dep_reqs,
+    })
 }
 
 fn compute_build_graph_features(
-    normal_feats: &BTreeMap<String, BTreeSet<String>>,
+    normal: &GraphFeatures,
     pkg_id_by_name: &BTreeMap<String, String>,
     manifests: &BTreeMap<String, toml::Value>,
     ws_deps: Option<&toml::map::Map<String, toml::Value>>,
     ws_parsed: Option<&toml::Value>,
-) -> Result<GraphFeatureResult, WorkspacePrepError> {
+) -> Result<GraphFeatures, WorkspacePrepError> {
     let mut feats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut enables: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut all_dep_reqs: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
-    for (pkg_id, parent_feats) in normal_feats {
+    let empty_enables = BTreeSet::new();
+    let empty_reqs = BTreeMap::new();
+    for pkg_id in normal.feats.keys() {
         let Some(manifest) = manifests.get(pkg_id) else {
             continue;
         };
-        let (_, dep_enables, dep_reqs) = expand_pkg_features(manifest, parent_feats);
-        apply_section_dep_edges(
-            manifest,
-            "build-dependencies",
-            &dep_enables,
-            &dep_reqs,
-            ws_deps,
-            ws_parsed,
-            pkg_id_by_name,
-            manifests,
-            &mut visited,
-            &mut feats,
-            &mut queue,
-        )?;
+        let dep_enables = normal.enables.get(pkg_id).unwrap_or(&empty_enables);
+        let dep_reqs = normal.dep_reqs.get(pkg_id).unwrap_or(&empty_reqs);
+        for &section in BUILD_DEP_SECTIONS {
+            apply_section_dep_edges(
+                manifest,
+                section,
+                dep_enables,
+                dep_reqs,
+                ws_deps,
+                ws_parsed,
+                pkg_id_by_name,
+                manifests,
+                &mut visited,
+                &mut feats,
+                &mut queue,
+            )?;
+        }
     }
     propagate_dep_sections_features(
         &mut queue,
         &mut visited,
         &mut feats,
         &mut enables,
-        &["dependencies", "build-dependencies"],
+        &mut all_dep_reqs,
+        NORMAL_AND_BUILD_DEP_SECTIONS,
         pkg_id_by_name,
         manifests,
         ws_deps,
         ws_parsed,
     )?;
-    Ok((feats, enables))
+    Ok(GraphFeatures {
+        feats,
+        enables,
+        dep_reqs: all_dep_reqs,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3017,6 +3571,7 @@ fn propagate_dep_sections_features(
     visited: &mut BTreeSet<String>,
     feats: &mut BTreeMap<String, BTreeSet<String>>,
     enables: &mut BTreeMap<String, BTreeSet<String>>,
+    all_dep_reqs: &mut BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     sections: &[&str],
     pkg_id_by_name: &BTreeMap<String, String>,
     manifests: &BTreeMap<String, toml::Value>,
@@ -3030,16 +3585,18 @@ fn propagate_dep_sections_features(
         let initial = feats.get(&cur_id).cloned().unwrap_or_default();
         let (expanded, dep_enables, dep_reqs) = expand_pkg_features(manifest, &initial);
         feats.insert(cur_id.clone(), expanded);
-        enables
-            .entry(cur_id.clone())
-            .or_default()
-            .extend(dep_enables.iter().cloned());
+        let pkg_enables = enables.entry(cur_id.clone()).or_default();
+        pkg_enables.extend(dep_enables);
+        let pkg_reqs = all_dep_reqs.entry(cur_id.clone()).or_default();
+        for (dep_k, sub_feats) in dep_reqs {
+            pkg_reqs.entry(dep_k).or_default().extend(sub_feats);
+        }
         for &section in sections {
             apply_section_dep_edges(
                 manifest,
                 section,
-                &dep_enables,
-                &dep_reqs,
+                pkg_enables,
+                pkg_reqs,
                 ws_deps,
                 ws_parsed,
                 pkg_id_by_name,
@@ -3314,7 +3871,7 @@ fn record_feature_spec(
 
 fn collect_optional_dep_keys(manifest: &toml::Value) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    for sec in ["dependencies", "build-dependencies"] {
+    for sec in NORMAL_AND_BUILD_DEP_SECTIONS {
         if let Some(tbl) = manifest.get(sec).and_then(toml::Value::as_table) {
             for (k, v) in tbl {
                 if v.get("optional").and_then(toml::Value::as_bool) == Some(true) {
@@ -3443,6 +4000,7 @@ fn parse_metadata_package(
     let rel_dir = rel_slash(&located.ws_root, &crate_dir);
 
     let (crate_ident, has_lib_target) = extract_lib_target_ident(pkg_val, &name);
+    let target_src_paths = extract_metadata_target_src_paths(located, meta_base_root, pkg_val)?;
     let mut resolved_features: Vec<String> = node_val
         .get("features")
         .and_then(Value::as_array)
@@ -3464,9 +4022,46 @@ fn parse_metadata_package(
         manifest_path: orig_manifest,
         crate_dir,
         rel_dir,
+        target_src_paths,
         resolved_features,
         resolved_dep_enables: BTreeSet::new(),
     })
+}
+
+fn extract_metadata_target_src_paths(
+    located: &LocatedWorkspace,
+    meta_base_root: &Path,
+    pkg_val: &Value,
+) -> Result<BTreeSet<PathBuf>, WorkspacePrepError> {
+    let mut out = BTreeSet::new();
+    let Some(targets) = pkg_val.get("targets").and_then(Value::as_array) else {
+        return Ok(out);
+    };
+    for t in targets {
+        let Some(src_raw) = t.get("src_path").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(src_canon) = fs::canonicalize(src_raw) else {
+            continue;
+        };
+        let rel = src_canon.strip_prefix(meta_base_root).map_err(|_| {
+            WorkspacePrepError::escape(
+                src_raw,
+                format!(
+                    "target src_path {} escapes workspace root {}",
+                    src_canon.display(),
+                    located.ws_root.display()
+                ),
+            )
+        })?;
+        let orig = validate_existing_file_inside(
+            &located.ws_root.join(rel),
+            &located.ws_root,
+            "target.src_path",
+        )?;
+        out.insert(orig);
+    }
+    Ok(out)
 }
 
 fn extract_lib_target_ident(pkg_val: &Value, fallback_name: &str) -> (String, bool) {
@@ -3806,7 +4401,7 @@ fn rewrite_package_features_and_deps(
     let had_optional = !collect_optional_dep_keys(parsed).is_empty();
 
     let mut changed = rewrite_features_table(parsed, has_default, &non_default_feats, had_optional);
-    for section in ["dependencies", "build-dependencies"] {
+    for section in NORMAL_AND_BUILD_DEP_SECTIONS {
         if let Some(tbl) = parsed.get_mut(section).and_then(toml::Value::as_table_mut) {
             if rewrite_dep_table_features(tbl, &pkg.resolved_dep_enables, by_name, ws_deps)? {
                 changed = true;

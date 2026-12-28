@@ -5495,4 +5495,345 @@ build_helper = { path = "build_helper" }
         .unwrap();
         assert!(ns_dev_ok.resolved_features_by_pkg["leaf"].is_empty());
     }
+
+    #[test]
+    fn workspace_rework4_autobins_false_const_generic_type_alias_and_token_guard() {
+        use crate::workspace::{prepare_isolated_workspace, WorkspaceBuildOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Item 1b: autobins = false with src/lib.rs -> pub mod bin -> src/bin/mod.rs -> pub mod worker -> inner/settings.inc
+        let ab = dir.path().join("autobins_false_pkg");
+        fs::create_dir_all(ab.join("src/bin/worker/inner")).unwrap();
+        fs::write(
+            ab.join("Cargo.toml"),
+            "[package]\nname = \"autobins_false_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\nautobins = false\n",
+        )
+        .unwrap();
+        fs::write(
+            ab.join("src/lib.rs"),
+            "pub mod bin;\npub fn flag() -> bool { bin::worker::inner::data::flag() }\n",
+        )
+        .unwrap();
+        fs::write(ab.join("src/bin/mod.rs"), "pub mod worker;\n").unwrap();
+        fs::write(
+            ab.join("src/bin/worker.rs"),
+            "pub mod inner {\n    #[path = \"settings.inc\"]\n    pub mod data;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            ab.join("src/bin/worker/inner/settings.inc"),
+            "pub fn flag() -> bool { false }\n",
+        )
+        .unwrap();
+
+        let iso_ab1 = prepare_isolated_workspace(
+            &ab.join("Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        assert!(
+            iso_ab1
+                .rust_sources_sha256
+                .contains_key("src/bin/worker/inner/settings.inc"),
+            "autobins=false must resolve src/bin/worker/inner/settings.inc: {:?}",
+            iso_ab1.rust_sources_sha256.keys().collect::<Vec<_>>()
+        );
+        let ab_sha1 = iso_ab1.rust_sources_sha256["src/bin/worker/inner/settings.inc"].clone();
+        fs::write(
+            ab.join("src/bin/worker/inner/settings.inc"),
+            "pub fn flag() -> bool { true }\n",
+        )
+        .unwrap();
+        let iso_ab2 = prepare_isolated_workspace(
+            &ab.join("Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        assert_ne!(
+            ab_sha1,
+            iso_ab2.rust_sources_sha256["src/bin/worker/inner/settings.inc"]
+        );
+
+        // Item 1c: Const generic block arg + Type alias array len + TokenStream Fail-Closed guard
+        let cg = dir.path().join("const_generic_and_type_alias");
+        fs::create_dir_all(cg.join("src")).unwrap();
+        fs::create_dir_all(cg.join("proofs")).unwrap();
+        fs::write(
+            cg.join("Cargo.toml"),
+            "[package]\nname = \"const_generic_and_type_alias\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"proofs/build.rs\"\n",
+        )
+        .unwrap();
+        fs::write(cg.join("src/lib.rs"), "pub fn f() -> bool { false }\n").unwrap();
+        fs::write(
+            cg.join("proofs/build.rs"),
+            "fn emit<const N: usize>() { println!(\"cargo::rustc-check-cfg=cfg(n_two)\"); if N == 2 { println!(\"cargo::rustc-cfg=n_two\"); } }\n\
+             type _Level = [u8; { #[path = \"type_nested.inc\"] mod tnested; tnested::N }];\n\
+             fn main() {\n\
+                 emit::<{ #[path = \"generic_nested.inc\"] mod gnested; gnested::N }>();\n\
+                 let _: _Level = [0; 1];\n\
+             }\n",
+        )
+        .unwrap();
+        fs::write(
+            cg.join("proofs/generic_nested.inc"),
+            "pub const N: usize = 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            cg.join("proofs/type_nested.inc"),
+            "pub const N: usize = 1;\n",
+        )
+        .unwrap();
+
+        let iso_cg1 = prepare_isolated_workspace(
+            &cg.join("Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        assert!(iso_cg1
+            .rust_sources_sha256
+            .contains_key("proofs/generic_nested.inc"));
+        assert!(iso_cg1
+            .rust_sources_sha256
+            .contains_key("proofs/type_nested.inc"));
+        let g_sha1 = iso_cg1.rust_sources_sha256["proofs/generic_nested.inc"].clone();
+        let t_sha1 = iso_cg1.rust_sources_sha256["proofs/type_nested.inc"].clone();
+        fs::write(
+            cg.join("proofs/generic_nested.inc"),
+            "pub const N: usize = 2;\n",
+        )
+        .unwrap();
+        fs::write(
+            cg.join("proofs/type_nested.inc"),
+            "pub const N: usize = 2;\n",
+        )
+        .unwrap();
+        let iso_cg2 = prepare_isolated_workspace(
+            &cg.join("Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        assert_ne!(
+            g_sha1,
+            iso_cg2.rust_sources_sha256["proofs/generic_nested.inc"]
+        );
+        assert_ne!(
+            t_sha1,
+            iso_cg2.rust_sources_sha256["proofs/type_nested.inc"]
+        );
+
+        // TokenStream Fail-Closed guard catches unexpanded `mod` inside a macro body
+        fs::write(
+            cg.join("proofs/build.rs"),
+            "macro_rules! gen_mod { () => { #[path = \"generic_nested.inc\"] mod hidden; }; }\n\
+             gen_mod!();\n\
+             fn main() {}\n",
+        )
+        .unwrap();
+        let tok_err = prepare_isolated_workspace(
+            &cg.join("Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            tok_err.category,
+            RootCauseCategory::WorkspaceResolutionError
+        );
+        assert!(
+            tok_err.message.contains("unverified `mod` declaration"),
+            "unexpected error: {}",
+            tok_err.message
+        );
+    }
+
+    #[test]
+    fn workspace_rework4_root_dep_feature_for_build_dep_and_legacy_build_dependencies() {
+        use crate::workspace::{prepare_isolated_workspace, WorkspaceBuildOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Item 3: Contract `[crate] features = ["mid/bonus"]` where `mid` is only in `build-dependencies`
+        let nb = dir.path().join("root_feat_build_dep");
+        for m in ["consumer", "mid", "leaf"] {
+            fs::create_dir_all(nb.join(m).join("src")).unwrap();
+        }
+        fs::write(
+            nb.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"consumer\", \"mid\", \"leaf\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            nb.join("leaf/Cargo.toml"),
+            "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [features]\ndefault = []\nextra = []\n",
+        )
+        .unwrap();
+        fs::write(
+            nb.join("leaf/src/lib.rs"),
+            "#[cfg(feature = \"extra\")]\npub fn is_extra() -> bool { true }\n\
+             #[cfg(not(feature = \"extra\"))]\npub fn is_extra() -> bool { false }\n",
+        )
+        .unwrap();
+        fs::write(
+            nb.join("mid/Cargo.toml"),
+            "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [features]\nbonus = [\"leaf/extra\"]\n\
+             [build-dependencies]\nleaf = { path = \"../leaf\", default-features = false }\n",
+        )
+        .unwrap();
+        fs::write(
+            nb.join("mid/build.rs"),
+            "fn main() { let _ = leaf::is_extra(); }\n",
+        )
+        .unwrap();
+        fs::write(nb.join("mid/src/lib.rs"), "pub fn helper() -> u32 { 1 }\n").unwrap();
+        fs::write(
+            nb.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nleaf = { path = \"../leaf\", default-features = false, features = [\"extra\"] }\n\
+             [build-dependencies]\nmid = { path = \"../mid\", default-features = false }\n",
+        )
+        .unwrap();
+        fs::write(
+            nb.join("consumer/build.rs"),
+            "fn main() { let _ = mid::helper(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            nb.join("consumer/src/lib.rs"),
+            "pub fn f() -> bool { leaf::is_extra() }\n",
+        )
+        .unwrap();
+
+        let feats = vec!["mid/bonus".to_string()];
+        let opts = WorkspaceBuildOptions {
+            features: &feats,
+            ..Default::default()
+        };
+        let aligned = prepare_isolated_workspace(
+            &nb.join("consumer/Cargo.toml"),
+            &opts,
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        assert_eq!(
+            aligned.resolved_features_by_pkg["leaf"],
+            vec!["extra".to_string()]
+        );
+        assert_eq!(
+            aligned.resolved_features_by_pkg["mid"],
+            vec!["bonus".to_string()]
+        );
+
+        // Conflict case: normal leaf=[], build mid/bonus -> leaf=[extra] -> MUST reject!
+        fs::write(
+            nb.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nleaf = { path = \"../leaf\", default-features = false }\n\
+             [build-dependencies]\nmid = { path = \"../mid\", default-features = false }\n",
+        )
+        .unwrap();
+        let conflict = prepare_isolated_workspace(
+            &nb.join("consumer/Cargo.toml"),
+            &opts,
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            conflict.category,
+            RootCauseCategory::UnsupportedFeatureOrCfg
+        );
+        assert!(
+            conflict
+                .message
+                .contains("divergent features on shared normal/build dependency `leaf`"),
+            "unexpected error: {}",
+            conflict.message
+        );
+
+        // Item 4: Legacy underscore `[target.'cfg(unix)'.build_dependencies]` in edition 2021
+        let leg = dir.path().join("legacy_build_dependencies");
+        fs::create_dir_all(leg.join("consumer/src")).unwrap();
+        fs::create_dir_all(leg.join("leaf/src")).unwrap();
+        fs::write(
+            leg.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"consumer\", \"leaf\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            leg.join("leaf/Cargo.toml"),
+            "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [features]\ndefault = []\nextra = []\n",
+        )
+        .unwrap();
+        fs::write(
+            leg.join("leaf/src/lib.rs"),
+            "#[cfg(feature = \"extra\")]\npub fn is_extra() -> bool { true }\n\
+             #[cfg(not(feature = \"extra\"))]\npub fn is_extra() -> bool { false }\n",
+        )
+        .unwrap();
+        fs::write(
+            leg.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nleaf = { path = \"../leaf\", default-features = false }\n\
+             [build-dependencies]\nleaf = { path = \"../leaf\", default-features = false }\n\
+             [target.'cfg(unix)'.build_dependencies]\nleaf = { path = \"../leaf\", features = [\"extra\"] }\n",
+        )
+        .unwrap();
+        fs::write(
+            leg.join("consumer/build.rs"),
+            "fn main() { let _ = leaf::is_extra(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            leg.join("consumer/src/lib.rs"),
+            "pub fn f() -> bool { leaf::is_extra() }\n",
+        )
+        .unwrap();
+
+        let leg_err = prepare_isolated_workspace(
+            &leg.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(leg_err.category, RootCauseCategory::UnsupportedFeatureOrCfg);
+        assert!(
+            leg_err.message.contains("build_dependencies"),
+            "unexpected error: {}",
+            leg_err.message
+        );
+
+        // Legacy underscore `[target.'cfg(unix)'.dev_dependencies]` remains allowed
+        fs::write(
+            leg.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nleaf = { path = \"../leaf\", default-features = false }\n\
+             [build_dependencies]\nleaf = { path = \"../leaf\", default-features = false }\n\
+             [target.'cfg(unix)'.dev_dependencies]\nleaf = { path = \"../leaf\", features = [\"extra\"] }\n",
+        )
+        .unwrap();
+        let leg_dev_ok = prepare_isolated_workspace(
+            &leg.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        assert!(leg_dev_ok.resolved_features_by_pkg["leaf"].is_empty());
+    }
 }
