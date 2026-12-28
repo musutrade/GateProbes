@@ -2582,7 +2582,7 @@ fn live_g4_controlled_cache_equivalence_invalidation_tamper_and_concurrency() {
     //    NEVER reuses prior PASS verdict, and fails identically on Lean elaboration
     fs::write(
         ws.join("proofs/Spec.lean"),
-        "open g4_demo\n\ntheorem ready_exact (x cutoff : UInt32) : g4_demo.ready x cutoff = ok (decide (x >= cutoff)) := by\n  rfl\n\n#print axioms ready_exact\n",
+        "open g4_demo\n\ntheorem ready_exact (x cutoff : UInt32) : g4_demo.ready x cutoff = ok (decide (x >= cutoff)) := by\n  exact False.elim (by simp)\n\n#print axioms ready_exact\n",
     )
     .unwrap();
     let neg_out = run_verify(&ws, &cache_dir);
