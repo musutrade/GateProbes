@@ -1180,23 +1180,32 @@ mod tests {
         assert_eq!(cmt_diags.len(), 1);
         assert_eq!(cmt_diags[0].symbol.as_deref(), Some("ext"));
 
-        // Metadata EACCES on sibling `Assumptions` path must propagate as Err (never swallowed by `exists()`)
+        // Metadata EACCES specifically on sibling `Assumptions` path (while `Extraction` succeeds)
+        // must propagate as Err with the exact `Assumptions` metadata error (never swallowed by `exists()`)
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let dir_perm = tempdir().unwrap();
             let pkg_dir = dir_perm.path().join("Pkg");
             let ext_p = pkg_dir.join("Extraction");
+            let locked_dir = dir_perm.path().join("Locked");
             fs::create_dir_all(&ext_p).unwrap();
-            fs::create_dir_all(pkg_dir.join("Assumptions")).unwrap();
+            fs::create_dir_all(locked_dir.join("target")).unwrap();
             fs::write(ext_p.join("Funs.lean"), "def ok_fn := 1\n").unwrap();
-            // Make `Pkg` non-searchable (0o644) while passing `ext_p` triggers EACCES on `Pkg/Assumptions`
-            fs::set_permissions(&pkg_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            std::os::unix::fs::symlink(locked_dir.join("target"), pkg_dir.join("Assumptions"))
+                .unwrap();
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
             let res = detect_external_template_axioms(&ext_p);
-            let _ = fs::set_permissions(&pkg_dir, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755));
+            let err_msg = res
+                .expect_err(
+                    "permission error accessing Assumptions metadata must propagate Fail-Closed",
+                )
+                .to_string();
             assert!(
-                res.is_err(),
-                "permission error accessing Assumptions metadata must propagate Fail-Closed"
+                err_msg.contains("failed to access metadata for")
+                    && err_msg.contains("Assumptions"),
+                "expected Assumptions metadata error, got: {err_msg}"
             );
         }
     }

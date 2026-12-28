@@ -159,6 +159,8 @@ pub struct LlbcFunctionInfo {
     pub rel_file: Option<String>,
     pub line: Option<usize>,
     pub col: Option<usize>,
+    pub trait_path: Option<String>,
+    pub self_type_path: Option<String>,
     pub direct_callees: BTreeSet<String>,
 }
 
@@ -1414,7 +1416,7 @@ fn parse_raw_local_decl(
     let (rel_file, line, col) = extract_llbc_span(item_meta.get("span"), file_table);
     let mut callee_indices = BTreeSet::new();
     if let Some(body) = decl.get("body") {
-        collect_regular_fun_callees(body, trait_impls, &mut callee_indices);
+        collect_regular_fun_callees(body, trait_impls, &mut callee_indices)?;
     }
 
     Ok(Some(RawLlbcDecl {
@@ -1507,64 +1509,70 @@ fn collect_regular_fun_callees(
     val: &Value,
     trait_impls: &BTreeMap<usize, LlbcTraitImplMeta>,
     out: &mut BTreeSet<usize>,
-) {
+) -> Result<()> {
     match val {
         Value::Object(map) => {
             if let Some(regular) = map.get("Regular") {
-                extract_callee_from_regular(regular, trait_impls, out);
+                extract_callee_from_regular(regular, trait_impls, out)?;
             }
             for child in map.values() {
-                collect_regular_fun_callees(child, trait_impls, out);
+                collect_regular_fun_callees(child, trait_impls, out)?;
             }
         }
         Value::Array(items) => {
             for child in items {
-                collect_regular_fun_callees(child, trait_impls, out);
+                collect_regular_fun_callees(child, trait_impls, out)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn extract_callee_from_regular(
     regular: &Value,
     trait_impls: &BTreeMap<usize, LlbcTraitImplMeta>,
     out: &mut BTreeSet<usize>,
-) {
+) -> Result<()> {
     let Some(kind) = regular.get("kind") else {
-        return;
+        return Ok(());
     };
     if let Some(fun_id) = kind.get("Fun").and_then(Value::as_u64) {
         out.insert(fun_id as usize);
-        return;
+        return Ok(());
     }
     if let Some(tm) = kind.get("TraitMethod").and_then(Value::as_array) {
-        resolve_trait_method_callee(tm, trait_impls, out);
-        return;
+        return resolve_trait_method_callee(tm, trait_impls, out);
     }
     if let Some(tr) = kind.get("Trait").and_then(Value::as_array) {
         resolve_trait_ref_method_callee(tr, trait_impls, out);
     }
+    Ok(())
 }
 
 fn resolve_trait_method_callee(
     tm: &[Value],
     trait_impls: &BTreeMap<usize, LlbcTraitImplMeta>,
     out: &mut BTreeSet<usize>,
-) {
-    // Prefer exact resolved fun_id (`tm[2]`); NEVER broadcast every method in `TraitImpl`.
-    if let Some(fun_id) = tm.get(2).and_then(Value::as_u64) {
-        out.insert(fun_id as usize);
-        return;
-    }
-    let Some(ti_id) = extract_trait_impl_id_from_ref(tm.first()) else {
-        return;
-    };
-    let Some(meta) = trait_impls.get(&ti_id) else {
-        return;
-    };
-    if let Some(fun_id) = lookup_impl_method_exact(meta, tm.get(1)) {
-        out.insert(fun_id);
+) -> Result<()> {
+    // Verify BOTH explicit fun_id (`tm[2]`) AND method selector (`tm[1]` under `TraitImpl`).
+    // If both resolve and disagree, fail closed rather than emitting a fabricated call edge.
+    let explicit_fun_id = tm.get(2).and_then(Value::as_u64).map(|v| v as usize);
+    let selector_fun_id = extract_trait_impl_id_from_ref(tm.first())
+        .and_then(|ti_id| trait_impls.get(&ti_id))
+        .and_then(|meta| lookup_impl_method_exact(meta, tm.get(1)));
+
+    match (explicit_fun_id, selector_fun_id) {
+        (Some(explicit_id), Some(sel_id)) if explicit_id != sel_id => {
+            bail!(
+                "contradictory LLBC `TraitMethod` callee identities: explicit fun_id `{explicit_id}` disagrees with selector-resolved fun_id `{sel_id}`"
+            );
+        }
+        (Some(id), _) | (None, Some(id)) => {
+            out.insert(id);
+            Ok(())
+        }
+        (None, None) => Ok(()),
     }
 }
 
@@ -1655,6 +1663,8 @@ fn resolve_and_link_llbc_decls(
             .filter_map(|callee_idx| index_to_path.get(callee_idx).cloned())
             .filter(|callee| callee != &path)
             .collect();
+        let (trait_path, self_type_path) =
+            extract_llbc_trait_identity(raw, trait_decls, trait_impls);
         out.insert(
             path.clone(),
             LlbcFunctionInfo {
@@ -1662,11 +1672,30 @@ fn resolve_and_link_llbc_decls(
                 rel_file: raw.rel_file.clone(),
                 line: raw.line,
                 col: raw.col,
+                trait_path,
+                self_type_path,
                 direct_callees,
             },
         );
     }
     Ok((out, skipped_derived))
+}
+
+fn extract_llbc_trait_identity(
+    raw: &RawLlbcDecl,
+    trait_decls: &BTreeMap<usize, LlbcTraitDeclMeta>,
+    trait_impls: &BTreeMap<usize, LlbcTraitImplMeta>,
+) -> (Option<String>, Option<String>) {
+    let LlbcImplKind::Trait(ti_id) = raw.impl_kind else {
+        return (None, None);
+    };
+    let Some(impl_meta) = trait_impls.get(&ti_id) else {
+        return (None, None);
+    };
+    let trait_path = trait_decls
+        .get(&impl_meta.trait_decl_id)
+        .map(|td| td.full_path.clone());
+    (trait_path, impl_meta.self_type_path.clone())
 }
 
 fn resolve_single_llbc_path(
@@ -1786,11 +1815,18 @@ fn match_syn_trait_method(
     impl_self_type: Option<&str>,
     all_syn_fns: &BTreeMap<String, SynFunctionInfo>,
 ) -> Result<Option<String>> {
-    let (Some(rel_file), Some(line)) = (raw.rel_file.as_deref(), raw.line) else {
+    // Fail-closed: require verified file, line, column, LLBC `trait_full_path`, and LLBC
+    // `impl_self_type` before binding a business trait impl to a `syn` entry; NEVER presume
+    // compatibility via `unwrap_or(true)` when any key identity piece is missing.
+    let (Some(rel_file), Some(line), Some(col), Some(trait_fp), Some(self_ty)) = (
+        raw.rel_file.as_deref(),
+        raw.line,
+        raw.col,
+        trait_full_path,
+        impl_self_type,
+    ) else {
         return Ok(None);
     };
-    // Always enforce `Self` type compatibility and column proximity (even when only 1 candidate
-    // exists on the line), and NEVER fall back to an unfiltered set if filtering empties it.
     let matches: Vec<&SynFunctionInfo> = all_syn_fns
         .values()
         .filter(|s| {
@@ -1798,14 +1834,10 @@ fn match_syn_trait_method(
                 && s.fn_name == raw.method_name
                 && s.rel_file == rel_file
                 && s.line == line
-                && trait_paths_compatible(s.trait_path.as_deref(), trait_full_path)
-                && impl_self_type
-                    .map(|st| syn_self_type_compatible(s.self_type.as_deref(), st))
-                    .unwrap_or(true)
-                && raw
-                    .col
-                    .map(|col| s.col >= col && s.col <= col.saturating_add(16))
-                    .unwrap_or(true)
+                && trait_paths_compatible(s.trait_path.as_deref(), Some(trait_fp))
+                && syn_self_type_compatible(s.self_type.as_deref(), self_ty)
+                && s.col >= col
+                && s.col <= col.saturating_add(16)
         })
         .collect();
     match matches.len() {
@@ -1957,7 +1989,7 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 
 fn trait_paths_compatible(syn_trait: Option<&str>, llbc_trait: Option<&str>) -> bool {
     let (Some(syn_tr), Some(llbc_tr)) = (syn_trait, llbc_trait) else {
-        return true;
+        return false;
     };
     compare_generic_paths(syn_tr.trim(), llbc_tr.trim())
 }
@@ -2092,6 +2124,55 @@ fn match_non_trait_lean_const(
     match_by_exact_span(llbc, func_path, extracted_decls)
 }
 
+struct VerifiedTraitIdentity<'a> {
+    file: &'a str,
+    line: usize,
+    col: usize,
+    llbc_self: &'a str,
+    llbc_trait: &'a str,
+    syn_self: Option<&'a str>,
+    syn_trait: Option<&'a str>,
+}
+
+fn require_verified_trait_identity<'a>(
+    func_path: &str,
+    llbc: &'a LlbcFunctionInfo,
+    syn_info: Option<&'a SynFunctionInfo>,
+) -> Result<VerifiedTraitIdentity<'a>> {
+    let (Some(file), Some(line), Some(col)) = (llbc.rel_file.as_deref(), llbc.line, llbc.col)
+    else {
+        bail!(
+            "business trait impl `{func_path}` lacks complete source span (file/line/col); refusing unverified Lean constant binding"
+        );
+    };
+    let Some(llbc_self) = llbc.self_type_path.as_deref() else {
+        bail!(
+            "business trait impl `{func_path}` lacks verified LLBC Self type identity; refusing unverified Lean constant binding"
+        );
+    };
+    let Some(llbc_trait) = llbc.trait_path.as_deref() else {
+        bail!(
+            "business trait impl `{func_path}` lacks verified LLBC trait path identity; refusing unverified Lean constant binding"
+        );
+    };
+    let syn_self = syn_info.and_then(|s| s.self_type.as_deref());
+    let syn_trait = syn_info.and_then(|s| s.trait_path.as_deref());
+    if syn_info.is_some() && (syn_self.is_none() || syn_trait.is_none()) {
+        bail!(
+            "business trait impl `{func_path}` lacks syn Self/trait identity; refusing unverified Lean constant binding"
+        );
+    }
+    Ok(VerifiedTraitIdentity {
+        file,
+        line,
+        col,
+        llbc_self,
+        llbc_trait,
+        syn_self,
+        syn_trait,
+    })
+}
+
 fn match_trait_impl_lean_const(
     func_path: &str,
     llbc: &LlbcFunctionInfo,
@@ -2105,36 +2186,34 @@ fn match_trait_impl_lean_const(
         bail!("malformed trait impl function path `{func_path}`");
     };
     let method_suffix = format!(".{method_name}");
-    let (Some(file), Some(line)) = (llbc.rel_file.as_deref(), llbc.line) else {
-        bail!("business trait impl `{func_path}` lacks source span; refusing unverified Lean constant binding");
-    };
-    let self_ty = syn_info.and_then(|s| s.self_type.as_deref());
-    let trait_path = syn_info.and_then(|s| s.trait_path.as_deref());
+    let id = require_verified_trait_identity(func_path, llbc, syn_info)?;
 
     let line_candidates: Vec<&ExtractedLeanDecl> = decls
         .iter()
         .filter(|d| {
             d.lean_fqn.ends_with(&method_suffix)
                 && d.lean_fqn.contains(".Insts.")
-                && d.source_file.as_deref() == Some(file)
-                && d.source_line == Some(line)
+                && d.source_file.as_deref() == Some(id.file)
+                && d.source_line == Some(id.line)
         })
         .collect();
 
     if let Some(missing) = line_candidates.iter().find(|d| d.rust_doc_path.is_none()) {
         bail!(
-            "extracted Lean trait impl `{}` matching `{func_path}` at `{file}:{line}` lacks Rust doc identity; refusing unverified binding",
-            missing.lean_fqn
+            "extracted Lean trait impl `{}` matching `{func_path}` at `{}:{}` lacks Rust doc identity; refusing unverified binding",
+            missing.lean_fqn,
+            id.file,
+            id.line
         );
     }
 
     let matches: Vec<&ExtractedLeanDecl> = line_candidates
         .into_iter()
         .filter(|d| {
-            col_compatible(llbc.col, d.source_col)
+            d.source_col == Some(id.col)
                 && d.rust_doc_path
                     .as_deref()
-                    .map(|doc| doc_matches_trait_identity(doc, self_ty, trait_path))
+                    .map(|doc| doc_matches_trait_identity(doc, &id))
                     .unwrap_or(false)
         })
         .collect();
@@ -2142,10 +2221,16 @@ fn match_trait_impl_lean_const(
     match matches.len() {
         1 => Ok(Some(matches[0].lean_fqn.clone())),
         0 => bail!(
-            "business trait impl `{func_path}` at `{file}:{line}` failed exact column/doc identity match against extracted Lean declarations; refusing unverified binding"
+            "business trait impl `{func_path}` at `{}:{}:{}` failed exact column/doc identity match against extracted Lean declarations; refusing unverified binding",
+            id.file,
+            id.line,
+            id.col
         ),
         n => bail!(
-            "ambiguous Lean constant mapping for trait impl `{func_path}` at `{file}:{line}`: matched {n} declarations"
+            "ambiguous Lean constant mapping for trait impl `{func_path}` at `{}:{}:{}`: matched {n} declarations",
+            id.file,
+            id.line,
+            id.col
         ),
     }
 }
@@ -2157,21 +2242,43 @@ fn col_compatible(llbc_col: Option<usize>, lean_col: Option<usize>) -> bool {
     }
 }
 
-fn doc_matches_trait_identity(doc: &str, self_ty: Option<&str>, trait_path: Option<&str>) -> bool {
+fn doc_matches_trait_identity(doc: &str, id: &VerifiedTraitIdentity<'_>) -> bool {
     let Some((doc_trait, doc_self)) = parse_impl_doc_trait_and_target(doc) else {
         return false;
     };
-    if let Some(ty) = self_ty {
-        if !syn_self_type_compatible(Some(ty), doc_self) {
+    // Cross-check LLBC's full qualified Self and Trait identity against Lean doc (so a short
+    // `syn` name like `use b::Policy; impl Evaluator for Policy` NEVER loses `qual_demo::b::Policy`
+    // and cannot bind to `qual_demo::a::Policy`).
+    if !rust_types_compatible(id.llbc_self, doc_self)
+        || !rust_types_compatible(doc_self, id.llbc_self)
+    {
+        return false;
+    }
+    if !llbc_trait_matches_doc(id.llbc_trait, doc_trait) {
+        return false;
+    }
+    if let Some(ty) = id.syn_self {
+        if !rust_types_compatible(ty, doc_self) {
             return false;
         }
     }
-    if let Some(tr) = trait_path {
+    if let Some(tr) = id.syn_trait {
         if !trait_paths_compatible(Some(tr), Some(doc_trait)) {
             return false;
         }
     }
     true
+}
+
+fn llbc_trait_matches_doc(llbc_trait: &str, doc_trait: &str) -> bool {
+    let (llbc_base, llbc_args) = split_top_level_generics(llbc_trait.trim());
+    let (doc_base, _doc_args) = split_top_level_generics(doc_trait.trim());
+    if llbc_args.is_empty() {
+        llbc_base.trim() == doc_base.trim()
+    } else {
+        compare_generic_paths(llbc_trait.trim(), doc_trait.trim())
+            && compare_generic_paths(doc_trait.trim(), llbc_trait.trim())
+    }
 }
 
 fn match_by_exact_span(
@@ -2904,6 +3011,8 @@ theorems = ["outer_ok"]
                 rel_file: Some("src/lib.rs".into()),
                 line: Some(1),
                 col: Some(0),
+                trait_path: None,
+                self_type_path: None,
                 direct_callees: BTreeSet::from(["demo::inner".to_string()]),
             },
         );
@@ -2914,6 +3023,8 @@ theorems = ["outer_ok"]
                 rel_file: Some("src/lib.rs".into()),
                 line: Some(2),
                 col: Some(0),
+                trait_path: None,
+                self_type_path: None,
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -2924,6 +3035,8 @@ theorems = ["outer_ok"]
                 rel_file: Some("src/lib.rs".into()),
                 line: Some(3),
                 col: Some(0),
+                trait_path: None,
+                self_type_path: None,
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -3021,6 +3134,8 @@ theorems = ["outer_ok"]
                 rel_file: Some("src/lib.rs".into()),
                 line: Some(1),
                 col: Some(0),
+                trait_path: None,
+                self_type_path: None,
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -3371,6 +3486,8 @@ theorems = ["outer_ok"]
                 rel_file: Some("src/lib.rs".into()),
                 line: Some(1),
                 col: Some(0),
+                trait_path: None,
+                self_type_path: None,
                 direct_callees: BTreeSet::from(["demo::helper".to_string()]),
             },
         );
@@ -3381,6 +3498,8 @@ theorems = ["outer_ok"]
                 rel_file: Some("src/lib.rs".into()),
                 line: Some(2),
                 col: Some(0),
+                trait_path: None,
+                self_type_path: None,
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -3392,6 +3511,8 @@ theorems = ["outer_ok"]
                 rel_file: Some("src/moved.rs".into()),
                 line: Some(1),
                 col: Some(0),
+                trait_path: None,
+                self_type_path: None,
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -3623,6 +3744,8 @@ theorems = ["b_ok"]
                 rel_file: Some("src/lib.rs".into()),
                 line: Some(10),
                 col: Some(4),
+                trait_path: Some("demo::Tr".into()),
+                self_type_path: Some("demo::A".into()),
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -3633,6 +3756,8 @@ theorems = ["b_ok"]
                 rel_file: Some("src/lib.rs".into()),
                 line: Some(10),
                 col: Some(4),
+                trait_path: Some("demo::Tr".into()),
+                self_type_path: Some("demo::A".into()),
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -3970,6 +4095,76 @@ theorems = ["outer_ok"]
             assert_eq!(rec_b.mapping_grounding, "ungrounded_pending_arbitration");
             assert_eq!(rep.summary.ungrounded_mappings, 1);
         }
+
+        // Contradictory dual-identity `TraitMethod`: selector resolves `a=3`, explicit fun_id=`4` (`b`)!
+        // MUST fail closed so `b` NEVER receives a fabricated call edge or `transitive_llbc_call`.
+        for conflict_call in [
+            r#"{"Regular":{"kind":{"TraitMethod":[{"kind":{"TraitImpl":{"id":0}}},"a",4]}}}"#,
+            r#"{"Regular":{"kind":{"TraitMethod":[{"kind":{"TraitImpl":{"id":0}}},0,4]}}}"#,
+        ] {
+            let conflict_llbc = format!(
+                r#"{{
+  "charon_version": "0.1.333",
+  "has_errors": false,
+  "translated": {{
+    "crate_name": "tm_demo",
+    "files": [{{"id": 0, "name": {{"Local": "src/lib.rs"}}}}],
+    "type_decls": [
+      {{"item_meta": {{"is_local": true, "name": [{{"Ident": ["tm_demo", 0]}}, {{"Ident": ["P", 0]}}]}}}}
+    ],
+    "trait_decls": [
+      {{
+        "item_meta": {{"is_local": true, "name": [{{"Ident": ["tm_demo", 0]}}, {{"Ident": ["Dual", 0]}}]}},
+        "methods": [
+          {{"skip_binder": {{"name": "a"}}, "kind": {{"TraitMethod": [0, 0]}}}},
+          {{"skip_binder": {{"name": "b"}}, "kind": {{"TraitMethod": [0, 1]}}}}
+        ]
+      }}
+    ],
+    "trait_impls": [
+      {{
+        "impl_trait": {{"id": 0, "generics": {{"types": [{{"Adt": {{"id": 0}}}}]}}}},
+        "methods": [
+          {{"skip_binder": {{"id": 3}}, "kind": {{"TraitMethod": [0, 0]}}}},
+          {{"skip_binder": {{"id": 4}}, "kind": {{"TraitMethod": [0, 1]}}}}
+        ]
+      }}
+    ],
+    "fun_decls": [
+      null,
+      null,
+      {{
+        "item_meta": {{"is_local": true, "name": [{{"Ident": ["tm_demo", 0]}}, {{"Ident": ["outer", 0]}}], "span": {{"Untagged": {{"data": {{"file_id": 0, "beg": {{"line": 10, "col": 0}}}}}}}}}},
+        "body": {conflict_call}
+      }},
+      {{
+        "item_meta": {{"is_local": true, "name": [{{"Ident": ["tm_demo", 0]}}, {{"Impl": {{"Trait": 0}}}}, {{"Ident": ["a", 0]}}], "span": {{"Untagged": {{"data": {{"file_id": 0, "beg": {{"line": 7, "col": 4}}}}}}}}}}
+      }},
+      {{
+        "item_meta": {{"is_local": true, "name": [{{"Ident": ["tm_demo", 0]}}, {{"Impl": {{"Trait": 0}}}}, {{"Ident": ["b", 0]}}], "span": {{"Untagged": {{"data": {{"file_id": 0, "beg": {{"line": 8, "col": 4}}}}}}}}}}
+      }}
+    ]
+  }}
+}}"#
+            );
+            fs::write(
+                dir.path().join("proofs/lean/llbc/tm_demo.llbc"),
+                conflict_llbc,
+            )
+            .unwrap();
+            let err = parse_charon_llbc_with_context(
+                dir.path(),
+                "tm_demo",
+                &scan.all_fns,
+                &scan.derive_sites,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("contradictory LLBC `TraitMethod` callee identities"),
+                "expected contradictory TraitMethod rejection for {conflict_call}, got: {err}"
+            );
+        }
     }
 
     #[test]
@@ -4085,6 +4280,149 @@ theorems = ["outer_ok"]
         assert!(!site_a.matches_target_type("Policy"));
         assert!(site_a.matches_derived_trait("core::cmp::PartialEq<demo::a::Policy>"));
         assert!(!site_a.matches_derived_trait("core::cmp::PartialEq<demo::b::Policy>"));
+
+        // 4. Handwritten B missing key identity (empty `types`, missing `beg.col`, or missing
+        //    `trait_path`) MUST NOT bind to `syn` `B` via `unwrap_or(true)` AND MUST fail closed in
+        //    `build_lean_const_map`!
+        let b_lean_decl = vec![ExtractedLeanDecl {
+            lean_fqn: "sl_def.B.Insts.CoreDefaultDefault.default".into(),
+            module_name: "SlDef.Extraction.Funs".into(),
+            rust_doc_path: Some(
+                "sl_def::{impl core::default::Default for sl_def::B}::default".into(),
+            ),
+            source_file: Some("src/lib.rs".into()),
+            source_line: Some(1),
+            source_col: Some(b_fn_col),
+        }];
+
+        // (a) Empty `generics.types` on handwritten B
+        let b_empty_types = format!(
+            r#"{{
+  "charon_version": "0.1.333",
+  "has_errors": false,
+  "translated": {{
+    "crate_name": "sl_def",
+    "files": [{{"id": 0, "name": {{"Local": "src/lib.rs"}}}}],
+    "type_decls": [
+      {{"item_meta": {{"is_local": true, "name": [{{"Ident": ["sl_def", 0]}}, {{"Ident": ["A", 0]}}]}}}},
+      {{"item_meta": {{"is_local": true, "name": [{{"Ident": ["sl_def", 0]}}, {{"Ident": ["B", 0]}}]}}}}
+    ],
+    "trait_decls": [
+      {{"item_meta": {{"is_local": false, "name": [{{"Ident": ["core", 0]}}, {{"Ident": ["default", 0]}}, {{"Ident": ["Default", 0]}}]}}}}
+    ],
+    "trait_impls": [
+      {{"impl_trait": {{"id": 0, "generics": {{"types": []}}}}, "methods": []}}
+    ],
+    "fun_decls": [
+      {{"item_meta": {{"is_local": true, "name": [{{"Ident": ["sl_def", 0]}}, {{"Impl": {{"Trait": 0}}}}, {{"Ident": ["default", 0]}}], "span": {{"Untagged": {{"data": {{"file_id": 0, "beg": {{"line": 1, "col": {b_fn_col}}}}}}}}}}}}}
+    ]
+  }}
+}}"#
+        );
+        fs::write(
+            dir.path().join("proofs/lean/llbc/sl_def.llbc"),
+            b_empty_types,
+        )
+        .unwrap();
+        let llbc_no_ty =
+            parse_charon_llbc_with_context(dir.path(), "sl_def", &scan.all_fns, &scan.derive_sites)
+                .unwrap();
+        assert!(
+            !llbc_no_ty
+                .functions
+                .contains_key("sl_def::<B as Default>::default"),
+            "missing LLBC Self type must NOT bind to handwritten B: {:?}",
+            llbc_no_ty.functions.keys().collect::<Vec<_>>()
+        );
+        let err_no_ty = build_lean_const_map(&llbc_no_ty.functions, &scan.all_fns, &b_lean_decl)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_no_ty.contains("lacks verified LLBC Self type identity"),
+            "expected missing Self identity error, got: {err_no_ty}"
+        );
+
+        // (b) Missing `beg.col` on handwritten B
+        let b_no_col = r#"{
+  "charon_version": "0.1.333",
+  "has_errors": false,
+  "translated": {
+    "crate_name": "sl_def",
+    "files": [{"id": 0, "name": {"Local": "src/lib.rs"}}],
+    "type_decls": [
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["sl_def", 0]}, {"Ident": ["A", 0]}]}},
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["sl_def", 0]}, {"Ident": ["B", 0]}]}}
+    ],
+    "trait_decls": [
+      {"item_meta": {"is_local": false, "name": [{"Ident": ["core", 0]}, {"Ident": ["default", 0]}, {"Ident": ["Default", 0]}]}}
+    ],
+    "trait_impls": [
+      {"impl_trait": {"id": 0, "generics": {"types": [{"Adt": {"id": 1}}]}}, "methods": []}
+    ],
+    "fun_decls": [
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["sl_def", 0]}, {"Impl": {"Trait": 0}}, {"Ident": ["default", 0]}], "span": {"Untagged": {"data": {"file_id": 0, "beg": {"line": 1}}}}}}
+    ]
+  }
+}"#;
+        fs::write(dir.path().join("proofs/lean/llbc/sl_def.llbc"), b_no_col).unwrap();
+        let llbc_no_col =
+            parse_charon_llbc_with_context(dir.path(), "sl_def", &scan.all_fns, &scan.derive_sites)
+                .unwrap();
+        assert!(
+            !llbc_no_col
+                .functions
+                .contains_key("sl_def::<B as Default>::default"),
+            "missing beg.col must NOT bind to handwritten B: {:?}",
+            llbc_no_col.functions.keys().collect::<Vec<_>>()
+        );
+        let err_no_col = build_lean_const_map(&llbc_no_col.functions, &scan.all_fns, &b_lean_decl)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_no_col.contains("lacks complete source span (file/line/col)"),
+            "expected missing column span error, got: {err_no_col}"
+        );
+
+        // (c) Missing `trait_path` (unknown trait_decl id) on handwritten B
+        let b_no_trait = format!(
+            r#"{{
+  "charon_version": "0.1.333",
+  "has_errors": false,
+  "translated": {{
+    "crate_name": "sl_def",
+    "files": [{{"id": 0, "name": {{"Local": "src/lib.rs"}}}}],
+    "type_decls": [
+      {{"item_meta": {{"is_local": true, "name": [{{"Ident": ["sl_def", 0]}}, {{"Ident": ["A", 0]}}]}}}},
+      {{"item_meta": {{"is_local": true, "name": [{{"Ident": ["sl_def", 0]}}, {{"Ident": ["B", 0]}}]}}}}
+    ],
+    "trait_decls": [],
+    "trait_impls": [
+      {{"impl_trait": {{"id": 0, "generics": {{"types": [{{"Adt": {{"id": 1}}}}]}}}}, "methods": []}}
+    ],
+    "fun_decls": [
+      {{"item_meta": {{"is_local": true, "name": [{{"Ident": ["sl_def", 0]}}, {{"Impl": {{"Trait": 0}}}}, {{"Ident": ["default", 0]}}], "span": {{"Untagged": {{"data": {{"file_id": 0, "beg": {{"line": 1, "col": {b_fn_col}}}}}}}}}}}}}
+    ]
+  }}
+}}"#
+        );
+        fs::write(dir.path().join("proofs/lean/llbc/sl_def.llbc"), b_no_trait).unwrap();
+        let llbc_no_tr =
+            parse_charon_llbc_with_context(dir.path(), "sl_def", &scan.all_fns, &scan.derive_sites)
+                .unwrap();
+        assert!(
+            !llbc_no_tr
+                .functions
+                .contains_key("sl_def::<B as Default>::default"),
+            "missing trait_path must NOT bind to handwritten B: {:?}",
+            llbc_no_tr.functions.keys().collect::<Vec<_>>()
+        );
+        let err_no_tr = build_lean_const_map(&llbc_no_tr.functions, &scan.all_fns, &b_lean_decl)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_no_tr.contains("lacks verified LLBC trait path identity"),
+            "expected missing trait_path error, got: {err_no_tr}"
+        );
     }
 
     #[test]
@@ -4122,6 +4460,8 @@ theorems = ["outer_ok"]
                 rel_file: Some("src/lib.rs".into()),
                 line: Some(5),
                 col: Some(4),
+                trait_path: Some("demo::Tr".into()),
+                self_type_path: Some("demo::Policy<u32>".into()),
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -4184,6 +4524,8 @@ theorems = ["outer_ok"]
                 rel_file: Some("src/lib.rs".into()),
                 line: Some(8),
                 col: Some(4),
+                trait_path: Some("demo::Tr".into()),
+                self_type_path: Some("&mut demo::B".into()),
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -4196,5 +4538,115 @@ theorems = ["outer_ok"]
             source_col: Some(4),
         }];
         assert!(build_lean_const_map(&llbc_ref, &syn_ref, &wrong_ref_decl).is_err());
+    }
+
+    #[test]
+    fn preserves_llbc_qualified_self_and_rejects_short_syn_doc_mismatch() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("proofs/lean/llbc")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"qual_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            r#"pub mod a { pub struct Policy; }
+pub mod b { pub struct Policy; }
+pub trait Evaluator { fn evaluate(&self, x: u32) -> u32; }
+use b::Policy;
+impl Evaluator for Policy {
+    fn evaluate(&self, x: u32) -> u32 { x + 1 }
+}
+"#,
+        )
+        .unwrap();
+
+        let scan =
+            scan_rust_crate_full(dir.path(), "qual_demo", &CoverageConfig::default()).unwrap();
+        assert!(scan
+            .all_fns
+            .contains_key("qual_demo::<Policy as Evaluator>::evaluate"));
+        assert_eq!(
+            scan.all_fns["qual_demo::<Policy as Evaluator>::evaluate"]
+                .self_type
+                .as_deref(),
+            Some("Policy")
+        );
+
+        // LLBC resolves `Self` to `qual_demo::b::Policy` on line 6 col 4
+        fs::write(
+            dir.path().join("proofs/lean/llbc/qual_demo.llbc"),
+            r#"{
+  "charon_version": "0.1.333",
+  "has_errors": false,
+  "translated": {
+    "crate_name": "qual_demo",
+    "files": [{"id": 0, "name": {"Local": "src/lib.rs"}}],
+    "type_decls": [
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["qual_demo", 0]}, {"Ident": ["a", 0]}, {"Ident": ["Policy", 0]}]}},
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["qual_demo", 0]}, {"Ident": ["b", 0]}, {"Ident": ["Policy", 0]}]}}
+    ],
+    "trait_decls": [
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["qual_demo", 0]}, {"Ident": ["Evaluator", 0]}]}}
+    ],
+    "trait_impls": [
+      {"impl_trait": {"id": 0, "generics": {"types": [{"Adt": {"id": 1}}]}}, "methods": []}
+    ],
+    "fun_decls": [
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["qual_demo", 0]}, {"Impl": {"Trait": 0}}, {"Ident": ["evaluate", 0]}], "span": {"Untagged": {"data": {"file_id": 0, "beg": {"line": 6, "col": 4}}}}}}
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+
+        let llbc = parse_charon_llbc_with_context(
+            dir.path(),
+            "qual_demo",
+            &scan.all_fns,
+            &scan.derive_sites,
+        )
+        .unwrap();
+        let info = &llbc.functions["qual_demo::<Policy as Evaluator>::evaluate"];
+        assert_eq!(info.self_type_path.as_deref(), Some("qual_demo::b::Policy"));
+        assert_eq!(info.trait_path.as_deref(), Some("qual_demo::Evaluator"));
+
+        // Mismatched Lean doc pointing to `qual_demo::a::Policy` MUST be rejected Fail-Closed!
+        let wrong_doc = vec![ExtractedLeanDecl {
+            lean_fqn: "qual_demo.a.Policy.Insts.Qual_demoEvaluator.evaluate".into(),
+            module_name: "QualDemo.Extraction.Funs".into(),
+            rust_doc_path: Some(
+                "qual_demo::{impl qual_demo::Evaluator for qual_demo::a::Policy}::evaluate".into(),
+            ),
+            source_file: Some("src/lib.rs".into()),
+            source_line: Some(6),
+            source_col: Some(4),
+        }];
+        let err = build_lean_const_map(&llbc.functions, &scan.all_fns, &wrong_doc)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("failed exact column/doc identity match"),
+            "expected qualified Self mismatch rejection (b::Policy vs a::Policy), got: {err}"
+        );
+
+        // Matching Lean doc pointing to `qual_demo::b::Policy` succeeds cleanly
+        let ok_doc = vec![ExtractedLeanDecl {
+            lean_fqn: "qual_demo.b.Policy.Insts.Qual_demoEvaluator.evaluate".into(),
+            module_name: "QualDemo.Extraction.Funs".into(),
+            rust_doc_path: Some(
+                "qual_demo::{impl qual_demo::Evaluator for qual_demo::b::Policy}::evaluate".into(),
+            ),
+            source_file: Some("src/lib.rs".into()),
+            source_line: Some(6),
+            source_col: Some(4),
+        }];
+        let bound = build_lean_const_map(&llbc.functions, &scan.all_fns, &ok_doc).unwrap();
+        assert_eq!(
+            bound["qual_demo::<Policy as Evaluator>::evaluate"],
+            "qual_demo.b.Policy.Insts.Qual_demoEvaluator.evaluate"
+        );
     }
 }

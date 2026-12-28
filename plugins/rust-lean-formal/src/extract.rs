@@ -1027,14 +1027,7 @@ fn process_lean_line(st: &mut ModuleParseState, line: &str) -> Result<()> {
         return Ok(());
     }
 
-    if !st.in_mutual && is_decl_start_after_attrs(trimmed) {
-        start_new_decl(st, line, trimmed, indent);
-        st.block_comment_depth = delta_after;
-        return Ok(());
-    }
-
-    if is_doc_or_attr_start(trimmed) && can_start_prefix(st, indent) {
-        handle_prefix_start(st, line, trimmed);
+    if try_handle_decl_or_prefix(st, line, trimmed, indent)? {
         st.block_comment_depth = delta_after;
         return Ok(());
     }
@@ -1058,6 +1051,33 @@ fn process_lean_line(st: &mut ModuleParseState, line: &str) -> Result<()> {
     Ok(())
 }
 
+fn try_handle_decl_or_prefix(
+    st: &mut ModuleParseState,
+    line: &str,
+    trimmed: &str,
+    indent: usize,
+) -> Result<bool> {
+    if !st.in_mutual && trimmed.starts_with("@[") {
+        st.flush_active_decl();
+        handle_attr_tail(st, line, trimmed, indent)?;
+        return Ok(true);
+    }
+    if !st.in_mutual && is_top_level_decl_start(trimmed) {
+        start_new_decl(st, line, trimmed, indent);
+        return Ok(true);
+    }
+    if is_block_comment_or_doc_start(trimmed) && can_start_prefix(st, indent) {
+        if st.in_mutual {
+            append_to_active_or_pending(st, line);
+        } else {
+            st.flush_active_decl();
+            st.pending_prefix.push(line.to_string());
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn can_start_prefix(st: &ModuleParseState, indent: usize) -> bool {
     indent == 0
         || st.active_decl.is_none()
@@ -1066,18 +1086,6 @@ fn can_start_prefix(st: &ModuleParseState, indent: usize) -> bool {
             .as_ref()
             .map(|d| indent <= d.indent)
             .unwrap_or(true)
-}
-
-fn handle_prefix_start(st: &mut ModuleParseState, line: &str, trimmed: &str) {
-    if st.in_mutual {
-        append_to_active_or_pending(st, line);
-        return;
-    }
-    st.flush_active_decl();
-    st.pending_prefix.push(line.to_string());
-    if trimmed.starts_with("@[") && strip_leading_attributes(trimmed).is_none() {
-        st.pending_attr_depth = update_attr_bracket_depth(trimmed, 0);
-    }
 }
 
 fn handle_pending_attr_continuation(
@@ -1092,25 +1100,46 @@ fn handle_pending_attr_continuation(
         return Ok(());
     }
     let tail = tail_opt.unwrap_or("").trim();
-    if tail.is_empty() {
+    handle_attr_tail(st, line, tail, indent)
+}
+
+fn handle_attr_tail(
+    st: &mut ModuleParseState,
+    line: &str,
+    tail: &str,
+    indent: usize,
+) -> Result<()> {
+    let (rest, open_depth) = peel_complete_attributes(tail);
+    if let Some(depth) = open_depth {
+        st.pending_prefix.push(line.to_string());
+        st.pending_attr_depth = depth;
+        return Ok(());
+    }
+    if rest.is_empty() || strip_comments_only(rest).trim().is_empty() {
         st.pending_prefix.push(line.to_string());
         return Ok(());
     }
-    if !st.in_mutual && is_decl_start_after_attrs(tail) {
-        start_new_decl(st, line, tail, indent);
-        return Ok(());
-    }
-    if tail.starts_with("@[") {
-        st.pending_prefix.push(line.to_string());
-        if strip_leading_attributes(tail).is_none() {
-            st.pending_attr_depth = update_attr_bracket_depth(tail, 0);
-        }
+    if !st.in_mutual && is_top_level_decl_start(rest) {
+        start_new_decl(st, line, rest, indent);
         return Ok(());
     }
     bail!(
-        "unexpected trailing content after multi-line attribute close in module `{}`: `{tail}`",
+        "unexpected trailing content after attribute in module `{}`: `{rest}`",
         st.module_name
     )
+}
+
+fn peel_complete_attributes(mut s: &str) -> (&str, Option<usize>) {
+    loop {
+        s = s.trim_start();
+        let Some(after_open) = s.strip_prefix("@[") else {
+            return (s, None);
+        };
+        let Some(end_idx) = find_matching_attr_close(after_open) else {
+            return ("", Some(update_attr_bracket_depth(s, 0)));
+        };
+        s = &after_open[end_idx + 1..];
+    }
 }
 
 fn split_closing_attr_line(line: &str, mut depth: usize) -> (usize, Option<&str>) {
@@ -1266,8 +1295,8 @@ fn parse_import_line(trimmed: &str) -> Option<String> {
     (!mod_name.is_empty()).then(|| mod_name.to_string())
 }
 
-fn is_doc_or_attr_start(trimmed: &str) -> bool {
-    trimmed.starts_with("/--") || trimmed.starts_with("/-") || trimmed.starts_with("@[")
+fn is_block_comment_or_doc_start(trimmed: &str) -> bool {
+    trimmed.starts_with("/--") || trimmed.starts_with("/-")
 }
 
 fn handle_col0_line_comment(st: &mut ModuleParseState, line: &str) {
@@ -1398,22 +1427,9 @@ fn handle_decl_or_body_line(st: &mut ModuleParseState, line: &str, trimmed: &str
     }
 }
 
-fn is_decl_start_after_attrs(trimmed: &str) -> bool {
-    let Some(after_attrs) = strip_leading_attributes(trimmed) else {
-        return false;
-    };
-    is_top_level_decl_start(after_attrs)
-}
-
-fn strip_leading_attributes(mut s: &str) -> Option<&str> {
-    loop {
-        s = s.trim_start();
-        let Some(after_open) = s.strip_prefix("@[") else {
-            return Some(s);
-        };
-        let end_idx = find_matching_attr_close(after_open)?;
-        s = &after_open[end_idx + 1..];
-    }
+fn strip_leading_attributes(s: &str) -> Option<&str> {
+    let (rest, open_depth) = peel_complete_attributes(s);
+    open_depth.is_none().then_some(rest)
 }
 
 fn find_matching_attr_close(s: &str) -> Option<usize> {
@@ -1692,26 +1708,25 @@ fn advance_multiline_attr_header<'a>(line: &'a str, attr_depth: &mut usize) -> O
     if *attr_depth > 0 {
         return None;
     }
-    let tail = tail_opt.unwrap_or("").trim();
-    if let Some(after) = strip_leading_attributes(tail) {
-        return (!after.is_empty()).then_some(after);
+    let (rest, open_depth) = peel_complete_attributes(tail_opt.unwrap_or(""));
+    if let Some(d) = open_depth {
+        *attr_depth = d;
+        return None;
     }
-    if tail.starts_with("@[") {
-        *attr_depth = update_attr_bracket_depth(tail, 0);
-    }
-    None
+    (!rest.is_empty()).then_some(rest)
 }
 
 fn start_attr_header_line<'a>(
-    line: &'a str,
+    _line: &'a str,
     trimmed: &'a str,
     attr_depth: &mut usize,
 ) -> Option<&'a str> {
-    if let Some(after) = strip_leading_attributes(trimmed) {
-        return (!after.is_empty()).then_some(after);
+    let (rest, open_depth) = peel_complete_attributes(trimmed);
+    if let Some(d) = open_depth {
+        *attr_depth = d;
+        return None;
     }
-    *attr_depth = update_attr_bracket_depth(line, 0);
-    None
+    (!rest.is_empty()).then_some(rest)
 }
 
 fn render_ordered_modules(
@@ -2838,6 +2853,73 @@ end demo
             "inline discriminant stripping must preserve declaration header: {cleaned_inline}"
         );
         assert!(!cleaned_inline.contains("@[discriminant"));
+
+        // 8. Indented multi-line attribute following a col0 decl body MUST NOT be swallowed into `g`:
+        //    duplicate FQN `pkg.f` caught AND unique `pkg.h` preserved!
+        let dir8 = tempfile::tempdir().unwrap();
+        let lr8 = dir8.path().join("proofs/lean");
+        fs::create_dir_all(lr8.join("Pkg/Extraction")).unwrap();
+        fs::write(
+            lr8.join("Pkg/Extraction/Funs.lean"),
+            "namespace pkg\ndef f := 1\ndef g := 3\n  @[inline\n  ] def f := 2\nend pkg\n",
+        )
+        .unwrap();
+        let err_ind_ml_dup =
+            assemble_extraction_from_lean_root(&lr8, "pkg", RuntimeProfile::AeneasCore, false, &[])
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err_ind_ml_dup.contains("ambiguous duplicate Lean declaration `pkg.f`"),
+            "expected indented multi-line attr duplicate FQN rejection, got: {err_ind_ml_dup}"
+        );
+
+        fs::write(
+            lr8.join("Pkg/Extraction/Funs.lean"),
+            "namespace pkg\ndef g := 3\n  @[inline\n  ] def h := 2\nend pkg\n",
+        )
+        .unwrap();
+        let (asm8, diags8) =
+            assemble_extraction_from_lean_root(&lr8, "pkg", RuntimeProfile::AeneasCore, false, &[])
+                .unwrap();
+        assert!(diags8.is_empty());
+        let fqns8: Vec<&str> = asm8
+            .declarations
+            .iter()
+            .map(|d| d.lean_fqn.as_str())
+            .collect();
+        assert!(fqns8.contains(&"pkg.g"), "got {fqns8:?}");
+        assert!(fqns8.contains(&"pkg.h"), "got {fqns8:?}");
+
+        // 9. Illegal trailing token after chained attributes on multi-line attr close (`] @[reducible] junk`)
+        //    MUST fail closed at `assemble` instead of swallowing `def h := 2` unnamed!
+        let dir9 = tempfile::tempdir().unwrap();
+        let lr9 = dir9.path().join("proofs/lean");
+        fs::create_dir_all(lr9.join("Pkg/Extraction")).unwrap();
+        fs::write(
+            lr9.join("Pkg/Extraction/Funs.lean"),
+            "namespace pkg\n@[inline\n] @[reducible] junk\ndef h := 2\nend pkg\n",
+        )
+        .unwrap();
+        let err_junk =
+            assemble_extraction_from_lean_root(&lr9, "pkg", RuntimeProfile::AeneasCore, false, &[])
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err_junk.contains("unexpected trailing content after attribute"),
+            "expected illegal trailing attr junk rejection, got: {err_junk}"
+        );
+
+        // Chained valid attributes on multi-line close (`] @[reducible] def h := 2`) still work cleanly
+        fs::write(
+            lr9.join("Pkg/Extraction/Funs.lean"),
+            "namespace pkg\n@[inline\n] @[reducible] def h := 2\nend pkg\n",
+        )
+        .unwrap();
+        let (asm9, diags9) =
+            assemble_extraction_from_lean_root(&lr9, "pkg", RuntimeProfile::AeneasCore, false, &[])
+                .unwrap();
+        assert!(diags9.is_empty());
+        assert!(asm9.declarations.iter().any(|d| d.lean_fqn == "pkg.h"));
     }
 
     #[test]
