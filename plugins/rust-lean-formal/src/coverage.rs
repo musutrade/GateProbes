@@ -2950,6 +2950,7 @@ struct ClampLlbcCtx<'a> {
     trait_decls_meta: BTreeMap<usize, LlbcTraitDeclMeta>,
     trait_impls_meta: BTreeMap<usize, LlbcTraitImplMeta>,
     fun_decls: &'a [Value],
+    global_decls: &'a [Value],
     trait_decls: &'a [Value],
     trait_impls: &'a [Value],
 }
@@ -2982,24 +2983,21 @@ pub fn verify_llbc_native_clamp_json(
     let ctx = build_clamp_llbc_ctx(translated, llbc_path)?;
     let mut verified_calls = Vec::new();
     let mut rejected_calls = Vec::new();
+    let mut visited_funs = BTreeSet::new();
 
-    for decl in ctx.fun_decls {
+    for (idx, decl) in ctx.fun_decls.iter().enumerate() {
         if !is_local_fun_decl(decl) {
             continue;
         }
-        let caller = format_llbc_fun_display_name(decl);
-        if let Some(body) = decl.get("body") {
-            let fallback_span = decl.get("item_meta").and_then(|m| m.get("span"));
-            walk_body_for_clamp_calls(
-                body,
-                &caller,
-                fallback_span,
-                &ctx,
-                &mut verified_calls,
-                &mut rejected_calls,
-            );
-        }
+        visited_funs.insert(idx);
+        audit_fun_decl_body(decl, &ctx, &mut verified_calls, &mut rejected_calls);
     }
+    audit_local_global_decls(
+        &ctx,
+        &mut visited_funs,
+        &mut verified_calls,
+        &mut rejected_calls,
+    );
 
     let mut scalars: BTreeSet<String> = verified_calls
         .iter()
@@ -3017,6 +3015,69 @@ pub fn verify_llbc_native_clamp_json(
         verified_calls,
         rejected_calls,
     })
+}
+
+fn audit_fun_decl_body(
+    decl: &Value,
+    ctx: &ClampLlbcCtx<'_>,
+    verified: &mut Vec<NativeClampCallSite>,
+    rejected: &mut Vec<String>,
+) {
+    let caller = format_llbc_fun_display_name(decl);
+    if let Some(body) = decl.get("body") {
+        let fallback_span = decl.get("item_meta").and_then(|m| m.get("span"));
+        walk_body_for_clamp_calls(body, &caller, fallback_span, ctx, verified, rejected);
+    }
+}
+
+fn audit_local_global_decls(
+    ctx: &ClampLlbcCtx<'_>,
+    visited_funs: &mut BTreeSet<usize>,
+    verified: &mut Vec<NativeClampCallSite>,
+    rejected: &mut Vec<String>,
+) {
+    for gd in ctx.global_decls {
+        if !is_local_fun_decl(gd) {
+            continue;
+        }
+        let gname = format_llbc_fun_display_name(gd);
+        let fallback_span = gd.get("item_meta").and_then(|m| m.get("span"));
+        if let Some(val) = gd.get("value") {
+            walk_body_for_clamp_calls(val, &gname, fallback_span, ctx, verified, rejected);
+        }
+        if let Some(body) = gd.get("body") {
+            walk_body_for_clamp_calls(body, &gname, fallback_span, ctx, verified, rejected);
+        }
+        audit_global_init_fun(gd, &gname, ctx, visited_funs, verified, rejected);
+    }
+}
+
+fn audit_global_init_fun(
+    gd: &Value,
+    gname: &str,
+    ctx: &ClampLlbcCtx<'_>,
+    visited_funs: &mut BTreeSet<usize>,
+    verified: &mut Vec<NativeClampCallSite>,
+    rejected: &mut Vec<String>,
+) {
+    let Some(init_val) = gd.get("init").filter(|v| !v.is_null()) else {
+        return;
+    };
+    let Some(fid) = init_val.as_u64().map(|v| v as usize) else {
+        rejected.push(format!(
+            "local global `{gname}` has malformed non-integer `init` field"
+        ));
+        return;
+    };
+    let Some(fdecl) = ctx.fun_decls.get(fid).filter(|d| !d.is_null()) else {
+        rejected.push(format!(
+            "local global `{gname}` references unresolved init fun_decl[{fid}]"
+        ));
+        return;
+    };
+    if visited_funs.insert(fid) {
+        audit_fun_decl_body(fdecl, ctx, verified, rejected);
+    }
 }
 
 fn build_clamp_llbc_ctx<'a>(translated: &'a Value, llbc_path: &Path) -> Result<ClampLlbcCtx<'a>> {
@@ -3044,6 +3105,11 @@ fn build_clamp_llbc_ctx<'a>(translated: &'a Value, llbc_path: &Path) -> Result<C
         &trait_decls_meta,
         &fun_method_names,
     );
+    let global_decls = translated
+        .get("global_decls")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let trait_decls = translated
         .get("trait_decls")
         .and_then(Value::as_array)
@@ -3062,6 +3128,7 @@ fn build_clamp_llbc_ctx<'a>(translated: &'a Value, llbc_path: &Path) -> Result<C
         trait_decls_meta,
         trait_impls_meta,
         fun_decls,
+        global_decls,
         trait_decls,
         trait_impls,
     })
@@ -3143,6 +3210,9 @@ fn walk_body_for_clamp_calls(
             if let Some(regular) = map.get("Regular") {
                 audit_non_call_clamp_ref(regular, caller, ctx, rejected);
             }
+            if let Some(fn_def) = map.get("FnDef") {
+                audit_fn_def_clamp_ref(fn_def, caller, ctx, rejected);
+            }
             for child in map.values() {
                 walk_body_for_clamp_calls(child, caller, active_span, ctx, verified, rejected);
             }
@@ -3164,6 +3234,12 @@ fn recurse_call_children_without_func(
     verified: &mut Vec<NativeClampCallSite>,
     rejected: &mut Vec<String>,
 ) {
+    if let Some(arr) = call_wrap.as_array() {
+        if let Some(args) = arr.get(1) {
+            walk_body_for_clamp_calls(args, caller, active_span, ctx, verified, rejected);
+        }
+        return;
+    }
     if let Some(args) = call_wrap.get("call").and_then(|c| c.get("args")) {
         walk_body_for_clamp_calls(args, caller, active_span, ctx, verified, rejected);
     }
@@ -3183,30 +3259,73 @@ fn audit_llbc_call_node(
     verified: &mut Vec<NativeClampCallSite>,
     rejected: &mut Vec<String>,
 ) {
+    if let Some(arr) = call_wrap.as_array() {
+        audit_const_expr_call_node(arr, caller, ctx, rejected);
+        return;
+    }
     let Some(call_obj) = call_wrap.get("call") else {
+        rejected.push(format!(
+            "caller `{caller}` contains malformed `Call` node missing `call`"
+        ));
         return;
     };
     let Some(func) = call_obj.get("func") else {
+        rejected.push(format!(
+            "caller `{caller}` contains malformed `Call` node missing `func`"
+        ));
         return;
     };
+    if func.get("Dynamic").is_some() {
+        rejected.push(format!(
+            "caller `{caller}` performs dynamic/function-pointer call (forbidden under native_clamp_adapter)"
+        ));
+        return;
+    }
     let Some(regular) = func.get("Regular") else {
+        rejected.push(format!(
+            "caller `{caller}` invokes unsupported non-`Regular` call form `{func}` (failing closed under native_clamp_adapter)"
+        ));
         return;
     };
+    audit_regular_call_kind(
+        call_wrap, call_obj, regular, caller, span, ctx, verified, rejected,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_regular_call_kind(
+    call_wrap: &Value,
+    call_obj: &Value,
+    regular: &Value,
+    caller: &str,
+    span: Option<&Value>,
+    ctx: &ClampLlbcCtx<'_>,
+    verified: &mut Vec<NativeClampCallSite>,
+    rejected: &mut Vec<String>,
+) {
     let Some(kind) = regular.get("kind") else {
+        rejected.push(format!(
+            "caller `{caller}` `Regular` call is missing `kind`"
+        ));
         return;
     };
-    if let Some(tid) = kind.get("Fun").and_then(Value::as_u64) {
-        audit_regular_fun_clamp_call(
-            call_wrap,
-            call_obj,
-            regular,
-            tid as usize,
-            caller,
-            span,
-            ctx,
-            verified,
-            rejected,
-        );
+    if let Some(fun_val) = kind.get("Fun") {
+        match fun_val.as_u64() {
+            Some(tid) => audit_regular_fun_clamp_call(
+                call_wrap,
+                call_obj,
+                regular,
+                tid as usize,
+                caller,
+                span,
+                ctx,
+                verified,
+                rejected,
+            ),
+            None => rejected.push(format!(
+                "caller `{caller}` `Regular.kind.Fun` has non-integer target `{fun_val}`"
+            )),
+        }
         return;
     }
     if let Some(tr) = kind.get("Trait").and_then(Value::as_array) {
@@ -3215,7 +3334,29 @@ fn audit_llbc_call_node(
     }
     if let Some(tm) = kind.get("TraitMethod").and_then(Value::as_array) {
         audit_trait_dispatch_clamp_call(tm, caller, ctx, rejected);
+        return;
     }
+    if kind.get("Builtin").is_none() {
+        rejected.push(format!(
+            "caller `{caller}` invokes unsupported `Regular.kind` `{kind}` (failing closed under native_clamp_adapter)"
+        ));
+    }
+}
+
+fn audit_const_expr_call_node(
+    arr: &[Value],
+    caller: &str,
+    ctx: &ClampLlbcCtx<'_>,
+    rejected: &mut Vec<String>,
+) {
+    let Some(callee) = arr.first() else {
+        rejected.push(format!("caller `{caller}` has empty constant `Call` node"));
+        return;
+    };
+    let Some(kind) = callee.get("kind") else {
+        return;
+    };
+    audit_non_call_kind(kind, caller, "constant expression call", ctx, rejected);
 }
 
 fn audit_non_call_clamp_ref(
@@ -3227,14 +3368,60 @@ fn audit_non_call_clamp_ref(
     let Some(kind) = regular.get("kind") else {
         return;
     };
-    if let Some(tid) = kind.get("Fun").and_then(Value::as_u64) {
-        if let Some(target) = ctx.fun_decls.get(tid as usize) {
-            if is_clamp_fun_decl(target, ctx) {
-                rejected.push(format!(
-                    "caller `{caller}` has indirect/non-call reference to `{}` (only direct static i64/u32 core::cmp::Ord::clamp calls are permitted)",
-                    format_llbc_fun_display_name(target)
-                ));
-            }
+    audit_non_call_kind(kind, caller, "indirect/non-call reference", ctx, rejected);
+}
+
+fn audit_fn_def_clamp_ref(
+    fn_def: &Value,
+    caller: &str,
+    ctx: &ClampLlbcCtx<'_>,
+    rejected: &mut Vec<String>,
+) {
+    if let Some(kind) = fn_def.get("kind") {
+        audit_non_call_kind(
+            kind,
+            caller,
+            "FnDef/function-pointer reference",
+            ctx,
+            rejected,
+        );
+    }
+    if let Some(kind) = fn_def.get("skip_binder").and_then(|s| s.get("kind")) {
+        audit_non_call_kind(
+            kind,
+            caller,
+            "FnDef/function-pointer reference",
+            ctx,
+            rejected,
+        );
+    }
+}
+
+fn audit_non_call_kind(
+    kind: &Value,
+    caller: &str,
+    label: &str,
+    ctx: &ClampLlbcCtx<'_>,
+    rejected: &mut Vec<String>,
+) {
+    if let Some(fun_val) = kind.get("Fun") {
+        let Some(tid) = fun_val.as_u64().map(|v| v as usize) else {
+            rejected.push(format!(
+                "caller `{caller}` {label} has non-integer `Fun` target `{fun_val}`"
+            ));
+            return;
+        };
+        let Some(target) = ctx.fun_decls.get(tid).filter(|d| !d.is_null()) else {
+            rejected.push(format!(
+                "caller `{caller}` {label} targets unresolved/null fun_decl[{tid}]"
+            ));
+            return;
+        };
+        if is_clamp_fun_decl(target, ctx) {
+            rejected.push(format!(
+                "caller `{caller}` has {label} to `{}` (only direct static i64/u32 core::cmp::Ord::clamp calls are permitted)",
+                format_llbc_fun_display_name(target)
+            ));
         }
         return;
     }
@@ -3257,10 +3444,13 @@ fn audit_regular_fun_clamp_call(
     verified: &mut Vec<NativeClampCallSite>,
     rejected: &mut Vec<String>,
 ) {
-    let Some(target) = ctx.fun_decls.get(tid) else {
+    let Some(target) = ctx.fun_decls.get(tid).filter(|d| !d.is_null()) else {
+        rejected.push(format!(
+            "caller `{caller}` invokes unresolved/null fun_decl[{tid}] (failing closed under native_clamp_adapter)"
+        ));
         return;
     };
-    if target.is_null() || !is_clamp_fun_decl(target, ctx) {
+    if !is_clamp_fun_decl(target, ctx) {
         return;
     }
     match verify_static_builtin_ord_clamp_call(
@@ -3332,11 +3522,14 @@ fn verify_static_builtin_ord_clamp_call(
             "caller `{caller}` invokes local/shadowed clamp `{target_name}` (only built-in i64/u32 core::cmp::Ord::clamp is permitted)"
         ));
     }
-    if !is_empty_generics(target.get("generics")) || !is_empty_generics(regular.get("generics")) {
-        return Err(format!(
-            "caller `{caller}` invokes generic clamp `{target_name}` (non-empty generics forbidden)"
-        ));
-    }
+    require_empty_generic_params(
+        target.get("generics"),
+        &format!("caller `{caller}` clamp `{target_name}` target.generics"),
+    )?;
+    require_empty_generic_args(
+        regular.get("generics"),
+        &format!("caller `{caller}` clamp `{target_name}` Regular.generics"),
+    )?;
     let scalar = verify_clamp_fun_signature(target, caller, &target_name, ctx)?;
     let (impl_id, trait_id, item_id) =
         verify_clamp_fun_src(target, &scalar, caller, &target_name, ctx)?;
@@ -3367,13 +3560,16 @@ fn verify_clamp_fun_signature(
     let sig = target
         .get("signature")
         .ok_or_else(|| format!("caller `{caller}` clamp `{target_name}` missing LLBC signature"))?;
-    if sig.get("is_unsafe").and_then(Value::as_bool) == Some(true)
-        || sig.get("is_variadic").and_then(Value::as_bool) == Some(true)
-    {
-        return Err(format!(
-            "caller `{caller}` clamp `{target_name}` has unsafe or variadic signature"
-        ));
-    }
+    require_bool_false(
+        sig,
+        "is_unsafe",
+        &format!("caller `{caller}` clamp `{target_name}` signature"),
+    )?;
+    require_bool_false(
+        sig,
+        "is_variadic",
+        &format!("caller `{caller}` clamp `{target_name}` signature"),
+    )?;
     let inputs = sig.get("inputs").and_then(Value::as_array).ok_or_else(|| {
         format!("caller `{caller}` clamp `{target_name}` missing signature inputs")
     })?;
@@ -3439,11 +3635,10 @@ fn verify_clamp_fun_src(
     let impl_ref = ti.get("impl_ref").ok_or_else(|| {
         format!("caller `{caller}` clamp `{target_name}` missing `src.TraitImpl.impl_ref`")
     })?;
-    if !is_empty_generics(impl_ref.get("generics")) {
-        return Err(format!(
-            "caller `{caller}` clamp `{target_name}` has non-empty `impl_ref.generics`"
-        ));
-    }
+    require_empty_generic_args(
+        impl_ref.get("generics"),
+        &format!("caller `{caller}` clamp `{target_name}` src.TraitImpl.impl_ref.generics"),
+    )?;
     let impl_id =
         impl_ref.get("id").and_then(Value::as_u64).ok_or_else(|| {
             format!("caller `{caller}` clamp `{target_name}` missing `impl_ref.id`")
@@ -3455,11 +3650,12 @@ fn verify_clamp_fun_src(
         trait_ref.get("id").and_then(Value::as_u64).ok_or_else(|| {
             format!("caller `{caller}` clamp `{target_name}` missing `trait_ref.id`")
         })? as usize;
-    if !is_single_scalar_generics(trait_ref.get("generics"), scalar, ctx) {
-        return Err(format!(
-            "caller `{caller}` clamp `{target_name}` `trait_ref` does not match static `{scalar}`"
-        ));
-    }
+    require_single_scalar_generic_args(
+        trait_ref.get("generics"),
+        scalar,
+        &format!("caller `{caller}` clamp `{target_name}` src.TraitImpl.trait_ref.generics"),
+        ctx,
+    )?;
     let item_id = ti
         .get("item_id")
         .and_then(Value::as_u64)
@@ -3609,24 +3805,34 @@ fn verify_clamp_trait_impl(
             ti_idents.join("::")
         ));
     }
-    if ti_raw.get("is_negative").and_then(Value::as_bool) == Some(true)
-        || ti_raw.get("is_unsafe").and_then(Value::as_bool) == Some(true)
-        || !is_empty_generics(ti_raw.get("generics"))
-    {
-        return Err(format!(
-            "caller `{caller}` trait_impl[{impl_id}] is negative, unsafe, or generic"
-        ));
-    }
+    require_bool_false(
+        ti_raw,
+        "is_negative",
+        &format!("caller `{caller}` trait_impl[{impl_id}]"),
+    )?;
+    require_bool_false(
+        ti_raw,
+        "is_unsafe",
+        &format!("caller `{caller}` trait_impl[{impl_id}]"),
+    )?;
+    require_empty_generic_params(
+        ti_raw.get("generics"),
+        &format!("caller `{caller}` trait_impl[{impl_id}].generics"),
+    )?;
     let impl_trait = ti_raw
         .get("impl_trait")
         .ok_or_else(|| format!("caller `{caller}` trait_impl[{impl_id}] missing `impl_trait`"))?;
-    if impl_trait.get("id").and_then(Value::as_u64) != Some(trait_id as u64)
-        || !is_single_scalar_generics(impl_trait.get("generics"), scalar, ctx)
-    {
+    if impl_trait.get("id").and_then(Value::as_u64) != Some(trait_id as u64) {
         return Err(format!(
-            "caller `{caller}` trait_impl[{impl_id}] does not implement `core::cmp::Ord` for `{scalar}`"
+            "caller `{caller}` trait_impl[{impl_id}] `impl_trait.id` does not match `core::cmp::Ord` ({trait_id})"
         ));
     }
+    require_single_scalar_generic_args(
+        impl_trait.get("generics"),
+        scalar,
+        &format!("caller `{caller}` trait_impl[{impl_id}].impl_trait.generics"),
+        ctx,
+    )?;
     let ti_meta = ctx.trait_impls_meta.get(&impl_id).ok_or_else(|| {
         format!("caller `{caller}` missing parsed metadata for trait_impl[{impl_id}]")
     })?;
@@ -3686,25 +3892,80 @@ fn audit_trait_dispatch_clamp_call(
     let tr_ref = arr
         .first()
         .map(|v| resolve_dedup_value(v, &ctx.trait_ref_dedup));
-    let td_id = tr_ref
+    audit_trait_method_explicit_fun_id(arr, tr_ref, caller, ctx, rejected);
+
+    let Some(td_id) = tr_ref
         .and_then(|r| r.get("trait_decl_ref"))
         .and_then(|d| d.get("id"))
         .and_then(Value::as_u64)
-        .map(|v| v as usize);
-    let td_meta = td_id.and_then(|id| ctx.trait_decls_meta.get(&id));
-    let method_name = resolve_selector_method_name(arr.get(1), td_meta);
-    let is_std_ord = td_meta.map(|m| m.full_path.as_str()) == Some("core::cmp::Ord");
-    if method_name.as_deref() == Some("clamp") {
-        let trait_label = td_meta
-            .map(|m| m.full_path.as_str())
-            .unwrap_or("<unknown_trait>");
+        .map(|v| v as usize)
+    else {
         rejected.push(format!(
-            "caller `{caller}` invokes generic/dynamic or ambiguous trait dispatch `{trait_label}::clamp` (only static built-in i64/u32 core::cmp::Ord::clamp is permitted)"
+            "caller `{caller}` invokes trait/TraitMethod dispatch missing `trait_decl_ref.id` (failing closed under native_clamp_adapter)"
         ));
-    } else if is_std_ord && method_name.is_none() {
+        return;
+    };
+    let Some(td_meta) = ctx.trait_decls_meta.get(&td_id) else {
         rejected.push(format!(
-            "caller `{caller}` invokes unresolvable method dispatch on `core::cmp::Ord` (failing closed under native_clamp_adapter)"
+            "caller `{caller}` invokes trait/TraitMethod dispatch targeting unresolved trait_decl[{td_id}]"
         ));
+        return;
+    };
+    match resolve_selector_method_name(arr.get(1), Some(td_meta)) {
+        Some(ref name) if name == "clamp" => {
+            rejected.push(format!(
+                "caller `{caller}` invokes generic/dynamic or ambiguous trait dispatch `{}::clamp` (only static built-in i64/u32 core::cmp::Ord::clamp is permitted)",
+                td_meta.full_path
+            ));
+        }
+        None => {
+            rejected.push(format!(
+                "caller `{caller}` invokes unresolvable method selector on trait `{}` (failing closed under native_clamp_adapter)",
+                td_meta.full_path
+            ));
+        }
+        Some(_) => {}
+    }
+}
+
+fn audit_trait_method_explicit_fun_id(
+    arr: &[Value],
+    tr_ref: Option<&Value>,
+    caller: &str,
+    ctx: &ClampLlbcCtx<'_>,
+    rejected: &mut Vec<String>,
+) {
+    let Some(explicit_val) = arr.get(2) else {
+        return;
+    };
+    let Some(explicit_fid) = explicit_val.as_u64().map(|v| v as usize) else {
+        rejected.push(format!(
+            "caller `{caller}` `TraitMethod` has malformed non-integer explicit fun_id `{explicit_val}`"
+        ));
+        return;
+    };
+    let Some(target) = ctx.fun_decls.get(explicit_fid).filter(|d| !d.is_null()) else {
+        rejected.push(format!(
+            "caller `{caller}` `TraitMethod` explicit fun_id[{explicit_fid}] is unresolved/null"
+        ));
+        return;
+    };
+    if is_clamp_fun_decl(target, ctx) {
+        rejected.push(format!(
+            "caller `{caller}` `TraitMethod` explicit fun_id[{explicit_fid}] targets clamp `{}` (only direct static i64/u32 core::cmp::Ord::clamp calls are permitted)",
+            format_llbc_fun_display_name(target)
+        ));
+    }
+    let selector_fid = tr_ref
+        .and_then(|r| extract_trait_impl_id_from_ref(Some(r)))
+        .and_then(|ti_id| ctx.trait_impls_meta.get(&ti_id))
+        .and_then(|meta| lookup_impl_method_exact(meta, arr.get(1)));
+    if let Some(sel_fid) = selector_fid {
+        if sel_fid != explicit_fid {
+            rejected.push(format!(
+                "caller `{caller}` has contradictory `TraitMethod` identities: explicit fun_id[{explicit_fid}] disagrees with selector fun_id[{sel_fid}]"
+            ));
+        }
     }
 }
 
@@ -3736,52 +3997,111 @@ fn operand_resolved_type(op: &Value, ctx: &ClampLlbcCtx<'_>) -> Option<String> {
     format_llbc_type_value(ty_val, &ctx.ty_dedup, &ctx.type_decls, 0)
 }
 
-fn is_empty_generics(generics: Option<&Value>) -> bool {
-    let Some(g) = generics else {
-        return true;
-    };
-    for key in [
-        "regions",
-        "types",
-        "const_generics",
-        "trait_refs",
-        "trait_clauses",
-        "trait_type_constraints",
-    ] {
-        if g.get(key)
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-        {
-            return false;
-        }
+fn require_bool_false(obj: &Value, key: &str, label: &str) -> std::result::Result<(), String> {
+    match obj.get(key).and_then(Value::as_bool) {
+        Some(false) => Ok(()),
+        Some(true) => Err(format!("{label} has forbidden `{key} = true`")),
+        None => Err(format!(
+            "{label} is missing boolean field `{key}` (failing closed)"
+        )),
     }
-    true
 }
 
-fn is_single_scalar_generics(
+fn require_empty_array_keys(
     generics: Option<&Value>,
-    expected_scalar: &str,
-    ctx: &ClampLlbcCtx<'_>,
-) -> bool {
-    let Some(g) = generics else {
-        return false;
-    };
-    for key in ["regions", "const_generics", "trait_refs"] {
-        if g.get(key)
+    required_keys: &[&str],
+    optional_keys: &[&str],
+    label: &str,
+) -> std::result::Result<(), String> {
+    let g = generics
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{label} is missing or not a JSON object (failing closed)"))?;
+    for key in required_keys {
+        let arr = g
+            .get(*key)
             .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-        {
-            return false;
+            .ok_or_else(|| format!("{label} is missing required array field `{key}`"))?;
+        if !arr.is_empty() {
+            return Err(format!(
+                "{label} has non-empty `{key}` (non-empty generics forbidden)"
+            ));
         }
     }
-    let Some(types) = g.get("types").and_then(Value::as_array) else {
-        return false;
-    };
-    if types.len() != 1 {
-        return false;
+    for key in optional_keys {
+        if let Some(val) = g.get(*key) {
+            let arr = val
+                .as_array()
+                .ok_or_else(|| format!("{label} field `{key}` is not an array"))?;
+            if !arr.is_empty() {
+                return Err(format!(
+                    "{label} has non-empty `{key}` (non-empty generics forbidden)"
+                ));
+            }
+        }
     }
-    format_llbc_type_value(&types[0], &ctx.ty_dedup, &ctx.type_decls, 0).as_deref()
-        == Some(expected_scalar)
+    Ok(())
+}
+
+fn require_empty_generic_args(
+    generics: Option<&Value>,
+    label: &str,
+) -> std::result::Result<(), String> {
+    require_empty_array_keys(
+        generics,
+        &["regions", "types", "const_generics", "trait_refs"],
+        &[],
+        label,
+    )
+}
+
+fn require_empty_generic_params(
+    generics: Option<&Value>,
+    label: &str,
+) -> std::result::Result<(), String> {
+    require_empty_array_keys(
+        generics,
+        &[
+            "regions",
+            "types",
+            "const_generics",
+            "trait_clauses",
+            "trait_type_constraints",
+        ],
+        &["outlives"],
+        label,
+    )
+}
+
+fn require_single_scalar_generic_args(
+    generics: Option<&Value>,
+    expected_scalar: &str,
+    label: &str,
+    ctx: &ClampLlbcCtx<'_>,
+) -> std::result::Result<(), String> {
+    require_empty_array_keys(
+        generics,
+        &["regions", "const_generics", "trait_refs"],
+        &[],
+        label,
+    )?;
+    let types = generics
+        .and_then(|g| g.get("types"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{label} is missing required array field `types`"))?;
+    if types.len() != 1 {
+        return Err(format!(
+            "{label} has {} type argument(s) (expected 1 for `{expected_scalar}`)",
+            types.len()
+        ));
+    }
+    let resolved = format_llbc_type_value(&types[0], &ctx.ty_dedup, &ctx.type_decls, 0);
+    if resolved.as_deref() != Some(expected_scalar) {
+        return Err(format!(
+            "{label} type argument `{}` does not match `{expected_scalar}`",
+            resolved.as_deref().unwrap_or("<unknown>")
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5733,6 +6053,14 @@ theorems = ["b_ok"]
             "const_generics": [],
             "trait_refs": []
         });
+        let empty_params = serde_json::json!({
+            "regions": [],
+            "types": [],
+            "const_generics": [],
+            "trait_clauses": [],
+            "outlives": [],
+            "trait_type_constraints": []
+        });
         let target_is_local = extra_case == "local_shadow";
         let trait_name = if extra_case == "local_shadow" {
             serde_json::json!([{"Ident": ["demo", 0]}, {"Ident": ["Ord", 0]}])
@@ -5868,7 +6196,7 @@ theorems = ["b_ok"]
                     },
                     "is_negative": false,
                     "is_unsafe": false,
-                    "generics": empty_gen.clone(),
+                    "generics": empty_params.clone(),
                     "impl_trait": {
                         "id": 0,
                         "generics": { "regions": [], "types": [scalar_json.clone()], "const_generics": [], "trait_refs": [] }
@@ -5889,7 +6217,7 @@ theorems = ["b_ok"]
                     },
                     {
                         "item_meta": { "name": target_name, "is_local": target_is_local },
-                        "generics": empty_gen,
+                        "generics": empty_params,
                         "signature": {
                             "is_unsafe": false,
                             "is_variadic": false,
@@ -5971,12 +6299,151 @@ theorems = ["b_ok"]
         }
 
         let zero = verify_llbc_native_clamp_json(
-            &make_clamp_llbc_fixture(i64_ty, "zero_calls"),
+            &make_clamp_llbc_fixture(i64_ty.clone(), "zero_calls"),
             "demo",
             dummy_path,
         )
         .unwrap();
         assert!(!zero.llbc_verified);
         assert!(zero.verified_calls.is_empty());
+
+        // Strict field/type validation: missing or malformed generics / booleans MUST fail closed
+        let mut missing_reg_gen = make_clamp_llbc_fixture(i64_ty.clone(), "ok");
+        missing_reg_gen["translated"]["fun_decls"][0]["body"]["Structured"]["body"]["statements"]
+            [0]["kind"]["Call"]["call"]["func"]["Regular"]
+            .as_object_mut()
+            .unwrap()
+            .remove("generics");
+        let rep = verify_llbc_native_clamp_json(&missing_reg_gen, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "missing Regular.generics must fail closed"
+        );
+
+        let mut non_array_types = make_clamp_llbc_fixture(i64_ty.clone(), "ok");
+        non_array_types["translated"]["fun_decls"][0]["body"]["Structured"]["body"]["statements"]
+            [0]["kind"]["Call"]["call"]["func"]["Regular"]["generics"]["types"] =
+            serde_json::json!("not_an_array");
+        let rep = verify_llbc_native_clamp_json(&non_array_types, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "non-array generics.types must fail closed"
+        );
+
+        let mut missing_is_unsafe = make_clamp_llbc_fixture(i64_ty.clone(), "ok");
+        missing_is_unsafe["translated"]["fun_decls"][1]["signature"]
+            .as_object_mut()
+            .unwrap()
+            .remove("is_unsafe");
+        let rep = verify_llbc_native_clamp_json(&missing_is_unsafe, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "missing signature.is_unsafe must fail closed"
+        );
+
+        let mut bad_is_variadic = make_clamp_llbc_fixture(i64_ty.clone(), "ok");
+        bad_is_variadic["translated"]["fun_decls"][1]["signature"]["is_variadic"] =
+            serde_json::json!("false");
+        let rep = verify_llbc_native_clamp_json(&bad_is_variadic, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "non-bool signature.is_variadic must fail closed"
+        );
+
+        // Mixed 1 valid i64 clamp + 1 unresolved Fun(999) call -> MUST fail closed
+        let mut mixed_unresolved = make_clamp_llbc_fixture(i64_ty.clone(), "ok");
+        mixed_unresolved["translated"]["fun_decls"][0]["body"]["Structured"]["body"]["statements"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "kind": {
+                    "Call": {
+                        "call": {
+                            "func": { "Regular": { "kind": { "Fun": 999 }, "generics": { "regions": [], "types": [], "const_generics": [], "trait_refs": [] } } },
+                            "args": []
+                        },
+                        "dest": { "kind": { "Local": 0 }, "ty": i64_ty.clone() }
+                    }
+                }
+            }));
+        let rep = verify_llbc_native_clamp_json(&mixed_unresolved, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "valid call + unresolved Fun(999) must fail closed"
+        );
+        assert!(rep
+            .rejected_calls
+            .iter()
+            .any(|r| r.contains("unresolved/null fun_decl[999]")));
+
+        // Mixed 1 valid i64 clamp + 1 TraitMethod missing trait_decl_ref with tm[2]=1 (clamp) -> MUST fail closed
+        let mut mixed_tm = make_clamp_llbc_fixture(i64_ty.clone(), "ok");
+        mixed_tm["translated"]["fun_decls"][0]["body"]["Structured"]["body"]["statements"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "kind": {
+                    "Call": {
+                        "call": {
+                            "func": { "Regular": { "kind": { "TraitMethod": [{ "kind": { "TraitImpl": { "id": 0 } } }, 3, 1] }, "generics": { "regions": [], "types": [], "const_generics": [], "trait_refs": [] } } },
+                            "args": []
+                        },
+                        "dest": { "kind": { "Local": 0 }, "ty": i64_ty.clone() }
+                    }
+                }
+            }));
+        let rep = verify_llbc_native_clamp_json(&mixed_tm, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "valid call + TraitMethod missing trait_decl_ref targeting clamp must fail closed"
+        );
+        assert!(rep
+            .rejected_calls
+            .iter()
+            .any(|r| r.contains("explicit fun_id[1] targets clamp")));
+
+        // Mixed 1 valid i64 clamp + 1 contradictory TraitMethod (selector=3 -> fun 1, explicit tm[2]=0) -> MUST fail closed
+        let mut mixed_contra = make_clamp_llbc_fixture(i64_ty.clone(), "ok");
+        mixed_contra["translated"]["fun_decls"][0]["body"]["Structured"]["body"]["statements"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "kind": {
+                    "Call": {
+                        "call": {
+                            "func": { "Regular": { "kind": { "TraitMethod": [{ "kind": { "TraitImpl": { "id": 0 } }, "trait_decl_ref": { "id": 0 } }, 3, 0] }, "generics": { "regions": [], "types": [], "const_generics": [], "trait_refs": [] } } },
+                            "args": []
+                        },
+                        "dest": { "kind": { "Local": 0 }, "ty": i64_ty.clone() }
+                    }
+                }
+            }));
+        let rep = verify_llbc_native_clamp_json(&mixed_contra, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "contradictory TraitMethod must fail closed"
+        );
+        assert!(rep
+            .rejected_calls
+            .iter()
+            .any(|r| r.contains("contradictory `TraitMethod`")));
+
+        // Mixed 1 valid i64 clamp + 1 FnDef reference to clamp OR global_decl referencing clamp -> MUST fail closed
+        let mut mixed_fndef = make_clamp_llbc_fixture(i64_ty.clone(), "ok");
+        mixed_fndef["translated"]["global_decls"] = serde_json::json!([
+            {
+                "item_meta": { "name": [{"Ident": ["demo", 0]}, {"Ident": ["CLAMP_PTR", 0]}], "is_local": true },
+                "value": { "FnDef": { "kind": { "Fun": 1 }, "generics": { "regions": [], "types": [], "const_generics": [], "trait_refs": [] } } }
+            }
+        ]);
+        let rep = verify_llbc_native_clamp_json(&mixed_fndef, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "local global_decl holding FnDef to clamp must fail closed"
+        );
+        assert!(rep
+            .rejected_calls
+            .iter()
+            .any(|r| r.contains("FnDef/function-pointer")));
     }
 }

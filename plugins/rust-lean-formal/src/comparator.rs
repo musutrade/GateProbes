@@ -127,7 +127,8 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         .iter()
         .map(|h| h.content.as_str())
         .collect();
-    let mut static_diags = collect_user_compat_injection_diags(input);
+    let solution_lean = render_solution_module_for_profile(input.spec_texts, input.runtime_profile);
+    let mut static_diags = collect_user_compat_injection_diags(input, &solution_lean);
     let model_lean = assemble_model_lean_with_adapter(
         input.prelude_text,
         input.crate_ns,
@@ -143,7 +144,6 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         input.crate_ns,
         input.runtime_profile,
     );
-    let solution_lean = render_solution_module_for_profile(input.spec_texts, input.runtime_profile);
 
     static_diags.extend(detect_forbidden_lean_constructs(
         "Model.lean",
@@ -244,26 +244,28 @@ struct SandboxBuildOutput {
     challenge_output: String,
 }
 
-fn collect_user_compat_injection_diags(input: &ComparatorInput<'_>) -> Vec<StructuredDiagnostic> {
-    let mut diags = detect_user_compat_alias_injection(
-        "Prelude",
-        input.prelude_text,
-        DiagnosticStage::Assemble,
-    );
+fn collect_user_compat_injection_diags(
+    input: &ComparatorInput<'_>,
+    assembled_solution_lean: &str,
+) -> Vec<StructuredDiagnostic> {
+    let mut diags = Vec::new();
+    let mut combined_model_user = String::from(input.prelude_text);
     for h in &input.contract.helpers {
-        diags.extend(detect_user_compat_alias_injection(
-            &h.rel_path,
-            &h.content,
-            DiagnosticStage::Assemble,
-        ));
+        if !combined_model_user.is_empty() {
+            combined_model_user.push_str("\n\n");
+        }
+        combined_model_user.push_str(&h.content);
     }
-    for spec in input.spec_texts {
-        diags.extend(detect_user_compat_alias_injection(
-            "Solution.lean",
-            spec,
-            DiagnosticStage::Lean,
-        ));
-    }
+    diags.extend(detect_user_compat_alias_injection(
+        "Model.lean(prelude+helpers)",
+        &combined_model_user,
+        DiagnosticStage::Assemble,
+    ));
+    diags.extend(detect_user_compat_alias_injection(
+        "Solution.lean",
+        assembled_solution_lean,
+        DiagnosticStage::Lean,
+    ));
     diags
 }
 
@@ -1143,11 +1145,30 @@ mod tests {
             compat_adapter_lean: None,
             toolchain: &tc,
         };
-        let diags = collect_user_compat_injection_diags(&input);
+        let solution_lean = render_solution_module_for_profile(&specs, RuntimeProfile::AeneasCore);
+        let diags = collect_user_compat_injection_diags(&input, &solution_lean);
         assert_eq!(
             diags.len(),
             2,
             "expected both helper and solution injections caught: {diags:?}"
+        );
+
+        // Cross-file split namespace across spec1 + spec2 MUST be caught in assembled Solution.lean
+        let split_specs = vec![
+            "namespace CoreModels.core.cmp.Ord\n".to_string(),
+            "abbrev «clamp» := CoreModels.core.cmp.clamp\nend CoreModels.core.cmp.Ord\n"
+                .to_string(),
+        ];
+        let split_solution =
+            render_solution_module_for_profile(&split_specs, RuntimeProfile::AeneasCore);
+        let split_diags = detect_user_compat_alias_injection(
+            "Solution.lean",
+            &split_solution,
+            DiagnosticStage::Lean,
+        );
+        assert!(
+            !split_diags.is_empty(),
+            "cross-file split namespace + guillemet abbrev must be caught"
         );
     }
 }

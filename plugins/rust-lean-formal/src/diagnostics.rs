@@ -661,7 +661,7 @@ pub fn detect_forbidden_lean_constructs(
     diags
 }
 
-const COMPAT_ALIAS_DECL_KEYWORDS: &[&str] = &[
+const NAMED_DECL_KEYWORDS: &[&str] = &[
     "def",
     "abbrev",
     "theorem",
@@ -669,13 +669,38 @@ const COMPAT_ALIAS_DECL_KEYWORDS: &[&str] = &[
     "inductive",
     "structure",
     "class",
-    "instance",
     "axiom",
     "opaque",
+];
+
+const META_OR_INSTANCE_KEYWORDS: &[&str] = &[
+    "instance",
+    "attribute",
+    "export",
     "macro",
+    "macro_rules",
     "syntax",
     "elab",
+    "elab_rules",
     "notation",
+    "prefix",
+    "infix",
+    "infixl",
+    "infixr",
+    "postfix",
+];
+
+const NEUTRAL_CMD_PREFIXES: &[&str] = &[
+    "import ",
+    "open ",
+    "variable ",
+    "universe ",
+    "set_option ",
+    "#print ",
+    "#check ",
+    "#eval ",
+    "mutual",
+    "run_cmd",
 ];
 
 enum UserScopeEntry {
@@ -683,54 +708,190 @@ enum UserScopeEntry {
     Section(Option<String>),
 }
 
-/// Reject user-supplied Lean files (`prelude`, `helpers`, `specs`/`Solution.lean`) that attempt
-/// to inject or forge compatibility aliases (`CoreModels.core.cmp.Ord.clamp`, `core.cmp.Ord.clamp`,
-/// or `GateProbesCompat.*`) outside the plugin's audited built-in adapter path. Legitimate proof
-/// tactics that merely reference `core.cmp.Ord.clamp` (e.g. `simp [..., core.cmp.Ord.clamp]`) are
-/// permitted.
+#[derive(Clone, Copy)]
+enum ActiveUserCmd {
+    None,
+    PendingDeclName(&'static str, usize),
+    MetaOrInstance(&'static str),
+}
+
+/// Reject user-supplied Lean files (`prelude`, `helpers`, `specs`/`Solution.lean`, and their
+/// actual concatenated compilation scopes) that attempt to inject or forge compatibility aliases
+/// (`CoreModels.core.cmp.Ord.clamp`, `core.cmp.Ord.clamp`, or `GateProbesCompat.*`) outside the
+/// plugin's audited built-in adapter path. Normalizes Lean guillemet escapes (`«...»`) and tracks
+/// multi-line declarations/meta/instance commands while allowing legitimate proof references such
+/// as `simp [..., core.cmp.Ord.clamp]`.
 pub fn detect_user_compat_alias_injection(
     file_label: &str,
     source: &str,
     stage: DiagnosticStage,
 ) -> Vec<StructuredDiagnostic> {
     let stripped = strip_lean_comments_and_strings_preserving_lines(source);
-    let attr_stripped = strip_lean_attributes_preserving_lines(&stripped);
+    let unescaped = strip_lean_guillemets(&stripped);
+    let attr_stripped = strip_lean_attributes_preserving_lines(&unescaped);
     let mut scope_stack: Vec<UserScopeEntry> = Vec::new();
-    let mut pending_decl_kw: Option<(&'static str, usize)> = None;
+    let mut active_cmd = ActiveUserCmd::None;
     let mut diags = Vec::new();
 
     for (idx, decl_line) in attr_stripped.lines().enumerate() {
         let line_num = idx + 1;
-        for segment in decl_line.split(';') {
+        let line_indented = decl_line.starts_with(char::is_whitespace);
+        for (seg_idx, segment) in decl_line.split(';').enumerate() {
             let trimmed = segment.trim();
             if trimmed.is_empty() {
                 continue;
             }
+            if trimmed.contains("GateProbesCompat") {
+                diags.push(compat_injection_diag(
+                    file_label,
+                    line_num,
+                    stage,
+                    "GateProbesCompat",
+                ));
+                continue;
+            }
             if update_user_scope_stack(trimmed, &mut scope_stack) {
-                pending_decl_kw = None;
+                active_cmd = ActiveUserCmd::None;
                 continue;
             }
             let active_ns = active_namespace_segments(&scope_stack);
-            if let Some((kw, kw_line)) = pending_decl_kw {
-                if let Some(tok) = first_lean_decl_token(trimmed) {
-                    check_compat_alias_target(
-                        file_label, kw_line, stage, kw, &tok, &active_ns, &mut diags,
-                    );
-                    pending_decl_kw = None;
-                }
-            }
-            inspect_compat_alias_line(
+            let is_indented = line_indented && seg_idx == 0;
+            process_compat_alias_segment(
                 file_label,
                 line_num,
                 stage,
                 trimmed,
+                is_indented,
                 &active_ns,
-                &mut pending_decl_kw,
+                &mut active_cmd,
                 &mut diags,
             );
         }
     }
     diags
+}
+
+fn strip_lean_guillemets(src: &str) -> String {
+    src.chars().filter(|&c| c != '«' && c != '»').collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_compat_alias_segment(
+    file_label: &str,
+    line_num: usize,
+    stage: DiagnosticStage,
+    trimmed: &str,
+    is_indented: bool,
+    active_ns: &[String],
+    active_cmd: &mut ActiveUserCmd,
+    diags: &mut Vec<StructuredDiagnostic>,
+) {
+    let after_in = strip_leading_in_prefixes(trimmed);
+    let rest = strip_decl_modifiers_loop(after_in);
+
+    if let Some((kw, tail)) = match_keyword_prefix(rest, META_OR_INSTANCE_KEYWORDS) {
+        *active_cmd = ActiveUserCmd::MetaOrInstance(kw);
+        check_meta_command_segment(file_label, line_num, stage, kw, tail, active_ns, diags);
+        return;
+    }
+    if let Some((kw, tail)) = match_keyword_prefix(rest, NAMED_DECL_KEYWORDS) {
+        if tail.is_empty() {
+            *active_cmd = ActiveUserCmd::PendingDeclName(kw, line_num);
+        } else {
+            if let Some(tok) = first_lean_decl_token(tail) {
+                check_compat_alias_target(file_label, line_num, stage, kw, &tok, active_ns, diags);
+            }
+            *active_cmd = ActiveUserCmd::None;
+        }
+        return;
+    }
+    if !is_indented
+        && !rest.ends_with(" in")
+        && NEUTRAL_CMD_PREFIXES.iter().any(|p| rest.starts_with(p))
+    {
+        *active_cmd = ActiveUserCmd::None;
+        return;
+    }
+    handle_compat_continuation(
+        file_label, line_num, stage, trimmed, active_ns, active_cmd, diags,
+    );
+}
+
+fn handle_compat_continuation(
+    file_label: &str,
+    line_num: usize,
+    stage: DiagnosticStage,
+    trimmed: &str,
+    active_ns: &[String],
+    active_cmd: &mut ActiveUserCmd,
+    diags: &mut Vec<StructuredDiagnostic>,
+) {
+    match *active_cmd {
+        ActiveUserCmd::None => {}
+        ActiveUserCmd::PendingDeclName(kw, kw_line) => {
+            if let Some(tok) = first_lean_decl_token(trimmed) {
+                check_compat_alias_target(file_label, kw_line, stage, kw, &tok, active_ns, diags);
+                *active_cmd = ActiveUserCmd::None;
+            }
+        }
+        ActiveUserCmd::MetaOrInstance(kw) => {
+            check_meta_command_segment(file_label, line_num, stage, kw, trimmed, active_ns, diags);
+        }
+    }
+}
+
+fn match_keyword_prefix<'a>(
+    rest: &'a str,
+    keywords: &[&'static str],
+) -> Option<(&'static str, &'a str)> {
+    for &kw in keywords {
+        if rest == kw {
+            return Some((kw, ""));
+        }
+        if let Some(after) = rest.strip_prefix(kw) {
+            if after.starts_with(char::is_whitespace)
+                || after.starts_with('[')
+                || after.starts_with('(')
+                || after.starts_with('{')
+            {
+                return Some((kw, after.trim_start()));
+            }
+        }
+    }
+    None
+}
+
+fn check_meta_command_segment(
+    file_label: &str,
+    line_num: usize,
+    stage: DiagnosticStage,
+    kw: &str,
+    tail: &str,
+    active_ns: &[String],
+    diags: &mut Vec<StructuredDiagnostic>,
+) {
+    if tail.is_empty() {
+        return;
+    }
+    if line_mentions_forbidden_compat_symbol(tail)
+        || meta_tail_targets_ord_clamp_in_ns(tail, active_ns)
+    {
+        diags.push(compat_injection_diag(file_label, line_num, stage, kw));
+        return;
+    }
+    if kw == "instance" {
+        if let Some(tok) = first_lean_decl_token(tail) {
+            check_compat_alias_target(file_label, line_num, stage, kw, &tok, active_ns, diags);
+        }
+    }
+}
+
+fn meta_tail_targets_ord_clamp_in_ns(tail: &str, active_ns: &[String]) -> bool {
+    let ns_joined = active_ns.join(".");
+    let in_ord_ns = ns_joined == "CoreModels.core.cmp.Ord"
+        || ns_joined == "core.cmp.Ord"
+        || ns_joined.ends_with(".core.cmp.Ord");
+    in_ord_ns && contains_lean_word(tail, "clamp")
 }
 
 fn active_namespace_segments(scope_stack: &[UserScopeEntry]) -> Vec<String> {
@@ -794,49 +955,6 @@ fn pop_user_scope(trimmed: &str, scope_stack: &mut Vec<UserScopeEntry>) {
         }
     }
     scope_stack.pop();
-}
-
-fn inspect_compat_alias_line(
-    file_label: &str,
-    line_num: usize,
-    stage: DiagnosticStage,
-    trimmed: &str,
-    ns_stack: &[String],
-    pending_decl_kw: &mut Option<(&'static str, usize)>,
-    diags: &mut Vec<StructuredDiagnostic>,
-) {
-    let after_in = strip_leading_in_prefixes(trimmed);
-    let rest = strip_decl_modifiers_loop(after_in);
-    if (rest.starts_with("attribute ") || rest.starts_with("export "))
-        && line_mentions_forbidden_compat_symbol(rest)
-    {
-        diags.push(compat_injection_diag(
-            file_label,
-            line_num,
-            stage,
-            "attribute/export",
-        ));
-        return;
-    }
-    for &kw in COMPAT_ALIAS_DECL_KEYWORDS {
-        if rest == kw {
-            *pending_decl_kw = Some((kw, line_num));
-            return;
-        }
-        let Some(after) = rest.strip_prefix(&format!("{kw} ")) else {
-            continue;
-        };
-        if matches!(kw, "instance" | "macro" | "syntax" | "elab" | "notation")
-            && line_mentions_forbidden_compat_symbol(after)
-        {
-            diags.push(compat_injection_diag(file_label, line_num, stage, kw));
-            return;
-        }
-        if let Some(tok) = first_lean_decl_token(after) {
-            check_compat_alias_target(file_label, line_num, stage, kw, &tok, ns_stack, diags);
-        }
-        return;
-    }
 }
 
 fn strip_leading_in_prefixes(mut s: &str) -> &str {
@@ -1495,6 +1613,14 @@ theorem i64_exact (x lo hi : Std.I64) : clamp_method_i64.clamp_fn x lo hi = ok x
             "abbrev\n  CoreModels.core.cmp.Ord.clamp := CoreModels.core.cmp.clamp\n",
             "open CoreModels in abbrev core.cmp.Ord.clamp := CoreModels.core.cmp.clamp\n",
             "namespace CoreModels.core.cmp.Ord; def clamp := CoreModels.core.cmp.clamp\n",
+            "abbrev CoreModels.core.cmp.Ord.«clamp» := CoreModels.core.cmp.clamp\n",
+            "inductive «GateProbesCompat».NativeClamp.«ClampScope» : Prop where\n",
+            "instance myInst\n  : GateProbesCompat.NativeClamp.ClampScope CoreModels.core.I32.Insts.CoreCmpOrd := sorry\n",
+            "attribute [instance]\n  GateProbesCompat.NativeClamp.ClampScope.i64\n",
+            "attribute [reducible]\n  CoreModels.core.cmp.Ord.clamp\n",
+            "macro \"m\" : term =>\n  `(CoreModels.core.cmp.Ord.«clamp»)\n",
+            "notation \"c\" =>\n  core.cmp.Ord.clamp\n",
+            "elab \"e\" : command => do\n  open Lean in\n  let _ := `CoreModels.core.cmp.Ord.clamp\n",
         ];
         for attack in attacks {
             let diags =

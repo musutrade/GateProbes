@@ -861,22 +861,32 @@ fn collect_lightweight_compat_injection_diags(
     helper_texts: &[String],
     spec_texts: &[String],
 ) -> Vec<StructuredDiagnostic> {
-    let mut diags =
-        detect_user_compat_alias_injection("Prelude", prelude_text, DiagnosticStage::Assemble);
+    let mut combined = String::from(prelude_text);
     for helper in helper_texts {
-        diags.extend(detect_user_compat_alias_injection(
-            "Helper.lean",
-            helper,
-            DiagnosticStage::Assemble,
-        ));
+        if !combined.is_empty() {
+            combined.push_str("\n\n");
+        }
+        combined.push_str(helper);
+    }
+    let mut diags = detect_user_compat_alias_injection(
+        "Model.lean(prelude+helpers)",
+        &combined,
+        DiagnosticStage::Assemble,
+    );
+    if !diags.is_empty() {
+        return diags;
     }
     for spec in spec_texts {
-        diags.extend(detect_user_compat_alias_injection(
-            "Solution.lean",
-            spec,
-            DiagnosticStage::Lean,
-        ));
+        if !combined.is_empty() {
+            combined.push_str("\n\n");
+        }
+        combined.push_str(spec);
     }
+    diags.extend(detect_user_compat_alias_injection(
+        "Verify.lean(prelude+helpers+specs)",
+        &combined,
+        DiagnosticStage::Lean,
+    ));
     diags
 }
 

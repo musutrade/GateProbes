@@ -844,6 +844,27 @@ fn check_prelude_and_helpers(
             ));
         }
     }
+    let mut combined_helpers = cand
+        .prelude
+        .as_ref()
+        .map(|p| p.content.clone())
+        .unwrap_or_default();
+    for h in &cand.helpers {
+        if !combined_helpers.is_empty() {
+            combined_helpers.push_str("\n\n");
+        }
+        combined_helpers.push_str(&h.content);
+    }
+    for diag in detect_user_compat_alias_injection(
+        "prelude+helpers",
+        &combined_helpers,
+        DiagnosticStage::Baseline,
+    ) {
+        violations.push(format!(
+            "candidate prelude/helpers attempt compat alias injection: {}",
+            diag.message
+        ));
+    }
     for extra_helper in &cand.helpers[baseline.helpers.len()..] {
         for diag in detect_forbidden_lean_constructs(
             &extra_helper.rel_path,
@@ -852,16 +873,6 @@ fn check_prelude_and_helpers(
         ) {
             violations.push(format!(
                 "unreviewed candidate helper introduces forbidden construct: {}",
-                diag.message
-            ));
-        }
-        for diag in detect_user_compat_alias_injection(
-            &extra_helper.rel_path,
-            &extra_helper.content,
-            DiagnosticStage::Baseline,
-        ) {
-            violations.push(format!(
-                "unreviewed candidate helper attempts compat alias injection: {}",
                 diag.message
             ));
         }
