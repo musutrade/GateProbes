@@ -2742,4 +2742,41 @@ fn live_g4_controlled_cache_equivalence_invalidation_tamper_and_concurrency() {
     }
     assert!(!ws.join(".gp-cache").exists());
     assert!(!ws.join("new").exists());
+
+    // 7. minimal_prelude with explicit --runtime-bundle must reject parent/same/child overlap before mkdir
+    let bundles_dir = tmp.path().join("bundles");
+    let mock_rt = bundles_dir.join("frozen_rt");
+    fs::create_dir_all(&mock_rt).unwrap();
+    let mock_child = mock_rt.join("sub_cache");
+    for overlap_dir in [&bundles_dir, &mock_rt, &mock_child] {
+        let ov_out = Command::new(bin_path())
+            .current_dir(&ws)
+            .args([
+                "--tools-dir",
+                tools.to_str().unwrap(),
+                "--runtime-bundle",
+                mock_rt.to_str().unwrap(),
+                "--cache-dir",
+                overlap_dir.to_str().unwrap(),
+                "verify",
+                "--contract",
+                "proofs/formal-contract.toml",
+            ])
+            .output()
+            .expect("run minimal_prelude runtime bundle overlap negative");
+        assert_eq!(ov_out.status.code(), Some(1));
+        let ov_rep: Value = serde_json::from_slice(&ov_out.stdout).unwrap();
+        assert_eq!(ov_rep["passed"], false);
+        assert_eq!(ov_rep["summary"]["verified_theorems"], 0);
+        assert!(ov_rep["structured_diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["category"] == "cache_integrity_error"
+                && d["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("overlaps with")));
+    }
+    assert!(!mock_child.exists());
 }

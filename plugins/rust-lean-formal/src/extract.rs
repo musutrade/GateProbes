@@ -105,14 +105,10 @@ pub fn prepare_isolated_crate_for_config(
     cfg: &ResolvedVerifyConfig,
     toolchain: &ResolvedToolchain,
 ) -> std::result::Result<IsolatedWorkspace, WorkspacePrepError> {
-    let cargo = toolchain
-        .isolated_cargo
-        .as_deref()
-        .or(toolchain.cargo.as_deref())
-        .ok_or_else(|| {
-            let msg = "`cargo` executable not found".to_string();
-            WorkspacePrepError::resolution(None, msg.clone(), msg)
-        })?;
+    let cargo = toolchain.cargo.as_deref().ok_or_else(|| {
+        let msg = "`cargo` executable not found".to_string();
+        WorkspacePrepError::resolution(None, msg.clone(), msg)
+    })?;
     let opts = WorkspaceBuildOptions {
         package: cfg.package.as_deref(),
         features: &cfg.features,
@@ -138,9 +134,8 @@ pub fn run_hax_extraction_with_cache(
     cache_ctx: Option<ExtractCacheContext<'_>>,
 ) -> Result<HaxExtractOnly> {
     let cargo = toolchain
-        .isolated_cargo
+        .cargo
         .as_deref()
-        .or(toolchain.cargo.as_deref())
         .context("`cargo` executable not found")?;
 
     let crate_ns = isolated.crate_ident.clone();
@@ -6350,6 +6345,7 @@ build_helper = { path = "build_helper" }
                 native_clamp_adapter_enabled: false,
                 native_clamp_adapter_sha256: None,
                 retained_cargo_env: BTreeMap::new(),
+                isolated_temp_parent: "/tmp",
             }
             .compute_key()
             .unwrap()
@@ -7031,6 +7027,7 @@ build_helper = { path = "build_helper" }
                 native_clamp_adapter_enabled: false,
                 native_clamp_adapter_sha256: None,
                 retained_cargo_env: canonical_retained_cargo_env(env_map),
+                isolated_temp_parent: "/tmp",
             }
             .compute_key()
             .unwrap()
@@ -7114,5 +7111,167 @@ build_helper = { path = "build_helper" }
         assert!(
             validate_cache_root_with_forbidden(dir.path(), Some(&frozen_rt), &forbidden).is_err()
         );
+    }
+
+    #[test]
+    fn g4_rework3_toolchain_conflict_detection_consistent_vs_conflicting() {
+        use crate::cli::ToolchainArgs;
+        use crate::toolchain::evaluate_cargo_rustc_conflicts_for_test;
+
+        let dir = tempfile::tempdir().unwrap();
+        let rustup_home = dir.path().join("rustup");
+        let stable_bin = rustup_home.join("toolchains/stable-x86_64-unknown-linux-gnu/bin");
+        let v100_bin = rustup_home.join("toolchains/1.100.0-x86_64-unknown-linux-gnu/bin");
+        fs::create_dir_all(&stable_bin).unwrap();
+        fs::create_dir_all(&v100_bin).unwrap();
+        for d in [&stable_bin, &v100_bin] {
+            for tool in ["cargo", "rustc"] {
+                let p = d.join(tool);
+                fs::write(&p, "#!/bin/sh\necho fake\n").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            }
+        }
+
+        let explicit_stable = ToolchainArgs {
+            cargo: Some(stable_bin.join("cargo")),
+            rustc: Some(stable_bin.join("rustc")),
+            ..ToolchainArgs::default()
+        };
+        // (a) Explicit stable + RUSTUP_TOOLCHAIN=stable -> consistent, zero conflicts
+        assert!(evaluate_cargo_rustc_conflicts_for_test(
+            &explicit_stable,
+            Some(&rustup_home),
+            Some("stable")
+        )
+        .is_empty());
+
+        // (b) Explicit stable + RUSTUP_TOOLCHAIN=1.100.0 -> conflicts on both cargo and rustc
+        let c_mismatch = evaluate_cargo_rustc_conflicts_for_test(
+            &explicit_stable,
+            Some(&rustup_home),
+            Some("1.100.0"),
+        );
+        assert_eq!(
+            c_mismatch.len(),
+            2,
+            "expected cargo+rustc conflicts: {c_mismatch:?}"
+        );
+        assert!(c_mismatch
+            .iter()
+            .any(|(t, m)| t == "cargo" && m.contains("conflicts with")));
+        assert!(c_mismatch
+            .iter()
+            .any(|(t, m)| t == "rustc" && m.contains("conflicts with")));
+
+        // (c) Explicit stable + unresolved RUSTUP_TOOLCHAIN=unknown -> rejected
+        let c_unknown = evaluate_cargo_rustc_conflicts_for_test(
+            &explicit_stable,
+            Some(&rustup_home),
+            Some("unknown-tc"),
+        );
+        assert_eq!(
+            c_unknown.len(),
+            2,
+            "expected unresolved toolchain conflicts: {c_unknown:?}"
+        );
+
+        // (d) Explicit --cargo from stable + explicit --rustc from 1.100.0 -> isolated PATH mismatch
+        let split_args = ToolchainArgs {
+            cargo: Some(stable_bin.join("cargo")),
+            rustc: Some(v100_bin.join("rustc")),
+            ..ToolchainArgs::default()
+        };
+        let c_split = evaluate_cargo_rustc_conflicts_for_test(&split_args, None, None);
+        assert!(
+            c_split
+                .iter()
+                .any(|(t, m)| t == "rustc" && m.contains("isolated PATH")),
+            "expected isolated PATH conflict on rustc: {c_split:?}"
+        );
+    }
+
+    #[test]
+    fn g4_rework3_extract_key_binds_isolated_temp_parent() {
+        use crate::cache::{ExtractCacheKeyInput, EXTRACT_CACHE_SCHEMA};
+
+        let empty_vec: Vec<String> = Vec::new();
+        let empty_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mk = |temp_parent: &str| {
+            ExtractCacheKeyInput {
+                schema: EXTRACT_CACHE_SCHEMA,
+                plugin_version: env!("CARGO_PKG_VERSION"),
+                tool_lock_sha256: Some("tl_1"),
+                toolchain_digest_sha256: "tc_1",
+                manifest_sha256: "man_1",
+                rust_sources_closure_sha256: Some("src_1"),
+                cargo_lock_sha256: Some("lock_1"),
+                is_workspace: false,
+                target_package: "demo",
+                target_crate_ident: "demo",
+                target_rel_dir: "",
+                target_has_default_feature: true,
+                target_resolved_features: &empty_vec,
+                extract_deps: Vec::new(),
+                requested_features: &empty_vec,
+                no_default_features: false,
+                resolved_features_by_pkg: &empty_map,
+                active_cfg: &empty_vec,
+                include_namespaces: None,
+                charon_args: None,
+                aeneas_args: None,
+                keep_trait_impls: false,
+                extract_defs: &empty_vec,
+                runtime_profile: RuntimeProfile::MinimalPrelude,
+                runtime_manifest_sha256: None,
+                runtime_bundle_sha256: None,
+                native_clamp_adapter_enabled: false,
+                native_clamp_adapter_sha256: None,
+                retained_cargo_env: BTreeMap::new(),
+                isolated_temp_parent: temp_parent,
+            }
+            .compute_key()
+            .unwrap()
+        };
+        assert_eq!(mk("/tmp/g4-a"), mk("/tmp/g4-a"));
+        assert_ne!(mk("/tmp/g4-a"), mk("/tmp/g4-b"));
+    }
+
+    #[test]
+    fn g4_rework3_minimal_prelude_protects_explicit_runtime_bundle_parent_same_child_zero_mkdir() {
+        use crate::cache::{
+            precheck_cache_root_no_mkdir_with_forbidden, validate_cache_root_with_forbidden,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let bundles = dir.path().join("bundles");
+        let mock_rt = bundles.join("frozen_rt");
+        fs::create_dir_all(&mock_rt).unwrap();
+        let forbidden: Vec<(&str, &Path)> = vec![("configured runtime bundle", mock_rt.as_path())];
+
+        // Parent dir (<tmp>/bundles) overlap rejected with zero mkdir
+        let err_parent =
+            precheck_cache_root_no_mkdir_with_forbidden(&bundles, None, &forbidden).unwrap_err();
+        assert!(err_parent.message.contains("overlaps with"), "{err_parent}");
+        assert!(validate_cache_root_with_forbidden(&bundles, None, &forbidden).is_err());
+
+        // Same dir (<tmp>/bundles/frozen_rt) overlap rejected
+        let err_same =
+            precheck_cache_root_no_mkdir_with_forbidden(&mock_rt, None, &forbidden).unwrap_err();
+        assert!(err_same.message.contains("overlaps with"), "{err_same}");
+
+        // Child dir (<tmp>/bundles/frozen_rt/sub) overlap rejected BEFORE mkdir
+        let child = mock_rt.join("sub");
+        let err_child = validate_cache_root_with_forbidden(&child, None, &forbidden).unwrap_err();
+        assert!(err_child.message.contains("overlaps with"), "{err_child}");
+        assert!(!child.exists(), "child cache dir must NOT be created");
+
+        // Unrelated sibling dir allowed
+        let ok_dir = dir.path().join("other_cache");
+        let created = validate_cache_root_with_forbidden(&ok_dir, None, &forbidden).unwrap();
+        assert!(created.is_dir());
     }
 }

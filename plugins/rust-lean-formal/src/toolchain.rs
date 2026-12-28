@@ -1,4 +1,5 @@
 use crate::cli::{DoctorArgs, OutputFormat, ToolchainArgs, VerificationMode};
+use crate::diagnostics::{DiagnosticStage, RootCauseCategory, StructuredDiagnostic};
 use crate::process::run_with_timeout;
 use crate::runtime::{
     inspect_and_probe_runtime, HostToolVersions, ResolvedRuntimeConfig, RuntimeBundleInspection,
@@ -22,9 +23,6 @@ pub struct ResolvedToolchain {
     pub tool_lock: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub cargo: Option<PathBuf>,
-    /// Direct toolchain `cargo` binary used inside isolated `env_clear()` subprocesses
-    /// (bypassing host shell/proxy wrappers when a pinned rustup toolchain dir is available).
-    pub isolated_cargo: Option<PathBuf>,
     pub rustc: Option<PathBuf>,
     pub cargo_hax: Option<PathBuf>,
     pub charon: Option<PathBuf>,
@@ -37,6 +35,9 @@ pub struct ResolvedToolchain {
     /// Minimal deterministic base env for isolated `cargo metadata` / `cargo hax` subprocesses.
     /// Excludes host `HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and arbitrary `PATH` entries.
     pub cargo_env: BTreeMap<String, String>,
+    /// Conflicts detected between explicit/probed `cargo`/`rustc` binaries and `RUSTUP_TOOLCHAIN`
+    /// or isolated `PATH` resolution. Any entry causes Fail-Closed rejection before extraction.
+    pub conflicts: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -66,8 +67,22 @@ pub struct DoctorReport {
 
 pub fn discover_toolchain(args: &ToolchainArgs) -> ResolvedToolchain {
     let search_dirs = build_search_dirs(args);
-    let cargo = resolve_binary(args.cargo.as_deref(), "cargo", &search_dirs);
-    let rustc = resolve_binary(args.rustc.as_deref(), "rustc", &search_dirs);
+    let rustup_home = resolve_rustup_home(args);
+    let rustup_tc = env::var("RUSTUP_TOOLCHAIN").ok().filter(|s| !s.is_empty());
+    let tc_bin_dir = resolve_rustup_toolchain_bin(rustup_home.as_deref(), rustup_tc.as_deref());
+
+    let cargo = resolve_unified_rust_tool(
+        args.cargo.as_deref(),
+        "cargo",
+        tc_bin_dir.as_deref(),
+        &search_dirs,
+    );
+    let rustc = resolve_unified_rust_tool(
+        args.rustc.as_deref(),
+        "rustc",
+        tc_bin_dir.as_deref(),
+        &search_dirs,
+    );
     let cargo_hax = resolve_binary(args.cargo_hax.as_deref(), "cargo-hax", &search_dirs);
     let lean = resolve_binary(args.lean.as_deref(), "lean", &search_dirs);
     let lake = resolve_binary(args.lake.as_deref(), "lake", &search_dirs);
@@ -81,9 +96,12 @@ pub fn discover_toolchain(args: &ToolchainArgs) -> ResolvedToolchain {
     let charon = discover_hax_cached_tool(cache_home.as_deref(), "aeneas", "charon")
         .or_else(|| discover_hax_cached_tool(cache_home.as_deref(), "charon", "charon"))
         .or_else(|| resolve_binary(None, "charon", &search_dirs));
-    let (isolated_cargo, cargo_env) = build_isolated_cargo_base_env(
+    let (cargo_env, conflicts) = build_isolated_cargo_base_env(
         args,
         &search_dirs,
+        rustup_home.as_deref(),
+        rustup_tc.as_deref(),
+        tc_bin_dir.as_deref(),
         cargo.as_deref(),
         rustc.as_deref(),
         cargo_hax.as_deref(),
@@ -98,7 +116,6 @@ pub fn discover_toolchain(args: &ToolchainArgs) -> ResolvedToolchain {
         tool_lock: args.tool_lock.clone(),
         cache_dir: args.cache_dir.clone(),
         cargo,
-        isolated_cargo,
         rustc,
         cargo_hax,
         charon,
@@ -109,39 +126,60 @@ pub fn discover_toolchain(args: &ToolchainArgs) -> ResolvedToolchain {
         nanoda,
         env,
         cargo_env,
+        conflicts,
     }
+}
+
+fn resolve_unified_rust_tool(
+    explicit: Option<&Path>,
+    name: &str,
+    tc_bin_dir: Option<&Path>,
+    search_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    if explicit.is_some() {
+        return resolve_binary(explicit, name, search_dirs);
+    }
+    if let Some(cand) = tc_bin_dir
+        .map(|d| d.join(name))
+        .filter(|p| is_executable_file(p))
+    {
+        return Some(cand);
+    }
+    resolve_binary(None, name, search_dirs)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_isolated_cargo_base_env(
     args: &ToolchainArgs,
     search_dirs: &[PathBuf],
+    rustup_home: Option<&Path>,
+    rustup_tc: Option<&str>,
+    tc_bin_dir: Option<&Path>,
     cargo: Option<&Path>,
     rustc: Option<&Path>,
     cargo_hax: Option<&Path>,
     charon: Option<&Path>,
     aeneas: Option<&Path>,
     cache_home: Option<&Path>,
-) -> (Option<PathBuf>, BTreeMap<String, String>) {
+) -> (BTreeMap<String, String>, Vec<(String, String)>) {
     let mut map = BTreeMap::new();
-    let rustup_home = resolve_rustup_home(args);
-    let rustup_tc = env::var("RUSTUP_TOOLCHAIN").ok().filter(|s| !s.is_empty());
-    let tc_bin_dir = resolve_rustup_toolchain_bin(rustup_home.as_deref(), rustup_tc.as_deref());
     let real_rustup = resolve_real_rustup(search_dirs);
-    let isolated_cargo = tc_bin_dir
-        .as_deref()
-        .map(|d| d.join("cargo"))
-        .filter(|p| is_executable_file(p))
-        .or_else(|| cargo.map(Path::to_path_buf));
-
     let min_dirs = collect_minimal_cargo_path_dirs(
         cargo_hax,
-        tc_bin_dir.as_deref(),
-        real_rustup.as_deref(),
         cargo,
         rustc,
+        real_rustup.as_deref(),
         charon,
         aeneas,
+    );
+    let conflicts = detect_cargo_rustc_conflicts(
+        args,
+        cargo,
+        rustc,
+        rustup_home,
+        rustup_tc,
+        tc_bin_dir,
+        &min_dirs,
     );
     if let Ok(joined) = env::join_paths(&min_dirs) {
         if let Some(s) = joined.to_str() {
@@ -152,7 +190,7 @@ fn build_isolated_cargo_base_env(
         map.insert("RUSTUP_HOME".to_string(), rh.to_string_lossy().into_owned());
     }
     if let Some(tc) = rustup_tc {
-        map.insert("RUSTUP_TOOLCHAIN".to_string(), tc);
+        map.insert("RUSTUP_TOOLCHAIN".to_string(), tc.to_string());
     }
     if let Some(tools) = cache_home.map(|c| c.join("hax").join("tools")) {
         if tools.is_dir() {
@@ -162,15 +200,14 @@ fn build_isolated_cargo_base_env(
             );
         }
     }
-    (isolated_cargo, map)
+    (map, conflicts)
 }
 
 fn collect_minimal_cargo_path_dirs(
     cargo_hax: Option<&Path>,
-    tc_bin_dir: Option<&Path>,
-    real_rustup: Option<&Path>,
     cargo: Option<&Path>,
     rustc: Option<&Path>,
+    real_rustup: Option<&Path>,
     charon: Option<&Path>,
     aeneas: Option<&Path>,
 ) -> Vec<PathBuf> {
@@ -180,23 +217,10 @@ fn collect_minimal_cargo_path_dirs(
             dirs.push(dir);
         }
     };
-    if let Some(p) = cargo_hax.and_then(Path::parent) {
-        push_unique(p.to_path_buf());
-    }
-    if let Some(d) = tc_bin_dir {
-        push_unique(d.to_path_buf());
-    }
-    if let Some(p) = real_rustup.and_then(Path::parent) {
-        push_unique(p.to_path_buf());
-    }
-    if tc_bin_dir.is_none() {
-        for bin in [cargo, rustc].into_iter().flatten() {
-            if let Some(p) = bin.parent() {
-                push_unique(p.to_path_buf());
-            }
-        }
-    }
-    for bin in [charon, aeneas].into_iter().flatten() {
+    for bin in [cargo_hax, cargo, rustc, real_rustup, charon, aeneas]
+        .into_iter()
+        .flatten()
+    {
         if let Some(p) = bin.parent() {
             push_unique(p.to_path_buf());
         }
@@ -205,6 +229,151 @@ fn collect_minimal_cargo_path_dirs(
         push_unique(PathBuf::from(sys));
     }
     dirs
+}
+
+fn detect_cargo_rustc_conflicts(
+    args: &ToolchainArgs,
+    cargo: Option<&Path>,
+    rustc: Option<&Path>,
+    rustup_home: Option<&Path>,
+    rustup_tc: Option<&str>,
+    tc_bin_dir: Option<&Path>,
+    min_dirs: &[PathBuf],
+) -> Vec<(String, String)> {
+    let mut conflicts = Vec::new();
+    check_explicit_vs_rustup(
+        "cargo",
+        args.cargo.as_deref(),
+        cargo,
+        rustup_home,
+        rustup_tc,
+        tc_bin_dir,
+        &mut conflicts,
+    );
+    check_explicit_vs_rustup(
+        "rustc",
+        args.rustc.as_deref(),
+        rustc,
+        rustup_home,
+        rustup_tc,
+        tc_bin_dir,
+        &mut conflicts,
+    );
+    check_binary_matches_isolated_path("cargo", cargo, min_dirs, &mut conflicts);
+    check_binary_matches_isolated_path("rustc", rustc, min_dirs, &mut conflicts);
+    conflicts
+}
+
+fn check_explicit_vs_rustup(
+    tool_name: &str,
+    explicit: Option<&Path>,
+    resolved: Option<&Path>,
+    rustup_home: Option<&Path>,
+    rustup_tc: Option<&str>,
+    tc_bin_dir: Option<&Path>,
+    conflicts: &mut Vec<(String, String)>,
+) {
+    if explicit.is_none() {
+        return;
+    }
+    let Some(res_bin) = resolved else {
+        return;
+    };
+    let Some(tc) = rustup_tc else {
+        return;
+    };
+    if let Some(tc_dir) = tc_bin_dir {
+        let tc_bin = tc_dir.join(tool_name);
+        if is_executable_file(&tc_bin) && !same_canonical_path(res_bin, &tc_bin) {
+            conflicts.push((
+                tool_name.to_string(),
+                format!(
+                    "explicit `--{tool_name}` ({}) conflicts with RUSTUP_TOOLCHAIN=`{tc}` binary ({})",
+                    res_bin.display(),
+                    tc_bin.display()
+                ),
+            ));
+        }
+    } else if rustup_home.is_some() {
+        conflicts.push((
+            tool_name.to_string(),
+            format!(
+                "explicit `--{tool_name}` ({}) cannot be reconciled with unresolved RUSTUP_TOOLCHAIN=`{tc}`",
+                res_bin.display()
+            ),
+        ));
+    }
+}
+
+fn check_binary_matches_isolated_path(
+    tool_name: &str,
+    resolved: Option<&Path>,
+    min_dirs: &[PathBuf],
+    conflicts: &mut Vec<(String, String)>,
+) {
+    let Some(res_bin) = resolved else {
+        return;
+    };
+    let Some(path_bin) = resolve_binary(None, tool_name, min_dirs) else {
+        return;
+    };
+    if !same_canonical_path(res_bin, &path_bin) {
+        conflicts.push((
+            tool_name.to_string(),
+            format!(
+                "resolved `{tool_name}` ({}) conflicts with isolated PATH executable ({})",
+                res_bin.display(),
+                path_bin.display()
+            ),
+        ));
+    }
+}
+
+fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn evaluate_cargo_rustc_conflicts_for_test(
+    args: &ToolchainArgs,
+    rustup_home: Option<&Path>,
+    rustup_tc: Option<&str>,
+) -> Vec<(String, String)> {
+    let search_dirs = build_search_dirs(args);
+    let tc_bin_dir = resolve_rustup_toolchain_bin(rustup_home, rustup_tc);
+    let cargo = resolve_unified_rust_tool(
+        args.cargo.as_deref(),
+        "cargo",
+        tc_bin_dir.as_deref(),
+        &search_dirs,
+    );
+    let rustc = resolve_unified_rust_tool(
+        args.rustc.as_deref(),
+        "rustc",
+        tc_bin_dir.as_deref(),
+        &search_dirs,
+    );
+    let real_rustup = resolve_real_rustup(&search_dirs);
+    let min_dirs = collect_minimal_cargo_path_dirs(
+        None,
+        cargo.as_deref(),
+        rustc.as_deref(),
+        real_rustup.as_deref(),
+        None,
+        None,
+    );
+    detect_cargo_rustc_conflicts(
+        args,
+        cargo.as_deref(),
+        rustc.as_deref(),
+        rustup_home,
+        rustup_tc,
+        tc_bin_dir.as_deref(),
+        &min_dirs,
+    )
 }
 
 fn resolve_rustup_toolchain_bin(
@@ -500,8 +669,8 @@ pub fn run_doctor_with_inspection(
     }
 
     let mut tools = vec![
-        probe_tool("cargo", toolchain.cargo.as_deref(), &toolchain.env),
-        probe_tool("rustc", toolchain.rustc.as_deref(), &toolchain.env),
+        probe_tool("cargo", toolchain.cargo.as_deref(), &toolchain.cargo_env),
+        probe_tool("rustc", toolchain.rustc.as_deref(), &toolchain.cargo_env),
         probe_tool("cargo-hax", toolchain.cargo_hax.as_deref(), &toolchain.env),
         probe_tool_with_arg(
             "charon",
@@ -541,7 +710,7 @@ pub fn run_doctor_with_inspection(
             .find(|t| t.name == "lake")
             .and_then(|t| t.version.as_deref()),
     };
-    let inspection = inspect_and_probe_runtime(
+    let mut inspection = inspect_and_probe_runtime(
         &effective_rt,
         toolchain.lean.as_deref(),
         toolchain.bwrap.as_deref(),
@@ -551,9 +720,10 @@ pub fn run_doctor_with_inspection(
         mode,
         &tools,
     );
+    apply_toolchain_conflicts(&mut tools, &toolchain.conflicts, &mut inspection);
 
     let tools_ok = tools.iter().all(|t| t.found && t.error.is_none());
-    let healthy = tools_ok && inspection.report.healthy;
+    let healthy = tools_ok && inspection.report.healthy && toolchain.conflicts.is_empty();
     let toolchain_digest_sha256 = compute_toolchain_digest(&tools);
 
     let report = DoctorReport {
@@ -567,6 +737,31 @@ pub fn run_doctor_with_inspection(
         runtime: Some(inspection.report.clone()),
     };
     (report, inspection)
+}
+
+fn apply_toolchain_conflicts(
+    tools: &mut [ToolStatus],
+    conflicts: &[(String, String)],
+    inspection: &mut RuntimeBundleInspection,
+) {
+    for (tool_name, reason) in conflicts {
+        if let Some(status) = tools.iter_mut().find(|t| &t.name == tool_name) {
+            status.error = Some(match &status.error {
+                Some(prev) => format!("{prev}; {reason}"),
+                None => reason.clone(),
+            });
+        }
+        inspection.report.errors.push(reason.clone());
+        inspection.report.diagnostics.push(StructuredDiagnostic {
+            stage: DiagnosticStage::Preflight,
+            category: RootCauseCategory::RuntimeDigestMismatch,
+            message: reason.clone(),
+            span: None,
+            exit_code: None,
+            symbol: Some(tool_name.clone()),
+        });
+        inspection.report.healthy = false;
+    }
 }
 
 fn compute_toolchain_digest(tools: &[ToolStatus]) -> String {

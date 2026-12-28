@@ -147,6 +147,10 @@ pub struct WorkspacePackageCopy {
 #[derive(Debug)]
 pub struct IsolatedWorkspace {
     pub _temp: TempDir,
+    /// Stable canonical parent directory of the per-run `TempDir` (excluding the random leaf
+    /// directory name). Bound into `ExtractCacheKeyInput` so host `TMPDIR` prefix changes
+    /// invalidate Layer 1 extraction cache instead of causing cold/warm semantic drift.
+    pub temp_parent_dir: PathBuf,
     pub source_workspace_root: PathBuf,
     pub source_crate_dir: PathBuf,
     pub workspace_root: PathBuf,
@@ -404,8 +408,25 @@ fn finalize_isolated_workspace(
         .map(|p| (p.package_name.clone(), p.resolved_features.clone()))
         .collect();
 
+    let temp_parent_dir = temp
+        .path()
+        .parent()
+        .ok_or_else(|| {
+            let msg = format!("isolated temp dir {} has no parent", temp.path().display());
+            WorkspacePrepError::resolution(None, msg.clone(), msg)
+        })
+        .and_then(|parent| {
+            fs::canonicalize(parent).map_err(|e| {
+                let msg = format!(
+                    "failed to canonicalize isolated temp parent {}: {e}",
+                    parent.display()
+                );
+                WorkspacePrepError::resolution(None, msg.clone(), msg)
+            })
+        })?;
     Ok(IsolatedWorkspace {
         _temp: temp,
+        temp_parent_dir,
         source_workspace_root: located.ws_root,
         source_crate_dir: target_pkg.source_dir,
         workspace_root: ws_dest,

@@ -2,8 +2,8 @@ use crate::axioms::{
     discover_printed_theorems, extract_counterexamples, verify_axioms, TheoremReport,
 };
 use crate::cache::{
-    precheck_cache_root_no_mkdir, validate_cache_root_with_forbidden, CacheIntegrityError,
-    CacheLayerReport, CacheReport, ExtractCacheKeyInput, ExtractDepKeyEntry,
+    precheck_cache_root_no_mkdir_with_forbidden, validate_cache_root_with_forbidden,
+    CacheIntegrityError, CacheLayerReport, CacheReport, ExtractCacheKeyInput, ExtractDepKeyEntry,
     VerificationScopeKeyInput, EXTRACT_CACHE_SCHEMA,
 };
 use crate::cli::{ToolchainArgs, VerificationMode, VerifyArgs};
@@ -242,14 +242,23 @@ pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<V
         ));
     }
 
-    // Pre-check cache root path integrity & frozen runtime overlap with ZERO mkdir.
-    // Actual cache directory creation is deferred until after workspace closure resolution so we
-    // also fail closed before mkdir on any overlap with workspace root, target crate, or members.
+    // Pre-check cache root path integrity & protected runtime bundle overlap with ZERO mkdir
+    // (applies under BOTH `aeneas_core` and `minimal_prelude` whenever any runtime bundle path is
+    // configured via CLI `--runtime-bundle` or contract config). Actual `mkdir` is deferred until
+    // after workspace closure resolution so workspace/target/member overlaps also fail before mkdir.
+    let protected_runtime_roots =
+        collect_protected_runtime_roots(&cfg, &toolchain, &runtime_inspection);
+    let rt_forbidden: Vec<(&str, &Path)> = protected_runtime_roots
+        .iter()
+        .map(|p| ("configured runtime bundle", p.as_path()))
+        .collect();
     let (raw_cache_dir, mut cache_report) = match &toolchain.cache_dir {
         Some(raw_dir) => {
-            if let Err(cache_err) =
-                precheck_cache_root_no_mkdir(raw_dir, runtime_inspection.bundle_root.as_deref())
-            {
+            if let Err(cache_err) = precheck_cache_root_no_mkdir_with_forbidden(
+                raw_dir,
+                runtime_inspection.bundle_root.as_deref(),
+                &rt_forbidden,
+            ) {
                 let mut bad_cache = CacheReport::enabled(raw_dir);
                 bad_cache.extract = CacheLayerReport::corrupted(None, cache_err.to_string());
                 let msg = cache_err.to_string();
@@ -1457,6 +1466,27 @@ fn build_workspace_prep_failure_report(
     )
 }
 
+fn collect_protected_runtime_roots(
+    cfg: &ResolvedVerifyConfig,
+    toolchain: &ResolvedToolchain,
+    inspection: &RuntimeBundleInspection,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for cand in [
+        inspection.bundle_root.as_ref(),
+        cfg.runtime.bundle_dir.as_ref(),
+        toolchain.runtime_bundle.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !roots.contains(cand) {
+            roots.push(cand.clone());
+        }
+    }
+    roots
+}
+
 fn finalize_cache_root_after_workspace(
     ctx: &mut VerifyContext<'_>,
     isolated: &IsolatedWorkspace,
@@ -1464,13 +1494,17 @@ fn finalize_cache_root_after_workspace(
     let Some(ref raw_dir) = ctx.raw_cache_dir else {
         return Ok(());
     };
-    let mut forbidden: Vec<(&str, &Path)> = vec![
-        ("workspace root", isolated.source_workspace_root.as_path()),
-        (
-            "target package directory",
-            isolated.source_crate_dir.as_path(),
-        ),
-    ];
+    let protected_rt =
+        collect_protected_runtime_roots(ctx.cfg, ctx.toolchain, &ctx.runtime_inspection);
+    let mut forbidden: Vec<(&str, &Path)> = protected_rt
+        .iter()
+        .map(|p| ("configured runtime bundle", p.as_path()))
+        .collect();
+    forbidden.push(("workspace root", isolated.source_workspace_root.as_path()));
+    forbidden.push((
+        "target package directory",
+        isolated.source_crate_dir.as_path(),
+    ));
     for pkg in &isolated.packages {
         forbidden.push(("workspace member directory", pkg.source_dir.as_path()));
     }
@@ -1510,6 +1544,7 @@ fn compute_extract_key_if_cached(
         })
         .collect();
     let retained_cargo_env = canonical_retained_cargo_env(&ctx.toolchain.cargo_env);
+    let isolated_temp_parent = isolated.temp_parent_dir.to_string_lossy();
     let input = ExtractCacheKeyInput {
         schema: EXTRACT_CACHE_SCHEMA,
         plugin_version: env!("CARGO_PKG_VERSION"),
@@ -1540,6 +1575,7 @@ fn compute_extract_key_if_cached(
         native_clamp_adapter_enabled: ctx.inputs.native_clamp_adapter_enabled,
         native_clamp_adapter_sha256: ctx.inputs.native_clamp_adapter_sha256.as_deref(),
         retained_cargo_env,
+        isolated_temp_parent: &isolated_temp_parent,
     };
     Ok(Some(input.compute_key()?))
 }

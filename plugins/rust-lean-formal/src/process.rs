@@ -107,10 +107,13 @@ fn resolve_hax_tools_dir(base_env: &BTreeMap<String, String>) -> Option<PathBuf>
 /// subprocesses executed under `env_clear()`.
 /// - `HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `CARGO_HOME`, `TMPDIR` ALWAYS point to fresh
 ///   isolated subdirs inside `temp_root` (completely decoupled from host user dirs).
-/// - If a frozen `hax/tools` directory is configured, ONLY `<temp_root>/_iso_xdg_cache/hax/tools`
-///   is symlinked to it so `cargo-hax` locates `charon`/`aeneas` without seeing host cache dirs.
+/// - If a `hax/tools` directory is configured, a regular filesystem symlink is created at
+///   `<temp_root>/_iso_xdg_cache/hax/tools` (not an OS read-only mount) so `cargo-hax` locates
+///   `charon`/`aeneas` without exposing arbitrary host cache directories.
 /// - Every remaining non-temp variable (`PATH`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN`) comes strictly
 ///   from `canonical_retained_cargo_env(base_env)` and is bound into `ExtractCacheKeyInput`.
+/// - The canonical parent directory of `temp_root` (`isolated_temp_parent`) is also bound into
+///   `ExtractCacheKeyInput` so changing host `TMPDIR` never reuses stale cache entries.
 pub fn build_isolated_cargo_env(
     base_env: &BTreeMap<String, String>,
     temp_root: &Path,
