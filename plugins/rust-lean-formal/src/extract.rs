@@ -1,7 +1,7 @@
 use crate::config::ResolvedVerifyConfig;
 use crate::coverage::{
-    derive_site_matches_doc, scan_crate_derive_sites, verify_llbc_native_clamp_calls, DeriveSite,
-    NativeClampAuditReport,
+    derive_site_matches_doc, scan_crate_derive_sites, verify_llbc_native_clamp_calls_for_crates,
+    DeriveSite, NativeClampAuditReport,
 };
 use crate::diagnostics::{
     detect_external_template_axioms, DiagnosticStage, RootCauseCategory, StructuredDiagnostic,
@@ -361,7 +361,7 @@ fn assemble_target_and_deps(
                 });
             }
             let (native_clamp_audit, clamp_err, clamp_diags) =
-                audit_native_clamp_if_enabled(&isolated.crate_dir, &crate_ns, cfg);
+                audit_native_clamp_if_enabled(isolated, &crate_ns, cfg);
             if let Some(msg) = clamp_err {
                 return Ok(HaxExtractOnly {
                     extract_output,
@@ -424,7 +424,7 @@ fn record_cross_crate_fqns(
 }
 
 fn audit_native_clamp_if_enabled(
-    crate_dir: &Path,
+    isolated: &IsolatedWorkspace,
     crate_ns: &str,
     cfg: &ResolvedVerifyConfig,
 ) -> (
@@ -435,11 +435,27 @@ fn audit_native_clamp_if_enabled(
     if !cfg.runtime.native_clamp_adapter {
         return (None, None, Vec::new());
     }
-    match verify_llbc_native_clamp_calls(crate_dir, crate_ns) {
+    let mut model_crates: Vec<(&str, &Path, &str)> = isolated
+        .extract_deps
+        .iter()
+        .map(|d| {
+            (
+                d.package_name.as_str(),
+                d.isolated_dir.as_path(),
+                d.crate_ident.as_str(),
+            )
+        })
+        .collect();
+    model_crates.push((
+        isolated.crate_name.as_str(),
+        isolated.crate_dir.as_path(),
+        crate_ns,
+    ));
+    match verify_llbc_native_clamp_calls_for_crates(&model_crates) {
         Ok(audit) if audit.llbc_verified => (Some(audit), None, Vec::new()),
         Ok(audit) => {
             let msg = if audit.rejected_calls.is_empty() {
-                "restricted `native_clamp_adapter` enabled, but Charon LLBC found zero verified static i64/u32 `core::cmp::Ord::clamp` call sites".to_string()
+                "restricted `native_clamp_adapter` enabled, but Charon LLBC found zero verified static i64/u32 `core::cmp::Ord::clamp` call sites across merged model crates".to_string()
             } else {
                 format!(
                     "restricted `native_clamp_adapter` LLBC verification rejected disallowed clamp usage: {}",
@@ -486,10 +502,9 @@ fn collect_rs_files_rec(root: &Path, cur: &Path, out: &mut BTreeMap<String, Stri
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if path.is_dir() {
-            if matches!(
-                name_str.as_ref(),
-                "target" | ".git" | "node_modules" | "proofs"
-            ) {
+            let is_proofs_lean = name_str == "lean"
+                && path.parent().and_then(|p| p.file_name()) == Some("proofs".as_ref());
+            if matches!(name_str.as_ref(), "target" | ".git" | "node_modules") || is_proofs_lean {
                 continue;
             }
             collect_rs_files_rec(root, &path, out);
@@ -4185,5 +4200,475 @@ build_helper = { path = "build_helper" }
         );
         assert!(solo_iso.cargo_lock_sha256.is_none());
         assert!(!solo_iso.is_workspace);
+    }
+
+    #[test]
+    fn workspace_precheck_blocks_before_first_read_nonvirtual_root_exclude_patch_and_mod_path() {
+        use crate::workspace::{
+            prepare_isolated_workspace, safe_manifest_sha256, WorkspaceBuildOptions,
+        };
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1) Manifest itself is a symlink to an external chmod-000 file: blocked BEFORE reading
+        #[cfg(unix)]
+        {
+            let outside_dir = dir.path().join("outside_secret");
+            fs::create_dir_all(&outside_dir).unwrap();
+            let outside_toml = outside_dir.join("Cargo.toml");
+            fs::write(
+                &outside_toml,
+                "[package]\nname = \"secret\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&outside_toml, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let link_ws = dir.path().join("link_manifest_ws");
+            fs::create_dir_all(&link_ws).unwrap();
+            symlink(&outside_toml, link_ws.join("Cargo.toml")).unwrap();
+
+            let sha_err = safe_manifest_sha256(&link_ws.join("Cargo.toml")).unwrap_err();
+            assert_eq!(sha_err.category, RootCauseCategory::WorkspaceBoundaryEscape);
+            let prep_err = prepare_isolated_workspace(
+                &link_ws.join("Cargo.toml"),
+                &WorkspaceBuildOptions::default(),
+                &test_cargo_bin(),
+                &test_cargo_env(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                prep_err.category,
+                RootCauseCategory::WorkspaceBoundaryEscape
+            );
+
+            // Virtual root selecting by --package where another member's Cargo.toml is an escaping symlink
+            let vws = dir.path().join("virtual_symlink_member");
+            fs::create_dir_all(vws.join("a_bad")).unwrap();
+            fs::create_dir_all(vws.join("z_good/src")).unwrap();
+            fs::write(
+                vws.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"a_bad\", \"z_good\"]\nresolver = \"2\"\n",
+            )
+            .unwrap();
+            symlink(&outside_toml, vws.join("a_bad/Cargo.toml")).unwrap();
+            fs::write(
+                vws.join("z_good/Cargo.toml"),
+                "[package]\nname = \"z_good\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            fs::write(vws.join("z_good/src/lib.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
+            let v_err = prepare_isolated_workspace(
+                &vws.join("Cargo.toml"),
+                &WorkspaceBuildOptions {
+                    package: Some("z_good"),
+                    ..Default::default()
+                },
+                &test_cargo_bin(),
+                &test_cargo_env(),
+            )
+            .unwrap_err();
+            assert_eq!(v_err.category, RootCauseCategory::WorkspaceBoundaryEscape);
+
+            fs::set_permissions(&outside_toml, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // 2) [workspace].exclude escaping workspace root rejected
+        let ex_ws = dir.path().join("exclude_escape");
+        fs::create_dir_all(ex_ws.join("member/src")).unwrap();
+        fs::write(
+            ex_ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"member\"]\nexclude = [\"../outside\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ex_ws.join("member/Cargo.toml"),
+            "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(ex_ws.join("member/src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        let ex_err = prepare_isolated_workspace(
+            &ex_ws.join("member/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(ex_err.category, RootCauseCategory::WorkspaceBoundaryEscape);
+
+        // 3) Non-virtual root ([package] + [workspace]) with target = sub-member still prechecks root package
+        let nv_ws = dir.path().join("nonvirtual_root_escape");
+        fs::create_dir_all(nv_ws.join("src")).unwrap();
+        fs::create_dir_all(nv_ws.join("sub/src")).unwrap();
+        fs::write(
+            nv_ws.join("Cargo.toml"),
+            "[package]\nname = \"root_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\next = { path = \"../outside\" }\n\
+             [workspace]\nmembers = [\"sub\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(nv_ws.join("src/lib.rs"), "pub fn r() -> u32 { 0 }\n").unwrap();
+        fs::write(
+            nv_ws.join("sub/Cargo.toml"),
+            "[package]\nname = \"sub\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(nv_ws.join("sub/src/lib.rs"), "pub fn s() -> u32 { 1 }\n").unwrap();
+        let nv_err = prepare_isolated_workspace(
+            &nv_ws.join("sub/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(nv_err.category, RootCauseCategory::WorkspaceBoundaryEscape);
+
+        // 4) [patch] pointing to an internal crate whose own manifest escapes workspace root
+        let p_ws = dir.path().join("patch_transitive_escape");
+        fs::create_dir_all(p_ws.join("app/src")).unwrap();
+        fs::create_dir_all(p_ws.join("patched/src")).unwrap();
+        fs::write(
+            p_ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n\
+             [patch.crates-io]\nfake = { path = \"patched\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            p_ws.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(p_ws.join("app/src/lib.rs"), "pub fn a() -> u32 { 1 }\n").unwrap();
+        fs::write(
+            p_ws.join("patched/Cargo.toml"),
+            "[package]\nname = \"fake\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nesc = { path = \"../../outside\" }\n",
+        )
+        .unwrap();
+        fs::write(p_ws.join("patched/src/lib.rs"), "pub fn p() -> u32 { 1 }\n").unwrap();
+        let p_err = prepare_isolated_workspace(
+            &p_ws.join("app/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(p_err.category, RootCauseCategory::WorkspaceBoundaryEscape);
+
+        // 5) #[path = "..."] escape blocked in workspace precheck BEFORE cargo metadata/extraction
+        let mp_ws = dir.path().join("mod_path_escape");
+        fs::create_dir_all(mp_ws.join("src")).unwrap();
+        fs::write(
+            dir.path().join("escape_target.rs"),
+            "pub fn leak() -> u32 { 9 }\n",
+        )
+        .unwrap();
+        fs::write(
+            mp_ws.join("Cargo.toml"),
+            "[package]\nname = \"mp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            mp_ws.join("src/lib.rs"),
+            "#[path = \"../../escape_target.rs\"]\nmod leak;\npub fn f() -> u32 { leak::leak() }\n",
+        )
+        .unwrap();
+        let mp_err = prepare_isolated_workspace(
+            &mp_ws.join("Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(mp_err.category, RootCauseCategory::WorkspaceBoundaryEscape);
+    }
+
+    #[test]
+    fn workspace_precheck_terminates_on_cycle_and_scans_diamond_leaf_once() {
+        use crate::workspace::{
+            precheck_workspace_reachable_scan_counts, prepare_isolated_workspace,
+            WorkspaceBuildOptions,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1) Cycle A -> B -> A terminates immediately with WorkspaceResolutionError
+        let cyc = dir.path().join("cycle_ws");
+        fs::create_dir_all(cyc.join("a/src")).unwrap();
+        fs::create_dir_all(cyc.join("b/src")).unwrap();
+        fs::write(
+            cyc.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            cyc.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nb = { path = \"../b\" }\n",
+        )
+        .unwrap();
+        fs::write(cyc.join("a/src/lib.rs"), "pub fn fa() -> u32 { b::fb() }\n").unwrap();
+        fs::write(
+            cyc.join("b/Cargo.toml"),
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\na = { path = \"../a\" }\n",
+        )
+        .unwrap();
+        fs::write(cyc.join("b/src/lib.rs"), "pub fn fb() -> u32 { a::fa() }\n").unwrap();
+
+        let cyc_err = prepare_isolated_workspace(
+            &cyc.join("a/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            cyc_err.category,
+            RootCauseCategory::WorkspaceResolutionError
+        );
+        assert!(
+            cyc_err.message.contains("cyclic workspace path dependency"),
+            "unexpected cycle message: {}",
+            cyc_err.message
+        );
+
+        // 2) Diamond A -> {B, C} -> D passes and scans D as reachable exactly once
+        let dia = dir.path().join("diamond_ws");
+        for m in ["a", "b", "c", "d"] {
+            fs::create_dir_all(dia.join(m).join("src")).unwrap();
+        }
+        fs::write(
+            dia.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\", \"b\", \"c\", \"d\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dia.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nb = { path = \"../b\" }\nc = { path = \"../c\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            dia.join("a/src/lib.rs"),
+            "pub fn fa(x: u32) -> u32 { b::fb(x) + c::fc(x) }\n",
+        )
+        .unwrap();
+        fs::write(
+            dia.join("b/Cargo.toml"),
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nd = { path = \"../d\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            dia.join("b/src/lib.rs"),
+            "pub fn fb(x: u32) -> u32 { d::fd(x) }\n",
+        )
+        .unwrap();
+        fs::write(
+            dia.join("c/Cargo.toml"),
+            "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nd = { path = \"../d\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            dia.join("c/src/lib.rs"),
+            "pub fn fc(x: u32) -> u32 { d::fd(x) }\n",
+        )
+        .unwrap();
+        fs::write(
+            dia.join("d/Cargo.toml"),
+            "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(dia.join("d/src/lib.rs"), "pub fn fd(x: u32) -> u32 { x }\n").unwrap();
+
+        let counts =
+            precheck_workspace_reachable_scan_counts(&dia.join("a/Cargo.toml"), None).unwrap();
+        let d_canon = fs::canonicalize(dia.join("d/Cargo.toml")).unwrap();
+        assert_eq!(
+            counts.get(&d_canon).copied(),
+            Some(1),
+            "diamond leaf must be scanned as reachable exactly once: {counts:?}"
+        );
+        let iso = prepare_isolated_workspace(
+            &dia.join("a/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        let dep_names: Vec<&str> = iso
+            .extract_deps
+            .iter()
+            .map(|p| p.package_name.as_str())
+            .collect();
+        assert_eq!(
+            dep_names[0], "d",
+            "leaf d must precede b and c: {dep_names:?}"
+        );
+        assert_eq!(dep_names.len(), 3);
+    }
+
+    #[test]
+    fn workspace_rejects_divergent_normal_and_build_dep_features_on_shared_pkg() {
+        use crate::workspace::{prepare_isolated_workspace, WorkspaceBuildOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("shared_feat_ws");
+        fs::create_dir_all(ws.join("consumer/src")).unwrap();
+        fs::create_dir_all(ws.join("leaf/src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"consumer\", \"leaf\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("leaf/Cargo.toml"),
+            "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [features]\ndefault = []\nextra = []\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("leaf/src/lib.rs"),
+            "#[cfg(feature = \"extra\")]\npub fn val() -> u32 { 99 }\n\
+             #[cfg(not(feature = \"extra\"))]\npub fn val() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nleaf = { path = \"../leaf\", default-features = false }\n\
+             [build-dependencies]\nleaf = { path = \"../leaf\", features = [\"extra\"] }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("consumer/build.rs"),
+            "fn main() { let _ = leaf::val(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("consumer/src/lib.rs"),
+            "pub fn f() -> u32 { leaf::val() }\n",
+        )
+        .unwrap();
+
+        let err = prepare_isolated_workspace(
+            &ws.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(err.category, RootCauseCategory::UnsupportedFeatureOrCfg);
+        assert!(
+            err.message
+                .contains("divergent features on shared normal/build dependency `leaf`"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        // Positive control: identical features on normal + build dep succeeds
+        fs::write(
+            ws.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nleaf = { path = \"../leaf\", default-features = false, features = [\"extra\"] }\n\
+             [build-dependencies]\nleaf = { path = \"../leaf\", default-features = false, features = [\"extra\"] }\n",
+        )
+        .unwrap();
+        let ok = prepare_isolated_workspace(
+            &ws.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        assert_eq!(
+            ok.resolved_features_by_pkg["leaf"],
+            vec!["extra".to_string()]
+        );
+    }
+
+    #[test]
+    fn workspace_custom_build_script_under_proofs_affects_closure_digest_and_rejects_excluded() {
+        use crate::workspace::{prepare_isolated_workspace, WorkspaceBuildOptions};
+        use sha2::{Digest, Sha256};
+
+        let compute_closure_sha = |m: &BTreeMap<String, String>| -> String {
+            let mut h = Sha256::new();
+            for (k, v) in m {
+                h.update(k.as_bytes());
+                h.update(b"=");
+                h.update(v.as_bytes());
+                h.update(b"\n");
+            }
+            format!("{:x}", h.finalize())
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("custom_build_pkg");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(pkg.join("proofs")).unwrap();
+        fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"cb\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"proofs/build.rs\"\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        fs::write(pkg.join("proofs/build.rs"), "fn main() {}\n").unwrap();
+
+        let iso1 = prepare_isolated_workspace(
+            &pkg.join("Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        assert!(
+            iso1.rust_sources_sha256.contains_key("proofs/build.rs"),
+            "custom build script under proofs/ must be hashed: {:?}",
+            iso1.rust_sources_sha256
+        );
+        let sha1 = compute_closure_sha(&iso1.rust_sources_sha256);
+
+        // Mutate ONLY proofs/build.rs -> closure digest MUST change
+        fs::write(
+            pkg.join("proofs/build.rs"),
+            "fn main() { println!(\"cargo:rustc-cfg=changed\"); }\n",
+        )
+        .unwrap();
+        let iso2 = prepare_isolated_workspace(
+            &pkg.join("Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        let sha2 = compute_closure_sha(&iso2.rust_sources_sha256);
+        assert_ne!(
+            sha1, sha2,
+            "mutating package.build = \"proofs/build.rs\" must change closure digest"
+        );
+
+        // Placing package.build inside excluded proofs/lean/ must fail closed
+        fs::create_dir_all(pkg.join("proofs/lean")).unwrap();
+        fs::write(pkg.join("proofs/lean/build.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"cb\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"proofs/lean/build.rs\"\n",
+        )
+        .unwrap();
+        let excl_err = prepare_isolated_workspace(
+            &pkg.join("Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            excl_err.category,
+            RootCauseCategory::WorkspaceBoundaryEscape
+        );
     }
 }

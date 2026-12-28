@@ -484,7 +484,7 @@ fn scan_items(
                 )?;
             }
             Item::Struct(s) => {
-                if !has_cfg_test(&s.attrs) && !is_excluded_by_active_cfg(&s.attrs, cfg_filter) {
+                if !is_excluded_by_active_cfg(&s.attrs, cfg_filter) {
                     collect_derive_sites(
                         &s.attrs,
                         rel_file,
@@ -495,7 +495,7 @@ fn scan_items(
                 }
             }
             Item::Enum(e) => {
-                if !has_cfg_test(&e.attrs) && !is_excluded_by_active_cfg(&e.attrs, cfg_filter) {
+                if !is_excluded_by_active_cfg(&e.attrs, cfg_filter) {
                     collect_derive_sites(
                         &e.attrs,
                         rel_file,
@@ -604,7 +604,7 @@ fn record_free_fn(
     cfg_filter: &ActiveCfgFilter,
     out: &mut BTreeMap<String, SynFunctionInfo>,
 ) -> Result<()> {
-    if has_cfg_test(&func.attrs) || is_excluded_by_active_cfg(&func.attrs, cfg_filter) {
+    if is_excluded_by_active_cfg(&func.attrs, cfg_filter) {
         return Ok(());
     }
     let cfgs = merge_cfgs(inherited_cfgs, &func.attrs);
@@ -637,7 +637,7 @@ fn record_impl_fns(
     cfg_filter: &ActiveCfgFilter,
     out: &mut BTreeMap<String, SynFunctionInfo>,
 ) -> Result<()> {
-    if has_cfg_test(&item_impl.attrs) || is_excluded_by_active_cfg(&item_impl.attrs, cfg_filter) {
+    if is_excluded_by_active_cfg(&item_impl.attrs, cfg_filter) {
         return Ok(());
     }
     let ty_name = format_syn_type(&item_impl.self_ty);
@@ -652,7 +652,7 @@ fn record_impl_fns(
         let ImplItem::Fn(method) = member else {
             continue;
         };
-        if has_cfg_test(&method.attrs) || is_excluded_by_active_cfg(&method.attrs, cfg_filter) {
+        if is_excluded_by_active_cfg(&method.attrs, cfg_filter) {
             continue;
         }
         let cfgs = merge_cfgs(&impl_cfgs, &method.attrs);
@@ -792,7 +792,7 @@ fn scan_mod_item(
     out: &mut BTreeMap<String, SynFunctionInfo>,
     derive_sites: &mut Vec<DeriveSite>,
 ) -> Result<()> {
-    if has_cfg_test(&item_mod.attrs) || is_excluded_by_active_cfg(&item_mod.attrs, cfg_filter) {
+    if is_excluded_by_active_cfg(&item_mod.attrs, cfg_filter) {
         return Ok(());
     }
     let mut next_prefix = mod_prefix.to_vec();
@@ -905,23 +905,7 @@ fn extract_path_attr(attrs: &[Attribute]) -> Option<String> {
     None
 }
 
-fn has_cfg_test(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        if !attr.path().is_ident("cfg") {
-            return false;
-        }
-        let tokens = attr_tokens_compact(attr);
-        tokens == "test"
-            || tokens.contains("all(test,")
-            || tokens.contains(",test)")
-            || tokens.contains(",test,")
-    })
-}
-
 fn is_excluded_by_active_cfg(attrs: &[Attribute], filter: &ActiveCfgFilter) -> bool {
-    if !filter.features_known && filter.configured_cfg_keys.is_empty() {
-        return false;
-    }
     for attr in attrs {
         if !attr.path().is_ident("cfg") {
             continue;
@@ -939,7 +923,9 @@ fn eval_cfg_meta(meta: &syn::Meta, filter: &ActiveCfgFilter) -> Option<bool> {
     match meta {
         syn::Meta::Path(path) => {
             let ident = path.get_ident()?.to_string();
-            if filter.configured_cfg_keys.contains(&ident) {
+            if ident == "test" {
+                Some(false)
+            } else if filter.configured_cfg_keys.contains(&ident) {
                 Some(filter.active_bare_cfgs.contains(&ident))
             } else {
                 None
@@ -3189,6 +3175,42 @@ pub fn verify_llbc_native_clamp_calls(
     let parsed: Value = serde_json::from_str(&raw)
         .with_context(|| format!("malformed Charon LLBC JSON at {}", llbc_path.display()))?;
     verify_llbc_native_clamp_json(&parsed, crate_ident, &llbc_path)
+}
+
+/// Strictly inspect Charon `.llbc` across ALL crates merged into the same `Model.lean` (workspace
+/// normal path dependencies + target crate) and aggregate verified call sites & rejections
+/// fail-closed. Any crate with a disallowed clamp call or unreadable LLBC fails the entire model.
+pub fn verify_llbc_native_clamp_calls_for_crates(
+    crates: &[(&str, &Path, &str)],
+) -> Result<NativeClampAuditReport> {
+    let multi = crates.len() > 1;
+    let mut all_verified = Vec::new();
+    let mut all_rejected = Vec::new();
+    for &(pkg_name, dir, crate_ident) in crates {
+        let rep = verify_llbc_native_clamp_calls(dir, crate_ident).with_context(|| {
+            format!("native_clamp_adapter LLBC audit failed for crate `{pkg_name}`")
+        })?;
+        all_verified.extend(rep.verified_calls);
+        for rej in rep.rejected_calls {
+            if multi {
+                all_rejected.push(format!("[crate {pkg_name}] {rej}"));
+            } else {
+                all_rejected.push(rej);
+            }
+        }
+    }
+    let scalars: BTreeSet<String> = all_verified.iter().map(|c| c.scalar_type.clone()).collect();
+    let verified_scalars: Vec<String> = scalars.into_iter().collect();
+    let llbc_verified = all_rejected.is_empty() && !all_verified.is_empty();
+    Ok(NativeClampAuditReport {
+        enabled: true,
+        adapter_id: NATIVE_CLAMP_ADAPTER_ID.to_string(),
+        adapter_sha256: native_clamp_adapter_sha256(),
+        llbc_verified,
+        verified_scalars,
+        verified_calls: all_verified,
+        rejected_calls: all_rejected,
+    })
 }
 
 pub fn verify_llbc_native_clamp_json(
@@ -6967,6 +6989,214 @@ pub fn hidden_from_hax() -> u32 { 9 }
         assert_eq!(scan.all_fns["cfg_demo::mode_only"].line, 9);
         // `#[cfg(not(hax))]` MUST remain visible so coverage catches `syn_only_unextracted`!
         assert!(scan.all_fns.contains_key("cfg_demo::hidden_from_hax"));
+    }
+
+    #[test]
+    fn cfg_any_all_not_with_test_preserves_production_fn_and_unextracted_detection() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"cfg_combo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            r#"
+#[cfg(test)]
+pub fn only_test() -> u32 { 0 }
+
+#[cfg(all(feature = "bonus", test))]
+pub fn bonus_and_test() -> u32 { 1 }
+
+#[cfg(any(feature = "bonus", test))]
+pub fn bonus_or_test() -> u32 { 2 }
+
+#[cfg(any(feature = "bonus", test))]
+#[cfg(not(hax))]
+pub fn bonus_or_test_not_hax() -> u32 { 3 }
+
+#[cfg(not(any(feature = "bonus", test)))]
+pub fn neither_bonus_nor_test() -> u32 { 4 }
+
+#[cfg(not(test))]
+pub fn prod_only() -> u32 { 5 }
+"#,
+        )
+        .unwrap();
+
+        // When feature = "bonus" is active:
+        let filter_on = ActiveCfgFilter::from_resolved(&["bonus".to_string()], &[]);
+        let scan_on = scan_rust_crate_full_with_cfg(
+            dir.path(),
+            "cfg_combo",
+            &CoverageConfig::default(),
+            &filter_on,
+        )
+        .unwrap();
+        assert!(!scan_on.all_fns.contains_key("cfg_combo::only_test"));
+        assert!(!scan_on.all_fns.contains_key("cfg_combo::bonus_and_test"));
+        assert!(scan_on.all_fns.contains_key("cfg_combo::bonus_or_test"));
+        assert!(scan_on
+            .all_fns
+            .contains_key("cfg_combo::bonus_or_test_not_hax"));
+        assert!(!scan_on
+            .all_fns
+            .contains_key("cfg_combo::neither_bonus_nor_test"));
+        assert!(scan_on.all_fns.contains_key("cfg_combo::prod_only"));
+
+        // Verify evaluate_obligation_coverage flags `bonus_or_test_not_hax` as syn_only_unextracted
+        fs::create_dir_all(dir.path().join("proofs")).unwrap();
+        fs::write(dir.path().join("proofs/Spec.lean"), "").unwrap();
+        let contract_path = dir.path().join("proofs/formal-contract.toml");
+        fs::write(
+            &contract_path,
+            r#"version = 1
+mode = "critical"
+[lean]
+specs = ["proofs/Spec.lean"]
+[[theorems]]
+name = "t_ok"
+statement = "theorem t_ok : True"
+[[obligations]]
+function = "cfg_combo::bonus_or_test"
+theorems = ["t_ok"]
+[[obligations]]
+function = "cfg_combo::prod_only"
+theorems = ["t_ok"]
+"#,
+        )
+        .unwrap();
+        let contract = crate::contract::load_formal_contract(&contract_path).unwrap();
+        let mut llbc_fns = BTreeMap::new();
+        for name in ["cfg_combo::bonus_or_test", "cfg_combo::prod_only"] {
+            llbc_fns.insert(
+                name.to_string(),
+                LlbcFunctionInfo {
+                    path: name.to_string(),
+                    rel_file: Some("src/lib.rs".to_string()),
+                    line: Some(1),
+                    col: Some(0),
+                    direct_callees: BTreeSet::new(),
+                    trait_path: None,
+                    self_type_path: None,
+                    synthetic_trait_impl: false,
+                },
+            );
+        }
+        let mut lean_consts = BTreeMap::new();
+        lean_consts.insert(
+            "cfg_combo::bonus_or_test".to_string(),
+            "cfg_combo.bonus_or_test".to_string(),
+        );
+        lean_consts.insert(
+            "cfg_combo::prod_only".to_string(),
+            "cfg_combo.prod_only".to_string(),
+        );
+        let proved = BTreeSet::from(["t_ok".to_string()]);
+        let elab = BTreeMap::from([(
+            "t_ok".to_string(),
+            BTreeSet::from([
+                "cfg_combo.bonus_or_test".to_string(),
+                "cfg_combo.prod_only".to_string(),
+            ]),
+        )]);
+        let cov = evaluate_obligation_coverage(&CoverageEvalInput {
+            contract: &contract,
+            baseline_contract: None,
+            syn_fns: &scan_on.filtered_fns,
+            llbc_fns: &llbc_fns,
+            llbc_path: None,
+            skipped_derived_helper_impls: &[],
+            lean_const_by_function: &lean_consts,
+            proved_theorems: &proved,
+            elaborated_type_constants: &elab,
+        });
+        assert!(!cov.passed);
+        assert_eq!(cov.summary.syn_only_unextracted_functions, 1);
+        assert!(cov
+            .pending_obligations
+            .iter()
+            .any(|p| p.function == "cfg_combo::bonus_or_test_not_hax"));
+
+        // When feature = "bonus" is NOT active:
+        let filter_off = ActiveCfgFilter::from_resolved(&[], &[]);
+        let scan_off = scan_rust_crate_full_with_cfg(
+            dir.path(),
+            "cfg_combo",
+            &CoverageConfig::default(),
+            &filter_off,
+        )
+        .unwrap();
+        assert!(!scan_off.all_fns.contains_key("cfg_combo::bonus_or_test"));
+        assert!(!scan_off
+            .all_fns
+            .contains_key("cfg_combo::bonus_or_test_not_hax"));
+        assert!(scan_off
+            .all_fns
+            .contains_key("cfg_combo::neither_bonus_nor_test"));
+        assert!(scan_off.all_fns.contains_key("cfg_combo::prod_only"));
+    }
+
+    #[test]
+    fn multi_crate_native_clamp_audit_aggregates_deps_and_rejects_unauthorized_dep() {
+        let dir = tempdir().unwrap();
+        let i64_ty = serde_json::json!({ "Scalar": { "Integer": { "Signed": "I64" } } });
+        let i32_ty = serde_json::json!({ "Scalar": { "Integer": { "Signed": "I32" } } });
+
+        let write_llbc = |crate_dir: &Path, crate_ident: &str, mut val: Value| {
+            val["translated"]["crate_name"] = serde_json::json!(crate_ident);
+            let llbc_dir = crate_dir.join("proofs/lean/llbc");
+            fs::create_dir_all(&llbc_dir).unwrap();
+            fs::write(
+                llbc_dir.join(format!("{crate_ident}.llbc")),
+                serde_json::to_string(&val).unwrap(),
+            )
+            .unwrap();
+        };
+
+        // 1) Both sibling and consumer have valid static i64 clamp -> aggregated 2 verified calls
+        let sib_ok = dir.path().join("sib_ok");
+        let con_ok = dir.path().join("con_ok");
+        write_llbc(
+            &sib_ok,
+            "sibling",
+            make_clamp_llbc_fixture(i64_ty.clone(), "ok"),
+        );
+        write_llbc(
+            &con_ok,
+            "consumer",
+            make_clamp_llbc_fixture(i64_ty.clone(), "ok"),
+        );
+        let merged = verify_llbc_native_clamp_calls_for_crates(&[
+            ("sibling", sib_ok.as_path(), "sibling"),
+            ("consumer", con_ok.as_path(), "consumer"),
+        ])
+        .unwrap();
+        assert!(
+            merged.llbc_verified,
+            "multi-crate valid i64 clamps must pass: {:?}",
+            merged.rejected_calls
+        );
+        assert_eq!(merged.verified_calls.len(), 2);
+        assert_eq!(merged.verified_scalars, vec!["i64".to_string()]);
+
+        // 2) Consumer has valid i64 clamp, but sibling has unauthorized i32 clamp -> rejected!
+        let sib_bad = dir.path().join("sib_bad");
+        write_llbc(&sib_bad, "sibling", make_clamp_llbc_fixture(i32_ty, "ok"));
+        let bad_merged = verify_llbc_native_clamp_calls_for_crates(&[
+            ("sibling", sib_bad.as_path(), "sibling"),
+            ("consumer", con_ok.as_path(), "consumer"),
+        ])
+        .unwrap();
+        assert!(
+            !bad_merged.llbc_verified,
+            "unauthorized clamp in workspace dep must fail closed even when consumer is valid"
+        );
+        assert!(bad_merged
+            .rejected_calls
+            .iter()
+            .any(|r| r.contains("[crate sibling]")));
     }
 
     #[test]

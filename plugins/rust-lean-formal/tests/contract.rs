@@ -2324,4 +2324,117 @@ fn live_g3_workspace_consumer_sibling_and_security_boundaries() {
         esc_rep["structured_diagnostics"][0]["category"],
         "workspace_boundary_escape"
     );
+
+    // 4. #[path = "../../outside.rs"] blocked BEFORE extraction even when coverage is disabled (lightweight)
+    let mp_dir = tempdir().unwrap();
+    let mp_ws = mp_dir.path().join("mp_crate");
+    fs::create_dir_all(mp_ws.join("src")).unwrap();
+    fs::create_dir_all(mp_ws.join("proofs")).unwrap();
+    fs::write(
+        mp_dir.path().join("outside.rs"),
+        "pub fn secret() -> u32 { 7 }\n",
+    )
+    .unwrap();
+    fs::write(
+        mp_ws.join("Cargo.toml"),
+        "[package]\nname = \"mp_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        mp_ws.join("src/lib.rs"),
+        "#[path = \"../../outside.rs\"]\nmod leak;\npub fn f() -> u32 { leak::secret() }\n",
+    )
+    .unwrap();
+    fs::write(
+        mp_ws.join("proofs/spec.lean"),
+        "theorem t : True := trivial\n#print axioms t\n",
+    )
+    .unwrap();
+    let mp_out = Command::new(bin_path())
+        .current_dir(&mp_ws)
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--mode",
+            "lightweight",
+            "--manifest",
+            "Cargo.toml",
+            "--spec",
+            "proofs/spec.lean",
+            "--theorem",
+            "t",
+        ])
+        .output()
+        .expect("run lightweight #[path] escape negative");
+    assert_eq!(mp_out.status.code(), Some(1));
+    let mp_rep: Value = serde_json::from_slice(&mp_out.stdout).unwrap();
+    assert_eq!(mp_rep["passed"], false);
+    assert_eq!(mp_rep["summary"]["verified_theorems"], 0);
+    assert_eq!(mp_rep["stages"]["extract"]["status"], "failed");
+    assert_eq!(
+        mp_rep["structured_diagnostics"][0]["category"],
+        "workspace_boundary_escape"
+    );
+
+    // 5. Cyclic A -> B -> A path dependency terminates immediately with workspace_resolution_error
+    let cyc_dir = tempdir().unwrap();
+    fs::create_dir_all(cyc_dir.path().join("a/src")).unwrap();
+    fs::create_dir_all(cyc_dir.path().join("a/proofs")).unwrap();
+    fs::create_dir_all(cyc_dir.path().join("b/src")).unwrap();
+    fs::write(
+        cyc_dir.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        cyc_dir.path().join("a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nb = { path = \"../b\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        cyc_dir.path().join("a/src/lib.rs"),
+        "pub fn fa() -> u32 { b::fb() }\n",
+    )
+    .unwrap();
+    fs::write(
+        cyc_dir.path().join("a/proofs/spec.lean"),
+        "theorem t : True := trivial\n#print axioms t\n",
+    )
+    .unwrap();
+    fs::write(
+        cyc_dir.path().join("b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\na = { path = \"../a\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        cyc_dir.path().join("b/src/lib.rs"),
+        "pub fn fb() -> u32 { a::fa() }\n",
+    )
+    .unwrap();
+    let cyc_out = Command::new(bin_path())
+        .current_dir(cyc_dir.path().join("a"))
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--mode",
+            "lightweight",
+            "--manifest",
+            "Cargo.toml",
+            "--spec",
+            "proofs/spec.lean",
+            "--theorem",
+            "t",
+        ])
+        .output()
+        .expect("run cyclic workspace negative");
+    assert_eq!(cyc_out.status.code(), Some(1));
+    let cyc_rep: Value = serde_json::from_slice(&cyc_out.stdout).unwrap();
+    assert_eq!(cyc_rep["passed"], false);
+    assert_eq!(cyc_rep["stages"]["extract"]["status"], "failed");
+    assert_eq!(
+        cyc_rep["structured_diagnostics"][0]["category"],
+        "workspace_resolution_error"
+    );
 }

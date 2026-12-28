@@ -32,7 +32,7 @@ use crate::runtime::{
 use crate::toolchain::{
     discover_toolchain, run_doctor_with_inspection, DoctorReport, ResolvedToolchain,
 };
-use crate::workspace::{IsolatedWorkspace, WorkspacePrepError};
+use crate::workspace::{safe_manifest_sha256, IsolatedWorkspace, WorkspacePrepError};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -201,9 +201,13 @@ pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<V
         prelude_sha,
         helpers_sha,
         specs_sha,
-    )?;
+    );
 
     if !doctor.healthy {
+        let mut inputs = inputs;
+        if inputs.manifest_sha256.is_empty() {
+            inputs.manifest_sha256 = safe_manifest_sha256(&cfg.manifest).unwrap_or_default();
+        }
         return Ok(failed_preflight_report(
             &cfg,
             inputs,
@@ -241,10 +245,9 @@ fn build_initial_inputs(
     prelude_sha: String,
     helpers_sha: BTreeMap<String, String>,
     specs_sha: BTreeMap<String, String>,
-) -> Result<InputDigests> {
-    let manifest_sha = sha256_file(&cfg.manifest)?;
-    Ok(InputDigests {
-        manifest_sha256: manifest_sha,
+) -> InputDigests {
+    InputDigests {
+        manifest_sha256: String::new(),
         prelude_source,
         prelude_sha256: Some(prelude_sha),
         helpers_sha256: helpers_sha,
@@ -274,7 +277,7 @@ fn build_initial_inputs(
         native_clamp_adapter_enabled: runtime.native_clamp_adapter_enabled,
         native_clamp_adapter_id: runtime.native_clamp_adapter_id.clone(),
         native_clamp_adapter_sha256: runtime.native_clamp_adapter_sha256.clone(),
-    })
+    }
 }
 
 fn evaluate_baseline_policy(cfg: &ResolvedVerifyConfig) -> Option<BaselineAudit> {
@@ -1194,7 +1197,9 @@ fn load_text_files(
 }
 
 fn attach_workspace_inputs(inputs: &mut InputDigests, isolated: &IsolatedWorkspace) {
+    inputs.manifest_sha256 = isolated.manifest_sha256.clone();
     inputs.cargo_lock_sha256 = isolated.cargo_lock_sha256.clone();
+    attach_rust_sources_digest(inputs, isolated.rust_sources_sha256.clone());
     if isolated.is_workspace || isolated.packages.len() > 1 {
         let mut members: Vec<String> = isolated
             .packages
@@ -1300,7 +1305,7 @@ fn safe_input_digests(
         }
     };
     InputDigests {
-        manifest_sha256: sha256_file(&cfg.manifest).unwrap_or_default(),
+        manifest_sha256: safe_manifest_sha256(&cfg.manifest).unwrap_or_default(),
         prelude_source,
         prelude_sha256: prelude_sha,
         helpers_sha256: BTreeMap::new(),
