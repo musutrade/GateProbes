@@ -1,10 +1,15 @@
 use crate::config::ResolvedVerifyConfig;
-use crate::coverage::{derive_site_matches_doc, scan_crate_derive_sites, DeriveSite};
-use crate::diagnostics::{detect_external_template_axioms, StructuredDiagnostic};
+use crate::coverage::{
+    derive_site_matches_doc, scan_crate_derive_sites, verify_llbc_native_clamp_calls, DeriveSite,
+    NativeClampAuditReport,
+};
+use crate::diagnostics::{
+    detect_external_template_axioms, DiagnosticStage, RootCauseCategory, StructuredDiagnostic,
+};
 use crate::process::{run_with_timeout, CommandOutput};
 use crate::runtime::{
     lean_sysroot_from_bin, run_in_readonly_runtime_sandbox, sha256_bytes, RuntimeBundleInspection,
-    RuntimeProfile, SandboxSpec,
+    RuntimeProfile, SandboxSpec, NATIVE_CLAMP_ADAPTER_LEAN,
 };
 use crate::toolchain::ResolvedToolchain;
 use anyhow::{bail, Context, Result};
@@ -67,6 +72,7 @@ pub struct HaxExtractOnly {
     pub assembly_error: Option<String>,
     pub external_def_diagnostics: Vec<StructuredDiagnostic>,
     pub rust_sources_sha256: BTreeMap<String, String>,
+    pub native_clamp_audit: Option<NativeClampAuditReport>,
 }
 
 #[derive(Debug)]
@@ -81,6 +87,7 @@ pub struct ExtractionResult {
     pub assembly_error: Option<String>,
     pub external_def_diagnostics: Vec<StructuredDiagnostic>,
     pub rust_sources_sha256: BTreeMap<String, String>,
+    pub native_clamp_audit: Option<NativeClampAuditReport>,
 }
 
 pub fn prepare_isolated_crate(
@@ -321,6 +328,7 @@ pub fn run_hax_extraction(
             assembly_error: None,
             external_def_diagnostics: Vec::new(),
             rust_sources_sha256,
+            native_clamp_audit: None,
         });
     }
 
@@ -341,6 +349,22 @@ pub fn run_hax_extraction(
                     assembly_error: Some(msg),
                     external_def_diagnostics: external_diags,
                     rust_sources_sha256,
+                    native_clamp_audit: None,
+                });
+            }
+            let (native_clamp_audit, clamp_err, clamp_diags) =
+                audit_native_clamp_if_enabled(&isolated.crate_dir, &crate_ns, cfg);
+            if let Some(msg) = clamp_err {
+                return Ok(HaxExtractOnly {
+                    extract_output,
+                    crate_namespace: crate_ns,
+                    extracted_lean: None,
+                    external_imports: Vec::new(),
+                    extracted_decls: Vec::new(),
+                    assembly_error: Some(msg),
+                    external_def_diagnostics: clamp_diags,
+                    rust_sources_sha256,
+                    native_clamp_audit,
                 });
             }
             Ok(HaxExtractOnly {
@@ -352,6 +376,7 @@ pub fn run_hax_extraction(
                 assembly_error: None,
                 external_def_diagnostics: Vec::new(),
                 rust_sources_sha256,
+                native_clamp_audit,
             })
         }
         Err(err) => Ok(HaxExtractOnly {
@@ -363,7 +388,56 @@ pub fn run_hax_extraction(
             assembly_error: Some(err.to_string()),
             external_def_diagnostics: Vec::new(),
             rust_sources_sha256,
+            native_clamp_audit: None,
         }),
+    }
+}
+
+fn audit_native_clamp_if_enabled(
+    crate_dir: &Path,
+    crate_ns: &str,
+    cfg: &ResolvedVerifyConfig,
+) -> (
+    Option<NativeClampAuditReport>,
+    Option<String>,
+    Vec<StructuredDiagnostic>,
+) {
+    if !cfg.runtime.native_clamp_adapter {
+        return (None, None, Vec::new());
+    }
+    match verify_llbc_native_clamp_calls(crate_dir, crate_ns) {
+        Ok(audit) if audit.llbc_verified => (Some(audit), None, Vec::new()),
+        Ok(audit) => {
+            let msg = if audit.rejected_calls.is_empty() {
+                "restricted `native_clamp_adapter` enabled, but Charon LLBC found zero verified static i64/u32 `core::cmp::Ord::clamp` call sites".to_string()
+            } else {
+                format!(
+                    "restricted `native_clamp_adapter` LLBC verification rejected disallowed clamp usage: {}",
+                    audit.rejected_calls.join("; ")
+                )
+            };
+            let diag = StructuredDiagnostic {
+                stage: DiagnosticStage::Assemble,
+                category: RootCauseCategory::AssemblyError,
+                message: msg.clone(),
+                span: None,
+                exit_code: None,
+                symbol: Some("core::cmp::Ord::clamp".to_string()),
+            };
+            (Some(audit), Some(msg), vec![diag])
+        }
+        Err(err) => {
+            let msg = format!("restricted `native_clamp_adapter` LLBC verification failed: {err}");
+            let diag = StructuredDiagnostic {
+                stage: DiagnosticStage::Assemble,
+                category: RootCauseCategory::AssemblyError,
+                message: msg.clone(),
+                span: None,
+                exit_code: None,
+                symbol: Some("core::cmp::Ord::clamp".to_string()),
+            };
+            (None, Some(msg), vec![diag])
+        }
     }
 }
 
@@ -426,17 +500,30 @@ pub fn run_extraction_and_lean(
             assembly_error: extracted.assembly_error,
             external_def_diagnostics: extracted.external_def_diagnostics,
             rust_sources_sha256: extracted.rust_sources_sha256,
+            native_clamp_audit: extracted.native_clamp_audit,
         });
     };
 
     let helper_refs: Vec<&str> = helper_texts.iter().map(String::as_str).collect();
-    let model = assemble_model_lean_with_imports(
+    let compat_adapter = if cfg.runtime.native_clamp_adapter
+        && runtime_inspection.report.native_clamp_adapter_enabled
+        && extracted
+            .native_clamp_audit
+            .as_ref()
+            .is_some_and(|a| a.llbc_verified)
+    {
+        Some(NATIVE_CLAMP_ADAPTER_LEAN)
+    } else {
+        None
+    };
+    let model = assemble_model_lean_with_adapter(
         prelude_text,
         &extracted.crate_namespace,
         &extracted_body,
         &extracted.external_imports,
         cfg.runtime.profile,
         &helper_refs,
+        compat_adapter,
     );
     let mut parts = vec![model.trim_end().to_string()];
     for spec in spec_texts {
@@ -497,6 +584,7 @@ pub fn run_extraction_and_lean(
         assembly_error: None,
         external_def_diagnostics: extracted.external_def_diagnostics,
         rust_sources_sha256: extracted.rust_sources_sha256,
+        native_clamp_audit: extracted.native_clamp_audit,
     })
 }
 
@@ -2157,6 +2245,28 @@ pub fn assemble_model_lean_with_imports(
     profile: RuntimeProfile,
     helpers: &[&str],
 ) -> String {
+    assemble_model_lean_with_adapter(
+        prelude,
+        crate_ns,
+        extracted_body,
+        external_imports,
+        profile,
+        helpers,
+        None,
+    )
+}
+
+/// Assemble `Model.lean` with an optional audited restricted compatibility adapter placed at root
+/// scope before `extracted_body` (only when `profile == RuntimeProfile::AeneasCore`).
+pub fn assemble_model_lean_with_adapter(
+    prelude: &str,
+    crate_ns: &str,
+    extracted_body: &str,
+    external_imports: &[String],
+    profile: RuntimeProfile,
+    helpers: &[&str],
+    compat_adapter: Option<&str>,
+) -> String {
     let (imports, prelude_rest) = merge_model_imports(prelude, external_imports, profile);
     let mut parts = Vec::new();
     if !imports.is_empty() {
@@ -2168,7 +2278,18 @@ pub fn assemble_model_lean_with_imports(
     if !trimmed_prelude.is_empty() {
         parts.push(trimmed_prelude.to_string());
     }
-    push_assembled_body(&mut parts, trimmed_prelude, crate_ns, extracted_body.trim());
+    let active_adapter = (profile == RuntimeProfile::AeneasCore)
+        .then_some(compat_adapter)
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    push_assembled_body(
+        &mut parts,
+        trimmed_prelude,
+        crate_ns,
+        extracted_body.trim(),
+        active_adapter,
+    );
     for helper in helpers {
         let trimmed = helper.trim();
         if !trimmed.is_empty() {
@@ -2200,8 +2321,16 @@ fn push_assembled_body(
     trimmed_prelude: &str,
     crate_ns: &str,
     trimmed_body: &str,
+    compat_adapter: Option<&str>,
 ) {
-    let ns_open = prelude_leaves_namespace_open(trimmed_prelude, crate_ns);
+    let mut ns_open = prelude_leaves_namespace_open(trimmed_prelude, crate_ns);
+    if let Some(adapter) = compat_adapter {
+        if ns_open {
+            parts.push(format!("end {crate_ns}"));
+            ns_open = false;
+        }
+        parts.push(adapter.to_string());
+    }
     if trimmed_body.starts_with(MODULE_MARKER_PREFIX) {
         if ns_open {
             parts.push(format!("end {crate_ns}"));
@@ -3390,5 +3519,39 @@ end demo
         let args = build_hax_args(&cfg);
         assert_eq!(args.first().map(String::as_str), Some("--offline"));
         assert_eq!(args.get(1).map(String::as_str), Some("hax"));
+    }
+
+    #[test]
+    fn model_assembly_places_audited_adapter_only_in_aeneas_core_at_root_scope() {
+        let adapter = crate::runtime::NATIVE_CLAMP_ADAPTER_LEAN;
+        let body = "-- [gp-module: demo.Extraction.Funs]\nnamespace demo\ndef f := 1\nend demo";
+        let aeneas_model = assemble_model_lean_with_adapter(
+            "import Aeneas\nimport CoreModels\nnamespace demo",
+            "demo",
+            body,
+            &[],
+            RuntimeProfile::AeneasCore,
+            &[],
+            Some(adapter),
+        );
+        let end_pos = aeneas_model.find("end demo").expect("close prelude ns");
+        let adapter_pos = aeneas_model
+            .find("CoreModels.core.cmp.Ord.clamp")
+            .expect("adapter included");
+        let body_pos = aeneas_model.find("-- [gp-module:").expect("body included");
+        assert!(end_pos < adapter_pos && adapter_pos < body_pos);
+
+        // MinimalPrelude MUST NEVER include the adapter even if passed Some(...)
+        let minimal_model = assemble_model_lean_with_adapter(
+            DEFAULT_PRELUDE,
+            "demo",
+            body,
+            &[],
+            RuntimeProfile::MinimalPrelude,
+            &[],
+            Some(adapter),
+        );
+        assert!(!minimal_model.contains("CoreModels.core.cmp.Ord.clamp"));
+        assert!(!minimal_model.contains("GateProbesCompat"));
     }
 }

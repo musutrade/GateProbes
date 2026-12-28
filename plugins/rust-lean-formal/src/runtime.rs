@@ -23,6 +23,35 @@ pub const RUNTIME_MANIFEST_SCHEMA: &str = "gateprobes-lean-runtime/v1";
 pub const TOOL_LOCK_SCHEMA: &str = "gateprobes-tool-lock/v1";
 const PROBE_TIMEOUT_SECS: u64 = 60;
 
+pub const NATIVE_CLAMP_ADAPTER_ID: &str = "core_cmp_ord_clamp_i64_u32_v1";
+pub const TRUSTED_NATIVE_CLAMP_RUNTIME_MANIFEST_SHA256: &str =
+    "862aa8d5952c4fbc2560d2326be629b96f88ff206f9cd7418d54b3151cff8571";
+pub const TRUSTED_NATIVE_CLAMP_RUNTIME_BUNDLE_SHA256: &str =
+    "ce0625e1847eab76e363148ebd73828e147ee21a633bb6ce7da1cc23cda6f960";
+const TRUSTED_NATIVE_CLAMP_LEAN_VERSION: &str = "4.36.0";
+const TRUSTED_NATIVE_CLAMP_AENEAS_REV: &str = "cfd79c8dfbf5c40cce1fb0bcf0cd0698ba648139";
+const TRUSTED_NATIVE_CLAMP_HAX_LEAN_REV: &str = "4ab7afa35b8f0e0d7902d7c660875d93af4ad88e";
+
+pub const NATIVE_CLAMP_ADAPTER_LEAN: &str = "\
+-- GateProbes audited restricted adapter: core_cmp_ord_clamp_i64_u32_v1
+inductive GateProbesCompat.NativeClamp.ClampScope : {T : Type} → CoreModels.core.cmp.Ord T → Prop where
+  | i64 : GateProbesCompat.NativeClamp.ClampScope CoreModels.core.I64.Insts.CoreCmpOrd
+  | u32 : GateProbesCompat.NativeClamp.ClampScope CoreModels.core.U32.Insts.CoreCmpOrd
+attribute [class] GateProbesCompat.NativeClamp.ClampScope
+attribute [instance] GateProbesCompat.NativeClamp.ClampScope.i64 GateProbesCompat.NativeClamp.ClampScope.u32
+
+abbrev CoreModels.core.cmp.Ord.clamp {T : Type} (o : CoreModels.core.cmp.Ord T)
+    [GateProbesCompat.NativeClamp.ClampScope o] :=
+  CoreModels.core.cmp.clamp o
+";
+
+pub const NATIVE_CLAMP_ADAPTER_SHA256: &str =
+    "8fa2edbe832ca28420c69ffc9576b049cd3e2ed6bc14eeb777b48e1bea3bf549";
+
+pub fn native_clamp_adapter_sha256() -> String {
+    sha256_bytes(NATIVE_CLAMP_ADAPTER_LEAN.as_bytes())
+}
+
 pub const AENEAS_CORE_PRELUDE: &str = "\
 import Aeneas
 import CoreModels
@@ -105,6 +134,9 @@ pub struct RuntimeConfig {
     #[serde(default)]
     pub required_symbols: Vec<String>,
     pub tool_lock: Option<PathBuf>,
+    #[serde(default)]
+    pub native_clamp_adapter: bool,
+    pub native_clamp_adapter_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +154,8 @@ pub struct ResolvedRuntimeConfig {
     pub required_symbols: Vec<String>,
     pub tool_lock_path: Option<PathBuf>,
     pub tool_lock_sha256: Option<String>,
+    pub native_clamp_adapter: bool,
+    pub native_clamp_adapter_sha256: Option<String>,
 }
 
 impl Default for ResolvedRuntimeConfig {
@@ -146,6 +180,8 @@ impl ResolvedRuntimeConfig {
             required_symbols: Vec::new(),
             tool_lock_path: None,
             tool_lock_sha256: None,
+            native_clamp_adapter: false,
+            native_clamp_adapter_sha256: None,
         }
     }
 }
@@ -212,6 +248,12 @@ pub struct RuntimeProbeReport {
     pub bundle_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_lock_sha256: Option<String>,
+    #[serde(default)]
+    pub native_clamp_adapter_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_clamp_adapter_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_clamp_adapter_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_file_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -297,6 +339,11 @@ pub fn resolve_runtime_config(
         .as_deref()
         .map(|p| resolve_relative(base_dir, p));
     let (tool_lock_path, tool_lock_sha256) = resolve_tool_lock(base_dir, raw.tool_lock.as_deref())?;
+    if !raw.native_clamp_adapter && raw.native_clamp_adapter_sha256.is_some() {
+        bail!(
+            "`[runtime].native_clamp_adapter_sha256` cannot be set when `native_clamp_adapter = false`"
+        );
+    }
     let required_modules = merge_unique(&profile.default_required_modules(), &raw.required_modules);
     let required_packages =
         merge_unique(&profile.default_required_packages(), &raw.required_packages);
@@ -315,6 +362,8 @@ pub fn resolve_runtime_config(
         required_symbols: raw.required_symbols.clone(),
         tool_lock_path,
         tool_lock_sha256,
+        native_clamp_adapter: raw.native_clamp_adapter,
+        native_clamp_adapter_sha256: raw.native_clamp_adapter_sha256.clone(),
     })
 }
 
@@ -407,6 +456,15 @@ fn inspect_minimal_prelude(
     let mut errors = Vec::new();
     let mut diagnostics = Vec::new();
 
+    if cfg.native_clamp_adapter {
+        push_runtime_error(
+            RootCauseCategory::RuntimeDigestMismatch,
+            "restricted `native_clamp_adapter` is forbidden under `minimal_prelude`; requires audited frozen `aeneas_core` runtime".to_string(),
+            &mut errors,
+            &mut diagnostics,
+        );
+    }
+
     if let Some(expected) = &cfg.pinned_bundle_sha256 {
         if expected != &bundle_sha {
             let msg = format!(
@@ -447,6 +505,9 @@ fn inspect_minimal_prelude(
         manifest_sha256: None,
         bundle_sha256: Some(bundle_sha),
         tool_lock_sha256: cfg.tool_lock_sha256.clone(),
+        native_clamp_adapter_enabled: false,
+        native_clamp_adapter_id: None,
+        native_clamp_adapter_sha256: None,
         verified_file_count: None,
         bundle_digest_ms: Some(digest_ms),
         lean_toolchain: None,
@@ -574,6 +635,14 @@ fn inspect_frozen_v1_bundle(
         &mut errors,
         &mut diagnostics,
     );
+    let adapter_binding_ok = validate_native_clamp_adapter_binding(
+        cfg,
+        manifest_sha.as_deref(),
+        actual_bundle_sha.as_deref(),
+        &manifest,
+        &mut errors,
+        &mut diagnostics,
+    );
 
     let lean_path_entries = if safe_lib_rel.is_some() && lib_dir.is_dir() {
         vec![lib_dir.clone()]
@@ -583,6 +652,7 @@ fn inspect_frozen_v1_bundle(
     let missing_modules = find_missing_module_oleans(&effective_modules, &lean_path_entries);
     record_missing_modules(&missing_modules, &mut errors, &mut diagnostics);
 
+    let effective_symbols = effective_probe_symbols(cfg);
     let probe = run_lean_import_and_symbol_probe(
         lean_bin,
         bwrap_bin,
@@ -590,10 +660,14 @@ fn inspect_frozen_v1_bundle(
         safe_lib_rel.as_ref().map(|_| root),
         safe_lib_rel.as_ref().map(|_| manifest.lib_dir.as_str()),
         &effective_modules,
-        &cfg.required_symbols,
+        &effective_symbols,
         None,
     );
     merge_probe_into_errors(&probe, &mut errors, &mut diagnostics);
+
+    let adapter_enabled = cfg.native_clamp_adapter && adapter_binding_ok;
+    let adapter_id = adapter_enabled.then(|| NATIVE_CLAMP_ADAPTER_ID.to_string());
+    let adapter_sha = adapter_enabled.then(native_clamp_adapter_sha256);
 
     let report = RuntimeProbeReport {
         profile: RuntimeProfile::AeneasCore,
@@ -605,6 +679,9 @@ fn inspect_frozen_v1_bundle(
         manifest_sha256: manifest_sha,
         bundle_sha256: actual_bundle_sha.or(Some(manifest.bundle_sha256)),
         tool_lock_sha256: cfg.tool_lock_sha256.clone(),
+        native_clamp_adapter_enabled: adapter_enabled,
+        native_clamp_adapter_id: adapter_id,
+        native_clamp_adapter_sha256: adapter_sha,
         verified_file_count: Some(verified_files),
         bundle_digest_ms: Some(digest_ms),
         lean_toolchain: Some(manifest.lean.version),
@@ -684,6 +761,9 @@ fn failed_v1_inspection(
             manifest_sha256: manifest_sha,
             bundle_sha256: None,
             tool_lock_sha256: None,
+            native_clamp_adapter_enabled: false,
+            native_clamp_adapter_id: None,
+            native_clamp_adapter_sha256: None,
             verified_file_count: None,
             bundle_digest_ms: None,
             lean_toolchain: None,
@@ -1195,6 +1275,132 @@ fn verify_v1_pins(
     );
 }
 
+fn effective_probe_symbols(cfg: &ResolvedRuntimeConfig) -> Vec<String> {
+    if !cfg.native_clamp_adapter {
+        return cfg.required_symbols.clone();
+    }
+    let mandatory = [
+        "core.cmp.clamp core.I64.Insts.CoreCmpOrd".to_string(),
+        "core.cmp.clamp core.U32.Insts.CoreCmpOrd".to_string(),
+    ];
+    merge_unique(&mandatory, &cfg.required_symbols)
+}
+
+fn validate_native_clamp_adapter_binding(
+    cfg: &ResolvedRuntimeConfig,
+    actual_manifest_sha: Option<&str>,
+    actual_bundle_sha: Option<&str>,
+    manifest: &FrozenRuntimeManifest,
+    errors: &mut Vec<String>,
+    diagnostics: &mut Vec<StructuredDiagnostic>,
+) -> bool {
+    if !cfg.native_clamp_adapter {
+        return false;
+    }
+    let before = errors.len();
+    check_exact_adapter_pin(
+        "contract pinned runtime manifest_sha256 for native_clamp_adapter",
+        TRUSTED_NATIVE_CLAMP_RUNTIME_MANIFEST_SHA256,
+        cfg.pinned_manifest_sha256.as_deref(),
+        errors,
+        diagnostics,
+    );
+    check_exact_adapter_pin(
+        "contract pinned runtime bundle_sha256 for native_clamp_adapter",
+        TRUSTED_NATIVE_CLAMP_RUNTIME_BUNDLE_SHA256,
+        cfg.pinned_bundle_sha256.as_deref(),
+        errors,
+        diagnostics,
+    );
+    check_exact_adapter_pin(
+        "inspected runtime manifest_sha256 for native_clamp_adapter",
+        TRUSTED_NATIVE_CLAMP_RUNTIME_MANIFEST_SHA256,
+        actual_manifest_sha,
+        errors,
+        diagnostics,
+    );
+    check_exact_adapter_pin(
+        "inspected runtime bundle_sha256 for native_clamp_adapter",
+        TRUSTED_NATIVE_CLAMP_RUNTIME_BUNDLE_SHA256,
+        actual_bundle_sha,
+        errors,
+        diagnostics,
+    );
+    validate_native_clamp_manifest_versions(manifest, errors, diagnostics);
+    let computed_sha = native_clamp_adapter_sha256();
+    check_exact_adapter_pin(
+        "built-in native_clamp_adapter SHA-256 self-check",
+        NATIVE_CLAMP_ADAPTER_SHA256,
+        Some(computed_sha.as_str()),
+        errors,
+        diagnostics,
+    );
+    check_exact_adapter_pin(
+        "contract native_clamp_adapter_sha256",
+        NATIVE_CLAMP_ADAPTER_SHA256,
+        cfg.native_clamp_adapter_sha256.as_deref(),
+        errors,
+        diagnostics,
+    );
+    errors.len() == before
+}
+
+fn validate_native_clamp_manifest_versions(
+    manifest: &FrozenRuntimeManifest,
+    errors: &mut Vec<String>,
+    diagnostics: &mut Vec<StructuredDiagnostic>,
+) {
+    check_exact_adapter_pin(
+        "runtime manifest lean.version for native_clamp_adapter",
+        TRUSTED_NATIVE_CLAMP_LEAN_VERSION,
+        Some(manifest.lean.version.as_str()),
+        errors,
+        diagnostics,
+    );
+    let aeneas_rev = manifest
+        .packages
+        .get("aeneas")
+        .and_then(|p| p.rev.as_deref());
+    check_exact_adapter_pin(
+        "runtime manifest aeneas rev for native_clamp_adapter",
+        TRUSTED_NATIVE_CLAMP_AENEAS_REV,
+        aeneas_rev,
+        errors,
+        diagnostics,
+    );
+    let hax_rev = manifest
+        .packages
+        .get("hax-lean")
+        .and_then(|p| p.rev.as_deref());
+    check_exact_adapter_pin(
+        "runtime manifest hax-lean rev for native_clamp_adapter",
+        TRUSTED_NATIVE_CLAMP_HAX_LEAN_REV,
+        hax_rev,
+        errors,
+        diagnostics,
+    );
+}
+
+fn check_exact_adapter_pin(
+    label: &str,
+    expected: &str,
+    actual: Option<&str>,
+    errors: &mut Vec<String>,
+    diagnostics: &mut Vec<StructuredDiagnostic>,
+) {
+    if actual != Some(expected) {
+        push_runtime_error(
+            RootCauseCategory::RuntimeDigestMismatch,
+            format!(
+                "{label} mismatch: expected `{expected}`, got `{}`",
+                actual.unwrap_or("<missing>")
+            ),
+            errors,
+            diagnostics,
+        );
+    }
+}
+
 fn inspect_legacy_lake_bundle(
     cfg: &ResolvedRuntimeConfig,
     root: &Path,
@@ -1204,6 +1410,14 @@ fn inspect_legacy_lake_bundle(
 ) -> RuntimeBundleInspection {
     let mut errors = Vec::new();
     let mut diagnostics = Vec::new();
+    if cfg.native_clamp_adapter {
+        push_runtime_error(
+            RootCauseCategory::RuntimeDigestMismatch,
+            "restricted `native_clamp_adapter` requires a frozen `gateprobes-lean-runtime/v1` runtime bundle".to_string(),
+            &mut errors,
+            &mut diagnostics,
+        );
+    }
     let manifest_path = root.join("lake-manifest.json");
     let (manifest_sha, declared_packages, manifest_entries) =
         read_lake_manifest(&manifest_path, &mut errors, &mut diagnostics);
@@ -1275,6 +1489,9 @@ fn inspect_legacy_lake_bundle(
         manifest_sha256: manifest_sha,
         bundle_sha256: bundle_sha,
         tool_lock_sha256: cfg.tool_lock_sha256.clone(),
+        native_clamp_adapter_enabled: false,
+        native_clamp_adapter_id: None,
+        native_clamp_adapter_sha256: None,
         verified_file_count: None,
         bundle_digest_ms: Some(digest_ms),
         lean_toolchain,
@@ -1315,6 +1532,9 @@ fn empty_failed_inspection(
             manifest_sha256: None,
             bundle_sha256: None,
             tool_lock_sha256: None,
+            native_clamp_adapter_enabled: false,
+            native_clamp_adapter_id: None,
+            native_clamp_adapter_sha256: None,
             verified_file_count: None,
             bundle_digest_ms: None,
             lean_toolchain: None,
@@ -2645,5 +2865,91 @@ mod tests {
         );
         assert!(work_dir.join("writable_ok").is_file());
         assert!(!rt_root.join("lib/lean/mutated").exists());
+    }
+
+    #[test]
+    fn native_clamp_adapter_pins_enforce_aeneas_core_digests_and_forbid_minimal_or_tamper() {
+        assert_eq!(native_clamp_adapter_sha256(), NATIVE_CLAMP_ADAPTER_SHA256);
+
+        let dir = tempdir().unwrap();
+        // Setting adapter sha without enabling flag must fail
+        let bad_sha_only = RuntimeConfig {
+            profile: Some(RuntimeProfile::AeneasCore),
+            native_clamp_adapter: false,
+            native_clamp_adapter_sha256: Some(NATIVE_CLAMP_ADAPTER_SHA256.to_string()),
+            ..RuntimeConfig::default()
+        };
+        assert!(resolve_runtime_config(dir.path(), None, &bad_sha_only, None, None).is_err());
+
+        // MinimalPrelude must reject native_clamp_adapter = true
+        let mut min_cfg = ResolvedRuntimeConfig::for_profile(RuntimeProfile::MinimalPrelude);
+        min_cfg.native_clamp_adapter = true;
+        min_cfg.native_clamp_adapter_sha256 = Some(NATIVE_CLAMP_ADAPTER_SHA256.to_string());
+        let min_insp = inspect_and_probe_runtime(
+            &min_cfg,
+            None,
+            None,
+            &BTreeMap::new(),
+            None,
+            &HostToolVersions::default(),
+            VerificationMode::Critical,
+            &[],
+        );
+        assert!(!min_insp.report.healthy);
+        assert!(!min_insp.report.native_clamp_adapter_enabled);
+        assert!(min_insp
+            .report
+            .errors
+            .iter()
+            .any(|e| e.contains("minimal_prelude")));
+
+        // Frozen v1 bundle with wrong runtime manifest/bundle SHA or tampered adapter SHA must fail
+        let fake_bundle = dir.path().join("fake_bundle");
+        fs::create_dir_all(fake_bundle.join("lib/lean")).unwrap();
+        fs::create_dir_all(fake_bundle.join("manifests")).unwrap();
+        fs::write(fake_bundle.join("files.sha256"), "").unwrap();
+        let empty_sha = sha256_bytes(b"");
+        let manifest = serde_json::json!({
+            "schema": RUNTIME_MANIFEST_SCHEMA,
+            "profile": "aeneas_core",
+            "lib_dir": "lib/lean",
+            "lean": { "version": "4.36.0" },
+            "lake": { "version": "5.0.0" },
+            "packages": {
+                "aeneas": { "rev": TRUSTED_NATIVE_CLAMP_AENEAS_REV, "version": "build-cfd79c8" },
+                "hax-lean": { "rev": TRUSTED_NATIVE_CLAMP_HAX_LEAN_REV, "version": "v0.3.46" }
+            },
+            "files_sha256": "files.sha256",
+            "bundle_sha256": empty_sha
+        });
+        fs::write(
+            fake_bundle.join("runtime-manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let mut rt_cfg = ResolvedRuntimeConfig::for_profile(RuntimeProfile::AeneasCore);
+        rt_cfg.bundle_dir = Some(fake_bundle);
+        rt_cfg.native_clamp_adapter = true;
+        rt_cfg.native_clamp_adapter_sha256 = Some("0".repeat(64));
+        rt_cfg.pinned_manifest_sha256 = Some("1".repeat(64));
+        rt_cfg.pinned_bundle_sha256 = Some("2".repeat(64));
+        let bad_insp = inspect_and_probe_runtime(
+            &rt_cfg,
+            None,
+            None,
+            &BTreeMap::new(),
+            None,
+            &HostToolVersions::default(),
+            VerificationMode::Critical,
+            &[],
+        );
+        assert!(!bad_insp.report.healthy);
+        assert!(!bad_insp.report.native_clamp_adapter_enabled);
+        let joined = bad_insp.report.errors.join("\n");
+        assert!(joined.contains("contract pinned runtime manifest_sha256 for native_clamp_adapter"));
+        assert!(joined.contains("contract pinned runtime bundle_sha256 for native_clamp_adapter"));
+        assert!(joined.contains("inspected runtime manifest_sha256 for native_clamp_adapter"));
+        assert!(joined.contains("contract native_clamp_adapter_sha256"));
     }
 }

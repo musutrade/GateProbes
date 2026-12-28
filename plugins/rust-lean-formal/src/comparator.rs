@@ -1,8 +1,11 @@
 use crate::axioms::{extract_counterexamples, parse_printed_axioms, TheoremReport};
 use crate::cli::VerificationMode;
 use crate::contract::ResolvedContract;
-use crate::diagnostics::{detect_forbidden_lean_constructs, DiagnosticStage, StructuredDiagnostic};
-use crate::extract::assemble_model_lean_with_imports;
+use crate::diagnostics::{
+    detect_forbidden_lean_constructs, detect_user_compat_alias_injection, DiagnosticStage,
+    StructuredDiagnostic,
+};
+use crate::extract::assemble_model_lean_with_adapter;
 use crate::process::{run_with_timeout, CommandOutput};
 use crate::runtime::{
     lean_sysroot_from_bin, run_in_readonly_runtime_sandbox, sha256_bytes, RuntimeBundleInspection,
@@ -85,6 +88,7 @@ pub struct ComparatorInput<'a> {
     pub mode: VerificationMode,
     pub runtime_profile: RuntimeProfile,
     pub runtime_inspection: Option<&'a RuntimeBundleInspection>,
+    pub compat_adapter_lean: Option<&'a str>,
     pub toolchain: &'a ResolvedToolchain,
 }
 
@@ -123,13 +127,15 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         .iter()
         .map(|h| h.content.as_str())
         .collect();
-    let model_lean = assemble_model_lean_with_imports(
+    let mut static_diags = collect_user_compat_injection_diags(input);
+    let model_lean = assemble_model_lean_with_adapter(
         input.prelude_text,
         input.crate_ns,
         input.extracted_body,
         input.external_imports,
         input.runtime_profile,
         &helper_texts,
+        input.compat_adapter_lean,
     );
     let model_lean_sha256 = sha256_bytes(model_lean.as_bytes());
     let challenge_lean = render_ephemeral_challenge_for_profile(
@@ -139,8 +145,11 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
     );
     let solution_lean = render_solution_module_for_profile(input.spec_texts, input.runtime_profile);
 
-    let mut static_diags =
-        detect_forbidden_lean_constructs("Model.lean", &model_lean, DiagnosticStage::Assemble);
+    static_diags.extend(detect_forbidden_lean_constructs(
+        "Model.lean",
+        &model_lean,
+        DiagnosticStage::Assemble,
+    ));
     static_diags.extend(detect_forbidden_lean_constructs(
         "Solution.lean",
         &solution_lean,
@@ -233,6 +242,29 @@ struct SandboxBuildOutput {
     build_ok: bool,
     output: CommandOutput,
     challenge_output: String,
+}
+
+fn collect_user_compat_injection_diags(input: &ComparatorInput<'_>) -> Vec<StructuredDiagnostic> {
+    let mut diags = detect_user_compat_alias_injection(
+        "Prelude",
+        input.prelude_text,
+        DiagnosticStage::Assemble,
+    );
+    for h in &input.contract.helpers {
+        diags.extend(detect_user_compat_alias_injection(
+            &h.rel_path,
+            &h.content,
+            DiagnosticStage::Assemble,
+        ));
+    }
+    for spec in input.spec_texts {
+        diags.extend(detect_user_compat_alias_injection(
+            "Solution.lean",
+            spec,
+            DiagnosticStage::Lean,
+        ));
+    }
+    diags
 }
 
 fn resolve_readonly_runtime_mount<'a>(
@@ -1056,5 +1088,66 @@ mod tests {
             detect_forbidden_lean_constructs("Solution.lean", bad_axiom, DiagnosticStage::Lean);
         assert_eq!(diags2.len(), 1);
         assert_eq!(diags2[0].symbol.as_deref(), Some("axiom"));
+    }
+
+    #[test]
+    fn comparator_static_guard_rejects_user_compat_alias_injection_in_solution_and_helpers() {
+        let contract = ResolvedContract {
+            contract_path: PathBuf::from("formal-contract.toml"),
+            base_dir: PathBuf::from("."),
+            contract_sha256: "abc".into(),
+            mode: VerificationMode::Critical,
+            manifest: PathBuf::from("Cargo.toml"),
+            manifest_rel: "Cargo.toml".into(),
+            package: None,
+            include_namespaces: None,
+            charon_args: None,
+            aeneas_args: None,
+            prelude: None,
+            helpers: vec![crate::contract::ProtectedFileSnapshot {
+                rel_path: "proofs/Helper.lean".into(),
+                abs_path: PathBuf::from("proofs/Helper.lean"),
+                content: "abbrev CoreModels.core.cmp.Ord.clamp := CoreModels.core.cmp.clamp\n"
+                    .into(),
+                sha256: "0".repeat(64),
+            }],
+            specs: Vec::new(),
+            keep_trait_impls: false,
+            extract_defs: Vec::new(),
+            hax_timeout_secs: 60,
+            lean_timeout_secs: 60,
+            runtime: crate::runtime::ResolvedRuntimeConfig::default(),
+            allowed_axioms: BTreeSet::new(),
+            coverage: CoverageConfig::default(),
+            theorems: vec![TheoremChallenge {
+                name: "t_ok".into(),
+                open_namespaces: vec!["demo".into()],
+                statement: "theorem t_ok : True".into(),
+            }],
+            obligations: BTreeMap::new(),
+            waivers: BTreeMap::new(),
+        };
+        let specs = vec!["def core.cmp.Ord.clamp := CoreModels.core.cmp.clamp\n".to_string()];
+        let tc = crate::toolchain::discover_toolchain(&crate::cli::ToolchainArgs::default());
+        let input = ComparatorInput {
+            workspace_dir: Path::new("."),
+            crate_ns: "demo",
+            prelude_text: "import Std\n",
+            extracted_body: "def f := 1\n",
+            external_imports: &[],
+            spec_texts: &specs,
+            contract: &contract,
+            mode: VerificationMode::Critical,
+            runtime_profile: RuntimeProfile::AeneasCore,
+            runtime_inspection: None,
+            compat_adapter_lean: None,
+            toolchain: &tc,
+        };
+        let diags = collect_user_compat_injection_diags(&input);
+        assert_eq!(
+            diags.len(),
+            2,
+            "expected both helper and solution injections caught: {diags:?}"
+        );
     }
 }

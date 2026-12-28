@@ -11,19 +11,23 @@ use crate::contract::{
 };
 use crate::coverage::{
     build_lean_const_map, evaluate_obligation_coverage, parse_charon_llbc_with_context,
-    scan_rust_crate_full, CoverageEvalInput, CoverageReport, PendingObligation,
+    scan_rust_crate_full, CoverageEvalInput, CoverageReport, NativeClampAuditReport,
+    PendingObligation,
 };
 use crate::diagnostics::{
     classify_extract_diagnostics, classify_lean_diagnostics, detect_forbidden_lean_constructs,
-    DiagnosticStage, RootCauseCategory, SourceSpan, StageBreakdown, StageOutcome,
-    StructuredDiagnostic,
+    detect_user_compat_alias_injection, DiagnosticStage, RootCauseCategory, SourceSpan,
+    StageBreakdown, StageOutcome, StructuredDiagnostic,
 };
 use crate::extract::{
     prepare_isolated_crate, run_extraction_and_lean, run_hax_extraction, ExtractedLeanDecl,
     ExtractionResult,
 };
 use crate::process::tail_chars;
-use crate::runtime::{sha256_bytes, RuntimeBundleInspection, RuntimeProbeReport, RuntimeProfile};
+use crate::runtime::{
+    sha256_bytes, RuntimeBundleInspection, RuntimeProbeReport, RuntimeProfile,
+    NATIVE_CLAMP_ADAPTER_LEAN,
+};
 use crate::toolchain::{
     discover_toolchain, run_doctor_with_inspection, DoctorReport, ResolvedToolchain,
 };
@@ -64,6 +68,8 @@ pub struct VerifyReport {
     pub comparator: Option<ComparatorReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage: Option<CoverageReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_clamp_audit: Option<NativeClampAuditReport>,
     #[serde(default)]
     pub pending_obligations: Vec<PendingObligation>,
 }
@@ -96,6 +102,12 @@ pub struct InputDigests {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_lock_sha256: Option<String>,
     pub toolchain_digest_sha256: String,
+    #[serde(default)]
+    pub native_clamp_adapter_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_clamp_adapter_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_clamp_adapter_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -245,6 +257,9 @@ fn build_initial_inputs(
             .clone()
             .or_else(|| doctor.tool_lock_sha256.clone()),
         toolchain_digest_sha256: doctor.toolchain_digest_sha256.clone(),
+        native_clamp_adapter_enabled: runtime.native_clamp_adapter_enabled,
+        native_clamp_adapter_id: runtime.native_clamp_adapter_id.clone(),
+        native_clamp_adapter_sha256: runtime.native_clamp_adapter_sha256.clone(),
     })
 }
 
@@ -330,10 +345,19 @@ fn run_strict_or_critical(
             extracted.extract_output,
             extracted.assembly_error,
             extracted.external_def_diagnostics,
+            extracted.native_clamp_audit,
         ));
     };
 
     ctx.inputs.extracted_lean_sha256 = Some(sha256_bytes(extracted_body.as_bytes()));
+
+    let compat_adapter_lean = (ctx.cfg.runtime.native_clamp_adapter
+        && ctx.runtime_inspection.report.native_clamp_adapter_enabled
+        && extracted
+            .native_clamp_audit
+            .as_ref()
+            .is_some_and(|a| a.llbc_verified))
+    .then_some(NATIVE_CLAMP_ADAPTER_LEAN);
 
     let cmp = run_lake_comparator(&ComparatorInput {
         workspace_dir: isolated._temp.path(),
@@ -346,6 +370,7 @@ fn run_strict_or_critical(
         mode: ctx.cfg.mode,
         runtime_profile: ctx.cfg.runtime.profile,
         runtime_inspection: Some(&ctx.runtime_inspection),
+        compat_adapter_lean,
         toolchain: ctx.toolchain,
     })?;
     ctx.inputs.model_lean_sha256 = Some(cmp.report.model_lean_sha256.clone());
@@ -367,6 +392,7 @@ fn run_strict_or_critical(
         extract_code,
         cmp,
         coverage,
+        extracted.native_clamp_audit,
     ))
 }
 
@@ -380,6 +406,7 @@ fn build_strict_extract_or_assemble_failure(
     extract_output: crate::process::CommandOutput,
     assembly_error: Option<String>,
     external_diags: Vec<StructuredDiagnostic>,
+    native_clamp_audit: Option<NativeClampAuditReport>,
 ) -> VerifyReport {
     let needs_lean_kernel = ctx.cfg.mode.is_strict_or_higher();
     let needs_nanoda = ctx.cfg.mode == VerificationMode::Critical;
@@ -423,6 +450,7 @@ fn build_strict_extract_or_assemble_failure(
         ctx.baseline_audit,
         None,
         None,
+        native_clamp_audit,
         Vec::new(),
         contract.theorems.len(),
     )
@@ -435,6 +463,7 @@ fn assemble_strict_report(
     extract_code: Option<i32>,
     cmp: ComparatorOutcome,
     coverage: Option<CoverageReport>,
+    native_clamp_audit: Option<NativeClampAuditReport>,
 ) -> VerifyReport {
     let mut errors = cmp.report.errors.clone();
     let mut pending = Vec::new();
@@ -483,6 +512,7 @@ fn assemble_strict_report(
         ctx.baseline_audit,
         Some(cmp.report),
         coverage,
+        native_clamp_audit,
         pending,
         contract.theorems.len(),
     )
@@ -779,6 +809,24 @@ fn run_lightweight(
     spec_texts: &[String],
 ) -> Result<VerifyReport> {
     let required_theorems = resolve_theorems(ctx.cfg, spec_texts);
+    let injection_diags =
+        collect_lightweight_compat_injection_diags(prelude_text, helper_texts, spec_texts);
+    if !injection_diags.is_empty() {
+        let errors: Vec<String> = injection_diags.iter().map(|d| d.message.clone()).collect();
+        let diag_text = errors.join("\n");
+        return Ok(build_early_failure(
+            ctx.cfg,
+            ctx.cfg.package.as_deref().unwrap_or("unknown"),
+            ctx.inputs,
+            ctx.doctor,
+            ctx.runtime_inspection.report,
+            ctx.baseline_audit,
+            required_theorems.len(),
+            errors,
+            injection_diags,
+            diag_text,
+        ));
+    }
     let isolated = prepare_isolated_crate(&ctx.cfg.manifest, ctx.cfg.package.as_deref())?;
     let crate_name = isolated.crate_name.clone();
     let result = run_extraction_and_lean(
@@ -806,6 +854,30 @@ fn run_lightweight(
         &required_theorems,
         result,
     ))
+}
+
+fn collect_lightweight_compat_injection_diags(
+    prelude_text: &str,
+    helper_texts: &[String],
+    spec_texts: &[String],
+) -> Vec<StructuredDiagnostic> {
+    let mut diags =
+        detect_user_compat_alias_injection("Prelude", prelude_text, DiagnosticStage::Assemble);
+    for helper in helper_texts {
+        diags.extend(detect_user_compat_alias_injection(
+            "Helper.lean",
+            helper,
+            DiagnosticStage::Assemble,
+        ));
+    }
+    for spec in spec_texts {
+        diags.extend(detect_user_compat_alias_injection(
+            "Solution.lean",
+            spec,
+            DiagnosticStage::Lean,
+        ));
+    }
+    diags
 }
 
 fn build_lightweight_report(
@@ -840,6 +912,7 @@ fn build_lightweight_report(
             ctx.baseline_audit,
             None,
             None,
+            result.native_clamp_audit,
             Vec::new(),
             required_theorems.len(),
         );
@@ -875,6 +948,7 @@ fn build_lightweight_report(
             ctx.baseline_audit,
             None,
             None,
+            result.native_clamp_audit,
             Vec::new(),
             required_theorems.len(),
         );
@@ -919,6 +993,7 @@ fn finalize_lightweight_lean(
             ctx.baseline_audit,
             None,
             None,
+            result.native_clamp_audit,
             Vec::new(),
             required_theorems.len(),
         );
@@ -1001,6 +1076,7 @@ fn finalize_lightweight_lean(
         ctx.baseline_audit,
         None,
         None,
+        result.native_clamp_audit,
         Vec::new(),
         required_theorems.len(),
     )
@@ -1103,6 +1179,9 @@ fn safe_input_digests(
             .clone()
             .or_else(|| doctor.tool_lock_sha256.clone()),
         toolchain_digest_sha256: doctor.toolchain_digest_sha256.clone(),
+        native_clamp_adapter_enabled: runtime.native_clamp_adapter_enabled,
+        native_clamp_adapter_id: runtime.native_clamp_adapter_id.clone(),
+        native_clamp_adapter_sha256: runtime.native_clamp_adapter_sha256.clone(),
     }
 }
 
@@ -1243,6 +1322,7 @@ fn build_early_failure(
         baseline_audit,
         None,
         None,
+        None,
         Vec::new(),
         required_count,
     )
@@ -1267,6 +1347,7 @@ fn build_report_from_parts(
     baseline_audit: Option<BaselineAudit>,
     comparator: Option<ComparatorReport>,
     coverage: Option<CoverageReport>,
+    native_clamp_audit: Option<NativeClampAuditReport>,
     pending_obligations: Vec<PendingObligation>,
     required_theorems: usize,
 ) -> VerifyReport {
@@ -1328,6 +1409,7 @@ fn build_report_from_parts(
         baseline_audit,
         comparator,
         coverage,
+        native_clamp_audit,
         pending_obligations,
     }
 }

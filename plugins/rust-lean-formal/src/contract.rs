@@ -3,7 +3,9 @@ use crate::cli::VerificationMode;
 use crate::config::{
     AxiomsConfig, CrateConfig, LeanConfig, DEFAULT_HAX_TIMEOUT_SECS, DEFAULT_LEAN_TIMEOUT_SECS,
 };
-use crate::diagnostics::{detect_forbidden_lean_constructs, DiagnosticStage};
+use crate::diagnostics::{
+    detect_forbidden_lean_constructs, detect_user_compat_alias_injection, DiagnosticStage,
+};
 use crate::runtime::{
     resolve_runtime_config, ResolvedRuntimeConfig, RuntimeConfig, RuntimeProfile,
 };
@@ -688,6 +690,24 @@ fn check_runtime_against_baseline(
         cand_rt.tool_lock_sha256.as_deref(),
         violations,
     );
+    if cand_rt.native_clamp_adapter != base_rt.native_clamp_adapter {
+        if base_rt.native_clamp_adapter {
+            violations.push(
+                "runtime `native_clamp_adapter` disabled relative to trusted baseline".to_string(),
+            );
+        } else {
+            violations.push(
+                "runtime `native_clamp_adapter` enabled without approval in trusted baseline"
+                    .to_string(),
+            );
+        }
+    }
+    check_pinned_opt(
+        "runtime native_clamp_adapter_sha256",
+        base_rt.native_clamp_adapter_sha256.as_deref(),
+        cand_rt.native_clamp_adapter_sha256.as_deref(),
+        violations,
+    );
     check_monotonic_list(
         "runtime required_modules",
         &base_rt.required_modules,
@@ -832,6 +852,16 @@ fn check_prelude_and_helpers(
         ) {
             violations.push(format!(
                 "unreviewed candidate helper introduces forbidden construct: {}",
+                diag.message
+            ));
+        }
+        for diag in detect_user_compat_alias_injection(
+            &extra_helper.rel_path,
+            &extra_helper.content,
+            DiagnosticStage::Baseline,
+        ) {
+            violations.push(format!(
+                "unreviewed candidate helper attempts compat alias injection: {}",
                 diag.message
             ));
         }
@@ -1177,5 +1207,84 @@ profile = "aeneas_core"
                 audit.violations
             );
         }
+    }
+
+    #[test]
+    fn baseline_blocks_native_clamp_adapter_toggle_and_sha_tampering() {
+        let adapter_sha = crate::runtime::NATIVE_CLAMP_ADAPTER_SHA256;
+        let manifest_sha = crate::runtime::TRUSTED_NATIVE_CLAMP_RUNTIME_MANIFEST_SHA256;
+        let bundle_sha = crate::runtime::TRUSTED_NATIVE_CLAMP_RUNTIME_BUNDLE_SHA256;
+
+        let base_on_dir = tempdir().unwrap();
+        let base_on_p = write_sample_contract(
+            base_on_dir.path(),
+            "critical",
+            &format!(
+                r#"
+[runtime]
+profile = "aeneas_core"
+manifest_sha256 = "{manifest_sha}"
+bundle_sha256 = "{bundle_sha}"
+native_clamp_adapter = true
+native_clamp_adapter_sha256 = "{adapter_sha}"
+"#
+            ),
+        );
+        let base_on = load_formal_contract(&base_on_p).unwrap();
+
+        // Candidate silently disables adapter -> rejected
+        let cand_off_dir = tempdir().unwrap();
+        let cand_off_p = write_sample_contract(
+            cand_off_dir.path(),
+            "critical",
+            &format!(
+                r#"
+[runtime]
+profile = "aeneas_core"
+manifest_sha256 = "{manifest_sha}"
+bundle_sha256 = "{bundle_sha}"
+"#
+            ),
+        );
+        let cand_off = load_formal_contract(&cand_off_p).unwrap();
+        let audit_off = verify_against_baseline(&base_on, cand_off.mode, Some(&cand_off));
+        assert!(!audit_off.passed);
+        assert!(audit_off
+            .violations
+            .iter()
+            .any(|v| v.contains("native_clamp_adapter") && v.contains("disabled")));
+
+        // Candidate tampers adapter SHA -> rejected
+        let cand_bad_sha_dir = tempdir().unwrap();
+        let cand_bad_sha_p = write_sample_contract(
+            cand_bad_sha_dir.path(),
+            "critical",
+            &format!(
+                r#"
+[runtime]
+profile = "aeneas_core"
+manifest_sha256 = "{manifest_sha}"
+bundle_sha256 = "{bundle_sha}"
+native_clamp_adapter = true
+native_clamp_adapter_sha256 = "{}"
+"#,
+                "f".repeat(64)
+            ),
+        );
+        let cand_bad_sha = load_formal_contract(&cand_bad_sha_p).unwrap();
+        let audit_bad = verify_against_baseline(&base_on, cand_bad_sha.mode, Some(&cand_bad_sha));
+        assert!(!audit_bad.passed);
+        assert!(audit_bad
+            .violations
+            .iter()
+            .any(|v| v.contains("native_clamp_adapter_sha256")));
+
+        // Baseline has adapter OFF, candidate turns adapter ON without baseline approval -> rejected
+        let audit_unapproved = verify_against_baseline(&cand_off, base_on.mode, Some(&base_on));
+        assert!(!audit_unapproved.passed);
+        assert!(audit_unapproved
+            .violations
+            .iter()
+            .any(|v| v.contains("native_clamp_adapter") && v.contains("without approval")));
     }
 }

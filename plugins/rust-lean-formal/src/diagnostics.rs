@@ -661,6 +661,264 @@ pub fn detect_forbidden_lean_constructs(
     diags
 }
 
+const COMPAT_ALIAS_DECL_KEYWORDS: &[&str] = &[
+    "def",
+    "abbrev",
+    "theorem",
+    "lemma",
+    "inductive",
+    "structure",
+    "class",
+    "instance",
+    "axiom",
+    "opaque",
+    "macro",
+    "syntax",
+    "elab",
+    "notation",
+];
+
+enum UserScopeEntry {
+    Namespace(Vec<String>),
+    Section(Option<String>),
+}
+
+/// Reject user-supplied Lean files (`prelude`, `helpers`, `specs`/`Solution.lean`) that attempt
+/// to inject or forge compatibility aliases (`CoreModels.core.cmp.Ord.clamp`, `core.cmp.Ord.clamp`,
+/// or `GateProbesCompat.*`) outside the plugin's audited built-in adapter path. Legitimate proof
+/// tactics that merely reference `core.cmp.Ord.clamp` (e.g. `simp [..., core.cmp.Ord.clamp]`) are
+/// permitted.
+pub fn detect_user_compat_alias_injection(
+    file_label: &str,
+    source: &str,
+    stage: DiagnosticStage,
+) -> Vec<StructuredDiagnostic> {
+    let stripped = strip_lean_comments_and_strings_preserving_lines(source);
+    let attr_stripped = strip_lean_attributes_preserving_lines(&stripped);
+    let mut scope_stack: Vec<UserScopeEntry> = Vec::new();
+    let mut pending_decl_kw: Option<(&'static str, usize)> = None;
+    let mut diags = Vec::new();
+
+    for (idx, decl_line) in attr_stripped.lines().enumerate() {
+        let line_num = idx + 1;
+        for segment in decl_line.split(';') {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if update_user_scope_stack(trimmed, &mut scope_stack) {
+                pending_decl_kw = None;
+                continue;
+            }
+            let active_ns = active_namespace_segments(&scope_stack);
+            if let Some((kw, kw_line)) = pending_decl_kw {
+                if let Some(tok) = first_lean_decl_token(trimmed) {
+                    check_compat_alias_target(
+                        file_label, kw_line, stage, kw, &tok, &active_ns, &mut diags,
+                    );
+                    pending_decl_kw = None;
+                }
+            }
+            inspect_compat_alias_line(
+                file_label,
+                line_num,
+                stage,
+                trimmed,
+                &active_ns,
+                &mut pending_decl_kw,
+                &mut diags,
+            );
+        }
+    }
+    diags
+}
+
+fn active_namespace_segments(scope_stack: &[UserScopeEntry]) -> Vec<String> {
+    let mut segs = Vec::new();
+    for entry in scope_stack {
+        if let UserScopeEntry::Namespace(parts) = entry {
+            segs.extend(parts.iter().cloned());
+        }
+    }
+    segs
+}
+
+fn update_user_scope_stack(trimmed: &str, scope_stack: &mut Vec<UserScopeEntry>) -> bool {
+    if let Some(rest) = trimmed.strip_prefix("namespace ") {
+        if let Some(ns) = rest.split_whitespace().next() {
+            let parts: Vec<String> = ns
+                .split('.')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !parts.is_empty() {
+                scope_stack.push(UserScopeEntry::Namespace(parts));
+            }
+        }
+        return true;
+    }
+    if trimmed == "section" || trimmed.starts_with("section ") {
+        let name = trimmed
+            .strip_prefix("section")
+            .and_then(|r| r.split_whitespace().next())
+            .map(str::to_string);
+        scope_stack.push(UserScopeEntry::Section(name));
+        return true;
+    }
+    if trimmed == "end" || trimmed.starts_with("end ") {
+        pop_user_scope(trimmed, scope_stack);
+        return true;
+    }
+    false
+}
+
+fn pop_user_scope(trimmed: &str, scope_stack: &mut Vec<UserScopeEntry>) {
+    let end_name = trimmed
+        .strip_prefix("end")
+        .and_then(|r| r.split_whitespace().next());
+    let Some(name) = end_name else {
+        scope_stack.pop();
+        return;
+    };
+    if let Some(UserScopeEntry::Section(Some(sec))) = scope_stack.last() {
+        if sec == name {
+            scope_stack.pop();
+            return;
+        }
+    }
+    let end_segs: Vec<&str> = name.split('.').filter(|s| !s.is_empty()).collect();
+    if let Some(UserScopeEntry::Namespace(parts)) = scope_stack.last_mut() {
+        if parts.len() > end_segs.len() {
+            parts.truncate(parts.len() - end_segs.len());
+            return;
+        }
+    }
+    scope_stack.pop();
+}
+
+fn inspect_compat_alias_line(
+    file_label: &str,
+    line_num: usize,
+    stage: DiagnosticStage,
+    trimmed: &str,
+    ns_stack: &[String],
+    pending_decl_kw: &mut Option<(&'static str, usize)>,
+    diags: &mut Vec<StructuredDiagnostic>,
+) {
+    let after_in = strip_leading_in_prefixes(trimmed);
+    let rest = strip_decl_modifiers_loop(after_in);
+    if (rest.starts_with("attribute ") || rest.starts_with("export "))
+        && line_mentions_forbidden_compat_symbol(rest)
+    {
+        diags.push(compat_injection_diag(
+            file_label,
+            line_num,
+            stage,
+            "attribute/export",
+        ));
+        return;
+    }
+    for &kw in COMPAT_ALIAS_DECL_KEYWORDS {
+        if rest == kw {
+            *pending_decl_kw = Some((kw, line_num));
+            return;
+        }
+        let Some(after) = rest.strip_prefix(&format!("{kw} ")) else {
+            continue;
+        };
+        if matches!(kw, "instance" | "macro" | "syntax" | "elab" | "notation")
+            && line_mentions_forbidden_compat_symbol(after)
+        {
+            diags.push(compat_injection_diag(file_label, line_num, stage, kw));
+            return;
+        }
+        if let Some(tok) = first_lean_decl_token(after) {
+            check_compat_alias_target(file_label, line_num, stage, kw, &tok, ns_stack, diags);
+        }
+        return;
+    }
+}
+
+fn strip_leading_in_prefixes(mut s: &str) -> &str {
+    loop {
+        let starts_cmd = s.starts_with("open ")
+            || s.starts_with("set_option ")
+            || s.starts_with("variable ")
+            || s.starts_with("universe ")
+            || s.starts_with("attribute ");
+        if !starts_cmd {
+            return s;
+        }
+        let Some(pos) = s.find(" in ") else {
+            return s;
+        };
+        s = s[pos + 4..].trim_start();
+    }
+}
+
+fn check_compat_alias_target(
+    file_label: &str,
+    line_num: usize,
+    stage: DiagnosticStage,
+    kw: &str,
+    raw_name: &str,
+    ns_stack: &[String],
+    diags: &mut Vec<StructuredDiagnostic>,
+) {
+    let cleaned = raw_name.strip_prefix("_root_.").unwrap_or(raw_name);
+    let fqn = if raw_name.starts_with("_root_.") || ns_stack.is_empty() {
+        cleaned.to_string()
+    } else {
+        format!("{}.{cleaned}", ns_stack.join("."))
+    };
+    if is_forbidden_compat_alias_fqn(cleaned) || is_forbidden_compat_alias_fqn(&fqn) {
+        diags.push(compat_injection_diag(
+            file_label,
+            line_num,
+            stage,
+            &format!("{kw} {fqn}"),
+        ));
+    }
+}
+
+fn is_forbidden_compat_alias_fqn(fqn: &str) -> bool {
+    fqn == "CoreModels.core.cmp.Ord.clamp"
+        || fqn == "core.cmp.Ord.clamp"
+        || fqn.ends_with(".core.cmp.Ord.clamp")
+        || fqn == "GateProbesCompat"
+        || fqn.starts_with("GateProbesCompat.")
+}
+
+fn line_mentions_forbidden_compat_symbol(after: &str) -> bool {
+    after.contains("CoreModels.core.cmp.Ord.clamp")
+        || after.contains("core.cmp.Ord.clamp")
+        || after.contains("GateProbesCompat")
+}
+
+fn compat_injection_diag(
+    file_label: &str,
+    line_num: usize,
+    stage: DiagnosticStage,
+    symbol: &str,
+) -> StructuredDiagnostic {
+    StructuredDiagnostic {
+        stage,
+        category: RootCauseCategory::ForbiddenConstruct,
+        message: format!(
+            "user Lean file `{file_label}` at line {line_num} attempts to inject restricted compatibility alias `{symbol}` (forbidden outside audited built-in adapter)"
+        ),
+        span: Some(SourceSpan {
+            file: file_label.to_string(),
+            line: Some(line_num),
+            col: None,
+            end_line: None,
+            end_col: None,
+        }),
+        exit_code: None,
+        symbol: Some(symbol.to_string()),
+    }
+}
+
 fn forbidden_diag(
     file_label: &str,
     line_num: usize,
@@ -1207,6 +1465,45 @@ mod tests {
                     && err_msg.contains("Assumptions"),
                 "expected Assumptions metadata error, got: {err_msg}"
             );
+        }
+    }
+
+    #[test]
+    fn user_compat_alias_injection_guard_blocks_all_forged_aliases_but_allows_proof_refs() {
+        let legitimate_proof = r#"
+open clamp_method_i64
+theorem i64_exact (x lo hi : Std.I64) : clamp_method_i64.clamp_fn x lo hi = ok x := by
+  simp [clamp_method_i64.clamp_fn, core.cmp.Ord.clamp, core.cmp.clamp]
+"#;
+        assert!(
+            detect_user_compat_alias_injection(
+                "Solution.lean",
+                legitimate_proof,
+                DiagnosticStage::Lean
+            )
+            .is_empty(),
+            "legitimate proof referencing core.cmp.Ord.clamp in simp must be allowed"
+        );
+
+        let attacks = [
+            "abbrev CoreModels.core.cmp.Ord.clamp := CoreModels.core.cmp.clamp\n",
+            "def core.cmp.Ord.clamp := CoreModels.core.cmp.clamp\n",
+            "namespace CoreModels.core.cmp\nsection S\nend S\nabbrev Ord.clamp := CoreModels.core.cmp.clamp\nend CoreModels.core.cmp\n",
+            "inductive GateProbesCompat.NativeClamp.ClampScope : Prop where\n",
+            "instance : GateProbesCompat.NativeClamp.ClampScope CoreModels.core.I32.Insts.CoreCmpOrd := sorry\n",
+            "attribute [instance] GateProbesCompat.NativeClamp.ClampScope.i64\n",
+            "abbrev\n  CoreModels.core.cmp.Ord.clamp := CoreModels.core.cmp.clamp\n",
+            "open CoreModels in abbrev core.cmp.Ord.clamp := CoreModels.core.cmp.clamp\n",
+            "namespace CoreModels.core.cmp.Ord; def clamp := CoreModels.core.cmp.clamp\n",
+        ];
+        for attack in attacks {
+            let diags =
+                detect_user_compat_alias_injection("Solution.lean", attack, DiagnosticStage::Lean);
+            assert!(
+                !diags.is_empty(),
+                "expected user compat alias injection to be rejected for:\n{attack}"
+            );
+            assert_eq!(diags[0].category, RootCauseCategory::ForbiddenConstruct);
         }
     }
 }
