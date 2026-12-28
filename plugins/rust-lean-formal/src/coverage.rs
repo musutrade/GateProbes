@@ -2980,9 +2980,9 @@ pub fn verify_llbc_native_clamp_json(
     let translated = parsed
         .get("translated")
         .context("LLBC missing `translated` object")?;
-    let ctx = build_clamp_llbc_ctx(translated, llbc_path)?;
     let mut verified_calls = Vec::new();
     let mut rejected_calls = Vec::new();
+    let ctx = build_clamp_llbc_ctx(translated, llbc_path, &mut rejected_calls)?;
     let mut visited_funs = BTreeSet::new();
 
     for (idx, decl) in ctx.fun_decls.iter().enumerate() {
@@ -3036,7 +3036,16 @@ fn audit_local_global_decls(
     verified: &mut Vec<NativeClampCallSite>,
     rejected: &mut Vec<String>,
 ) {
-    for gd in ctx.global_decls {
+    for (idx, gd) in ctx.global_decls.iter().enumerate() {
+        if gd.is_null() {
+            continue;
+        }
+        if !gd.is_object() {
+            rejected.push(format!(
+                "LLBC `global_decls[{idx}]` is malformed non-object entry (failing closed under native_clamp_adapter)"
+            ));
+            continue;
+        }
         if !is_local_fun_decl(gd) {
             continue;
         }
@@ -3080,12 +3089,17 @@ fn audit_global_init_fun(
     }
 }
 
-fn build_clamp_llbc_ctx<'a>(translated: &'a Value, llbc_path: &Path) -> Result<ClampLlbcCtx<'a>> {
+fn build_clamp_llbc_ctx<'a>(
+    translated: &'a Value,
+    llbc_path: &Path,
+    rejected: &mut Vec<String>,
+) -> Result<ClampLlbcCtx<'a>> {
     let file_table = parse_llbc_file_table(translated)?;
     let mut ty_dedup = BTreeMap::new();
     collect_llbc_type_dedup_values(translated, &mut ty_dedup);
     let mut trait_ref_dedup = BTreeMap::new();
     collect_llbc_trait_ref_dedup_values(translated, &mut trait_ref_dedup);
+    let _ = optional_llbc_table_slice(translated, "type_decls", rejected);
     let type_decls = parse_llbc_type_decls(translated);
     let trait_decls_meta = parse_llbc_trait_decls(translated);
     let fun_decls = translated
@@ -3105,21 +3119,9 @@ fn build_clamp_llbc_ctx<'a>(translated: &'a Value, llbc_path: &Path) -> Result<C
         &trait_decls_meta,
         &fun_method_names,
     );
-    let global_decls = translated
-        .get("global_decls")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let trait_decls = translated
-        .get("trait_decls")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let trait_impls = translated
-        .get("trait_impls")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    let global_decls = optional_llbc_table_slice(translated, "global_decls", rejected);
+    let trait_decls = optional_llbc_table_slice(translated, "trait_decls", rejected);
+    let trait_impls = optional_llbc_table_slice(translated, "trait_impls", rejected);
     Ok(ClampLlbcCtx {
         file_table,
         ty_dedup,
@@ -3132,6 +3134,25 @@ fn build_clamp_llbc_ctx<'a>(translated: &'a Value, llbc_path: &Path) -> Result<C
         trait_decls,
         trait_impls,
     })
+}
+
+fn optional_llbc_table_slice<'a>(
+    translated: &'a Value,
+    key: &str,
+    rejected: &mut Vec<String>,
+) -> &'a [Value] {
+    match translated.get(key) {
+        None => &[],
+        Some(val) => match val.as_array() {
+            Some(arr) => arr.as_slice(),
+            None => {
+                rejected.push(format!(
+                    "LLBC `translated.{key}` is present but not a JSON array (failing closed under native_clamp_adapter)"
+                ));
+                &[]
+            }
+        },
+    }
 }
 
 fn collect_llbc_trait_ref_dedup_values<'a>(val: &'a Value, out: &mut BTreeMap<u64, &'a Value>) {
@@ -3235,8 +3256,8 @@ fn recurse_call_children_without_func(
     rejected: &mut Vec<String>,
 ) {
     if let Some(arr) = call_wrap.as_array() {
-        if let Some(args) = arr.get(1) {
-            walk_body_for_clamp_calls(args, caller, active_span, ctx, verified, rejected);
+        for item in arr.iter().skip(1) {
+            walk_body_for_clamp_calls(item, caller, active_span, ctx, verified, rejected);
         }
         return;
     }
@@ -3354,6 +3375,9 @@ fn audit_const_expr_call_node(
         return;
     };
     let Some(kind) = callee.get("kind") else {
+        rejected.push(format!(
+            "caller `{caller}` constant expression `Call` callee is missing `kind` (failing closed under native_clamp_adapter)"
+        ));
         return;
     };
     audit_non_call_kind(kind, caller, "constant expression call", ctx, rejected);
@@ -3366,6 +3390,9 @@ fn audit_non_call_clamp_ref(
     rejected: &mut Vec<String>,
 ) {
     let Some(kind) = regular.get("kind") else {
+        rejected.push(format!(
+            "caller `{caller}` indirect/non-call `Regular` reference is missing `kind` (failing closed under native_clamp_adapter)"
+        ));
         return;
     };
     audit_non_call_kind(kind, caller, "indirect/non-call reference", ctx, rejected);
@@ -3377,7 +3404,9 @@ fn audit_fn_def_clamp_ref(
     ctx: &ClampLlbcCtx<'_>,
     rejected: &mut Vec<String>,
 ) {
+    let mut inspected = false;
     if let Some(kind) = fn_def.get("kind") {
+        inspected = true;
         audit_non_call_kind(
             kind,
             caller,
@@ -3386,14 +3415,25 @@ fn audit_fn_def_clamp_ref(
             rejected,
         );
     }
-    if let Some(kind) = fn_def.get("skip_binder").and_then(|s| s.get("kind")) {
-        audit_non_call_kind(
-            kind,
-            caller,
-            "FnDef/function-pointer reference",
-            ctx,
-            rejected,
-        );
+    if let Some(skip_binder) = fn_def.get("skip_binder") {
+        inspected = true;
+        match skip_binder.get("kind") {
+            Some(kind) => audit_non_call_kind(
+                kind,
+                caller,
+                "FnDef/function-pointer reference",
+                ctx,
+                rejected,
+            ),
+            None => rejected.push(format!(
+                "caller `{caller}` `FnDef.skip_binder` is missing `kind` (failing closed under native_clamp_adapter)"
+            )),
+        }
+    }
+    if !inspected {
+        rejected.push(format!(
+            "caller `{caller}` `FnDef` node is missing both `kind` and `skip_binder.kind` (failing closed under native_clamp_adapter)"
+        ));
     }
 }
 
@@ -3405,30 +3445,58 @@ fn audit_non_call_kind(
     rejected: &mut Vec<String>,
 ) {
     if let Some(fun_val) = kind.get("Fun") {
-        let Some(tid) = fun_val.as_u64().map(|v| v as usize) else {
-            rejected.push(format!(
-                "caller `{caller}` {label} has non-integer `Fun` target `{fun_val}`"
-            ));
-            return;
-        };
-        let Some(target) = ctx.fun_decls.get(tid).filter(|d| !d.is_null()) else {
-            rejected.push(format!(
-                "caller `{caller}` {label} targets unresolved/null fun_decl[{tid}]"
-            ));
-            return;
-        };
-        if is_clamp_fun_decl(target, ctx) {
-            rejected.push(format!(
-                "caller `{caller}` has {label} to `{}` (only direct static i64/u32 core::cmp::Ord::clamp calls are permitted)",
-                format_llbc_fun_display_name(target)
-            ));
+        audit_non_call_fun_target(fun_val, caller, label, ctx, rejected);
+        return;
+    }
+    if let Some(tr_val) = kind.get("Trait") {
+        match tr_val.as_array() {
+            Some(tr) => audit_trait_dispatch_clamp_call(tr, caller, ctx, rejected),
+            None => rejected.push(format!(
+                "caller `{caller}` {label} has malformed non-array `Trait` payload `{tr_val}`"
+            )),
         }
         return;
     }
-    if let Some(tr) = kind.get("Trait").and_then(Value::as_array) {
-        audit_trait_dispatch_clamp_call(tr, caller, ctx, rejected);
-    } else if let Some(tm) = kind.get("TraitMethod").and_then(Value::as_array) {
-        audit_trait_dispatch_clamp_call(tm, caller, ctx, rejected);
+    if let Some(tm_val) = kind.get("TraitMethod") {
+        match tm_val.as_array() {
+            Some(tm) => audit_trait_dispatch_clamp_call(tm, caller, ctx, rejected),
+            None => rejected.push(format!(
+                "caller `{caller}` {label} has malformed non-array `TraitMethod` payload `{tm_val}`"
+            )),
+        }
+        return;
+    }
+    if kind.get("Builtin").is_none() {
+        rejected.push(format!(
+            "caller `{caller}` {label} has unsupported/unknown `kind` `{kind}` (failing closed under native_clamp_adapter)"
+        ));
+    }
+}
+
+fn audit_non_call_fun_target(
+    fun_val: &Value,
+    caller: &str,
+    label: &str,
+    ctx: &ClampLlbcCtx<'_>,
+    rejected: &mut Vec<String>,
+) {
+    let Some(tid) = fun_val.as_u64().map(|v| v as usize) else {
+        rejected.push(format!(
+            "caller `{caller}` {label} has non-integer `Fun` target `{fun_val}`"
+        ));
+        return;
+    };
+    let Some(target) = ctx.fun_decls.get(tid).filter(|d| !d.is_null()) else {
+        rejected.push(format!(
+            "caller `{caller}` {label} targets unresolved/null fun_decl[{tid}]"
+        ));
+        return;
+    };
+    if is_clamp_fun_decl(target, ctx) {
+        rejected.push(format!(
+            "caller `{caller}` has {label} to `{}` (only direct static i64/u32 core::cmp::Ord::clamp calls are permitted)",
+            format_llbc_fun_display_name(target)
+        ));
     }
 }
 
@@ -3911,7 +3979,7 @@ fn audit_trait_dispatch_clamp_call(
         ));
         return;
     };
-    match resolve_selector_method_name(arr.get(1), Some(td_meta)) {
+    match resolve_selector_method_name(arr.get(1), td_meta) {
         Some(ref name) if name == "clamp" => {
             rejected.push(format!(
                 "caller `{caller}` invokes generic/dynamic or ambiguous trait dispatch `{}::clamp` (only static built-in i64/u32 core::cmp::Ord::clamp is permitted)",
@@ -3971,14 +4039,18 @@ fn audit_trait_method_explicit_fun_id(
 
 fn resolve_selector_method_name(
     sel: Option<&Value>,
-    td_meta: Option<&LlbcTraitDeclMeta>,
+    td_meta: &LlbcTraitDeclMeta,
 ) -> Option<String> {
     let sel = sel?;
     if let Some(name) = sel.as_str() {
-        return Some(name.to_string());
+        return td_meta
+            .method_names_by_index
+            .values()
+            .any(|declared| declared == name)
+            .then(|| name.to_string());
     }
     let idx = sel.as_u64()? as usize;
-    td_meta?.method_names_by_index.get(&idx).cloned()
+    td_meta.method_names_by_index.get(&idx).cloned()
 }
 
 fn operand_resolved_type(op: &Value, ctx: &ClampLlbcCtx<'_>) -> Option<String> {
@@ -6445,5 +6517,104 @@ theorems = ["b_ok"]
             .rejected_calls
             .iter()
             .any(|r| r.contains("FnDef/function-pointer")));
+
+        // Present but malformed non-array `global_decls` alongside valid direct call -> fail closed
+        let mut bad_globals_table = make_clamp_llbc_fixture(i64_ty.clone(), "ok");
+        bad_globals_table["translated"]["global_decls"] = serde_json::json!({"not": "an_array"});
+        let rep = verify_llbc_native_clamp_json(&bad_globals_table, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "non-array translated.global_decls must fail closed"
+        );
+        assert!(rep
+            .rejected_calls
+            .iter()
+            .any(|r| r.contains("translated.global_decls")));
+
+        // Mixed 1 valid direct call + FnDef with unknown `kind` variant -> fail closed
+        let mut mixed_fndef_unknown = make_clamp_llbc_fixture(i64_ty.clone(), "ok");
+        mixed_fndef_unknown["translated"]["global_decls"] = serde_json::json!([{
+            "item_meta": { "name": [{"Ident": ["demo", 0]}, {"Ident": ["G1", 0]}], "is_local": true },
+            "value": { "FnDef": { "kind": { "MysteryVariant": 42 } } }
+        }]);
+        let rep = verify_llbc_native_clamp_json(&mixed_fndef_unknown, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "FnDef with unknown kind variant must fail closed"
+        );
+        assert!(rep
+            .rejected_calls
+            .iter()
+            .any(|r| r.contains("unsupported/unknown `kind`")));
+
+        // Mixed 1 valid direct call + FnDef.skip_binder missing `kind` -> fail closed
+        let mut mixed_fndef_skip_no_kind = make_clamp_llbc_fixture(i64_ty.clone(), "ok");
+        mixed_fndef_skip_no_kind["translated"]["global_decls"] = serde_json::json!([{
+            "item_meta": { "name": [{"Ident": ["demo", 0]}, {"Ident": ["G2", 0]}], "is_local": true },
+            "value": { "FnDef": { "regions": [], "skip_binder": { "generics": {} } } }
+        }]);
+        let rep =
+            verify_llbc_native_clamp_json(&mixed_fndef_skip_no_kind, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "FnDef.skip_binder missing kind must fail closed"
+        );
+        assert!(rep
+            .rejected_calls
+            .iter()
+            .any(|r| r.contains("FnDef.skip_binder` is missing `kind`")));
+
+        // Mixed 1 valid direct call + array-form const `Call` missing `callee.kind` -> fail closed
+        let mut mixed_const_call_no_kind = make_clamp_llbc_fixture(i64_ty.clone(), "ok");
+        mixed_const_call_no_kind["translated"]["global_decls"] = serde_json::json!([{
+            "item_meta": { "name": [{"Ident": ["demo", 0]}, {"Ident": ["G3", 0]}], "is_local": true },
+            "value": { "Call": [{ "generics": {} }, []] }
+        }]);
+        let rep =
+            verify_llbc_native_clamp_json(&mixed_const_call_no_kind, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "array-form const Call missing callee.kind must fail closed"
+        );
+        assert!(rep
+            .rejected_calls
+            .iter()
+            .any(|r| r.contains("constant expression `Call` callee is missing `kind`")));
+
+        // Mixed 1 valid direct call + Trait dispatch on trait 0 with nonexistent string selector -> fail closed
+        let mut mixed_bad_str_sel = make_clamp_llbc_fixture(i64_ty.clone(), "ok");
+        mixed_bad_str_sel["translated"]["fun_decls"][0]["body"]["Structured"]["body"]["statements"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "kind": {
+                    "Call": {
+                        "call": {
+                            "func": {
+                                "Regular": {
+                                    "kind": {
+                                        "Trait": [
+                                            { "trait_decl_ref": { "id": 0 } },
+                                            "nonexistent_method"
+                                        ]
+                                    },
+                                    "generics": { "regions": [], "types": [], "const_generics": [], "trait_refs": [] }
+                                }
+                            },
+                            "args": []
+                        },
+                        "dest": { "kind": { "Local": 0 }, "ty": i64_ty }
+                    }
+                }
+            }));
+        let rep = verify_llbc_native_clamp_json(&mixed_bad_str_sel, "demo", dummy_path).unwrap();
+        assert!(
+            !rep.llbc_verified,
+            "Trait dispatch with undeclared string method selector must fail closed"
+        );
+        assert!(rep
+            .rejected_calls
+            .iter()
+            .any(|r| r.contains("unresolvable method selector on trait")));
     }
 }

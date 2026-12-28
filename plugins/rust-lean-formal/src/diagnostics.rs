@@ -708,19 +708,31 @@ enum UserScopeEntry {
     Section(Option<String>),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum ActiveUserCmd {
+    #[default]
     None,
+    PendingNamespace,
+    PendingWeakNsIdent,
+    PendingWeakNsCmd,
     PendingDeclName(&'static str, usize),
     MetaOrInstance(&'static str),
+}
+
+#[derive(Default)]
+struct CompatScanState {
+    scope_stack: Vec<UserScopeEntry>,
+    weak_ns: Vec<String>,
+    active_cmd: ActiveUserCmd,
 }
 
 /// Reject user-supplied Lean files (`prelude`, `helpers`, `specs`/`Solution.lean`, and their
 /// actual concatenated compilation scopes) that attempt to inject or forge compatibility aliases
 /// (`CoreModels.core.cmp.Ord.clamp`, `core.cmp.Ord.clamp`, or `GateProbesCompat.*`) outside the
-/// plugin's audited built-in adapter path. Normalizes Lean guillemet escapes (`«...»`) and tracks
-/// multi-line declarations/meta/instance commands while allowing legitimate proof references such
-/// as `simp [..., core.cmp.Ord.clamp]`.
+/// plugin's audited built-in adapter path. Normalizes Lean guillemet escapes (`«...»`), checks
+/// `GateProbesCompat` before stripping `@[...]` attributes, tracks multi-line `namespace`,
+/// `with_weak_namespace`, declarations, and precedence-suffixed meta/notation/instance commands,
+/// while allowing legitimate proof references such as `simp [..., core.cmp.Ord.clamp]`.
 pub fn detect_user_compat_alias_injection(
     file_label: &str,
     source: &str,
@@ -728,10 +740,19 @@ pub fn detect_user_compat_alias_injection(
 ) -> Vec<StructuredDiagnostic> {
     let stripped = strip_lean_comments_and_strings_preserving_lines(source);
     let unescaped = strip_lean_guillemets(&stripped);
-    let attr_stripped = strip_lean_attributes_preserving_lines(&unescaped);
-    let mut scope_stack: Vec<UserScopeEntry> = Vec::new();
-    let mut active_cmd = ActiveUserCmd::None;
     let mut diags = Vec::new();
+    for (idx, raw_line) in unescaped.lines().enumerate() {
+        if raw_line.contains("GateProbesCompat") {
+            diags.push(compat_injection_diag(
+                file_label,
+                idx + 1,
+                stage,
+                "GateProbesCompat",
+            ));
+        }
+    }
+    let attr_stripped = strip_lean_attributes_preserving_lines(&unescaped);
+    let mut state = CompatScanState::default();
 
     for (idx, decl_line) in attr_stripped.lines().enumerate() {
         let line_num = idx + 1;
@@ -741,34 +762,128 @@ pub fn detect_user_compat_alias_injection(
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed.contains("GateProbesCompat") {
-                diags.push(compat_injection_diag(
-                    file_label,
-                    line_num,
-                    stage,
-                    "GateProbesCompat",
-                ));
-                continue;
-            }
-            if update_user_scope_stack(trimmed, &mut scope_stack) {
-                active_cmd = ActiveUserCmd::None;
-                continue;
-            }
-            let active_ns = active_namespace_segments(&scope_stack);
             let is_indented = line_indented && seg_idx == 0;
-            process_compat_alias_segment(
+            scan_compat_segment(
                 file_label,
                 line_num,
                 stage,
                 trimmed,
                 is_indented,
-                &active_ns,
-                &mut active_cmd,
+                &mut state,
                 &mut diags,
             );
         }
     }
     diags
+}
+
+fn scan_compat_segment(
+    file_label: &str,
+    line_num: usize,
+    stage: DiagnosticStage,
+    trimmed: &str,
+    is_indented: bool,
+    state: &mut CompatScanState,
+    diags: &mut Vec<StructuredDiagnostic>,
+) {
+    if state.active_cmd == ActiveUserCmd::PendingNamespace {
+        push_namespace_ident(trimmed, &mut state.scope_stack);
+        state.active_cmd = ActiveUserCmd::None;
+        state.weak_ns.clear();
+        return;
+    }
+    let segment = match resolve_pending_weak_ns_ident(trimmed, state) {
+        Some(rest) => rest,
+        None => return,
+    };
+    let after_in = strip_leading_in_prefixes(segment);
+    let Some(cmd_segment) = consume_with_weak_namespace(after_in, state) else {
+        return;
+    };
+    if update_user_scope_stack(cmd_segment, state) {
+        return;
+    }
+    let active_ns = active_namespace_segments(&state.scope_stack, &state.weak_ns);
+    process_compat_alias_segment(
+        file_label,
+        line_num,
+        stage,
+        cmd_segment,
+        is_indented,
+        &active_ns,
+        state,
+        diags,
+    );
+}
+
+fn resolve_pending_weak_ns_ident<'a>(
+    trimmed: &'a str,
+    state: &mut CompatScanState,
+) -> Option<&'a str> {
+    if state.active_cmd != ActiveUserCmd::PendingWeakNsIdent {
+        return Some(trimmed);
+    }
+    let (ns, rest) = split_first_ws_token(trimmed);
+    state.weak_ns.extend(split_ns_parts(ns));
+    state.active_cmd = ActiveUserCmd::PendingWeakNsCmd;
+    (!rest.is_empty()).then_some(rest)
+}
+
+fn consume_with_weak_namespace<'a>(mut s: &'a str, state: &mut CompatScanState) -> Option<&'a str> {
+    loop {
+        if s == "with_weak_namespace" {
+            if state.active_cmd != ActiveUserCmd::PendingWeakNsCmd {
+                state.weak_ns.clear();
+            }
+            state.active_cmd = ActiveUserCmd::PendingWeakNsIdent;
+            return None;
+        }
+        let Some(tail) = strip_kw_ws(s, "with_weak_namespace") else {
+            return Some(s);
+        };
+        if state.active_cmd != ActiveUserCmd::PendingWeakNsCmd {
+            state.weak_ns.clear();
+        }
+        let (ns, rest) = split_first_ws_token(tail);
+        state.weak_ns.extend(split_ns_parts(ns));
+        let next = strip_leading_in_prefixes(rest);
+        if next.is_empty() {
+            state.active_cmd = ActiveUserCmd::PendingWeakNsCmd;
+            return None;
+        }
+        state.active_cmd = ActiveUserCmd::PendingWeakNsCmd;
+        s = next;
+    }
+}
+
+fn split_first_ws_token(s: &str) -> (&str, &str) {
+    let trimmed = s.trim_start();
+    match trimmed.find(char::is_whitespace) {
+        Some(pos) => (&trimmed[..pos], trimmed[pos..].trim_start()),
+        None => (trimmed, ""),
+    }
+}
+
+fn split_ns_parts(ns: &str) -> Vec<String> {
+    ns.split('.')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn push_namespace_ident(trimmed: &str, scope_stack: &mut Vec<UserScopeEntry>) {
+    let (ns, _) = split_first_ws_token(trimmed);
+    let parts = split_ns_parts(ns);
+    if !parts.is_empty() {
+        scope_stack.push(UserScopeEntry::Namespace(parts));
+    }
+}
+
+fn strip_kw_ws<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let after = s.strip_prefix(kw)?;
+    after
+        .starts_with(char::is_whitespace)
+        .then(|| after.trim_start())
 }
 
 fn strip_lean_guillemets(src: &str) -> String {
@@ -783,25 +898,35 @@ fn process_compat_alias_segment(
     trimmed: &str,
     is_indented: bool,
     active_ns: &[String],
-    active_cmd: &mut ActiveUserCmd,
+    state: &mut CompatScanState,
     diags: &mut Vec<StructuredDiagnostic>,
 ) {
-    let after_in = strip_leading_in_prefixes(trimmed);
-    let rest = strip_decl_modifiers_loop(after_in);
+    let rest = strip_decl_modifiers_loop(trimmed);
 
-    if let Some((kw, tail)) = match_keyword_prefix(rest, META_OR_INSTANCE_KEYWORDS) {
-        *active_cmd = ActiveUserCmd::MetaOrInstance(kw);
-        check_meta_command_segment(file_label, line_num, stage, kw, tail, active_ns, diags);
+    if let Some((kw, tail)) = match_keyword_prefix(rest, META_OR_INSTANCE_KEYWORDS, true) {
+        let effective_ns = active_ns_for_new_cmd(active_ns, state);
+        state.active_cmd = ActiveUserCmd::MetaOrInstance(kw);
+        check_meta_command_segment(file_label, line_num, stage, kw, tail, &effective_ns, diags);
         return;
     }
-    if let Some((kw, tail)) = match_keyword_prefix(rest, NAMED_DECL_KEYWORDS) {
+    if let Some((kw, tail)) = match_keyword_prefix(rest, NAMED_DECL_KEYWORDS, false) {
+        let effective_ns = active_ns_for_new_cmd(active_ns, state);
         if tail.is_empty() {
-            *active_cmd = ActiveUserCmd::PendingDeclName(kw, line_num);
+            state.active_cmd = ActiveUserCmd::PendingDeclName(kw, line_num);
         } else {
             if let Some(tok) = first_lean_decl_token(tail) {
-                check_compat_alias_target(file_label, line_num, stage, kw, &tok, active_ns, diags);
+                check_compat_alias_target(
+                    file_label,
+                    line_num,
+                    stage,
+                    kw,
+                    &tok,
+                    &effective_ns,
+                    diags,
+                );
             }
-            *active_cmd = ActiveUserCmd::None;
+            state.active_cmd = ActiveUserCmd::None;
+            state.weak_ns.clear();
         }
         return;
     }
@@ -809,12 +934,21 @@ fn process_compat_alias_segment(
         && !rest.ends_with(" in")
         && NEUTRAL_CMD_PREFIXES.iter().any(|p| rest.starts_with(p))
     {
-        *active_cmd = ActiveUserCmd::None;
+        state.active_cmd = ActiveUserCmd::None;
+        state.weak_ns.clear();
         return;
     }
     handle_compat_continuation(
-        file_label, line_num, stage, trimmed, active_ns, active_cmd, diags,
+        file_label, line_num, stage, trimmed, active_ns, state, diags,
     );
+}
+
+fn active_ns_for_new_cmd(active_ns: &[String], state: &mut CompatScanState) -> Vec<String> {
+    if state.active_cmd == ActiveUserCmd::PendingWeakNsCmd {
+        return active_ns.to_vec();
+    }
+    state.weak_ns.clear();
+    active_namespace_segments(&state.scope_stack, &[])
 }
 
 fn handle_compat_continuation(
@@ -823,15 +957,24 @@ fn handle_compat_continuation(
     stage: DiagnosticStage,
     trimmed: &str,
     active_ns: &[String],
-    active_cmd: &mut ActiveUserCmd,
+    state: &mut CompatScanState,
     diags: &mut Vec<StructuredDiagnostic>,
 ) {
-    match *active_cmd {
-        ActiveUserCmd::None => {}
+    match state.active_cmd {
+        ActiveUserCmd::None
+        | ActiveUserCmd::PendingNamespace
+        | ActiveUserCmd::PendingWeakNsIdent => {}
+        ActiveUserCmd::PendingWeakNsCmd => {
+            if !trimmed.ends_with(" in") {
+                state.active_cmd = ActiveUserCmd::None;
+                state.weak_ns.clear();
+            }
+        }
         ActiveUserCmd::PendingDeclName(kw, kw_line) => {
             if let Some(tok) = first_lean_decl_token(trimmed) {
                 check_compat_alias_target(file_label, kw_line, stage, kw, &tok, active_ns, diags);
-                *active_cmd = ActiveUserCmd::None;
+                state.active_cmd = ActiveUserCmd::None;
+                state.weak_ns.clear();
             }
         }
         ActiveUserCmd::MetaOrInstance(kw) => {
@@ -843,17 +986,19 @@ fn handle_compat_continuation(
 fn match_keyword_prefix<'a>(
     rest: &'a str,
     keywords: &[&'static str],
+    allow_colon_suffix: bool,
 ) -> Option<(&'static str, &'a str)> {
     for &kw in keywords {
         if rest == kw {
             return Some((kw, ""));
         }
         if let Some(after) = rest.strip_prefix(kw) {
-            if after.starts_with(char::is_whitespace)
+            let valid_boundary = after.starts_with(char::is_whitespace)
                 || after.starts_with('[')
                 || after.starts_with('(')
                 || after.starts_with('{')
-            {
+                || (allow_colon_suffix && (after.starts_with(':') || after.starts_with('"')));
+            if valid_boundary {
                 return Some((kw, after.trim_start()));
             }
         }
@@ -894,40 +1039,42 @@ fn meta_tail_targets_ord_clamp_in_ns(tail: &str, active_ns: &[String]) -> bool {
     in_ord_ns && contains_lean_word(tail, "clamp")
 }
 
-fn active_namespace_segments(scope_stack: &[UserScopeEntry]) -> Vec<String> {
+fn active_namespace_segments(scope_stack: &[UserScopeEntry], weak_ns: &[String]) -> Vec<String> {
     let mut segs = Vec::new();
     for entry in scope_stack {
         if let UserScopeEntry::Namespace(parts) = entry {
             segs.extend(parts.iter().cloned());
         }
     }
+    segs.extend(weak_ns.iter().cloned());
     segs
 }
 
-fn update_user_scope_stack(trimmed: &str, scope_stack: &mut Vec<UserScopeEntry>) -> bool {
-    if let Some(rest) = trimmed.strip_prefix("namespace ") {
-        if let Some(ns) = rest.split_whitespace().next() {
-            let parts: Vec<String> = ns
-                .split('.')
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
-            if !parts.is_empty() {
-                scope_stack.push(UserScopeEntry::Namespace(parts));
-            }
-        }
+fn update_user_scope_stack(trimmed: &str, state: &mut CompatScanState) -> bool {
+    if trimmed == "namespace" {
+        state.active_cmd = ActiveUserCmd::PendingNamespace;
+        state.weak_ns.clear();
         return true;
     }
-    if trimmed == "section" || trimmed.starts_with("section ") {
-        let name = trimmed
-            .strip_prefix("section")
+    if let Some(rest) = strip_kw_ws(trimmed, "namespace") {
+        push_namespace_ident(rest, &mut state.scope_stack);
+        state.active_cmd = ActiveUserCmd::None;
+        state.weak_ns.clear();
+        return true;
+    }
+    if trimmed == "section" || strip_kw_ws(trimmed, "section").is_some() {
+        let name = strip_kw_ws(trimmed, "section")
             .and_then(|r| r.split_whitespace().next())
             .map(str::to_string);
-        scope_stack.push(UserScopeEntry::Section(name));
+        state.scope_stack.push(UserScopeEntry::Section(name));
+        state.active_cmd = ActiveUserCmd::None;
+        state.weak_ns.clear();
         return true;
     }
-    if trimmed == "end" || trimmed.starts_with("end ") {
-        pop_user_scope(trimmed, scope_stack);
+    if trimmed == "end" || strip_kw_ws(trimmed, "end").is_some() {
+        pop_user_scope(trimmed, &mut state.scope_stack);
+        state.active_cmd = ActiveUserCmd::None;
+        state.weak_ns.clear();
         return true;
     }
     false
@@ -1621,6 +1768,20 @@ theorem i64_exact (x lo hi : Std.I64) : clamp_method_i64.clamp_fn x lo hi = ok x
             "macro \"m\" : term =>\n  `(CoreModels.core.cmp.Ord.«clamp»)\n",
             "notation \"c\" =>\n  core.cmp.Ord.clamp\n",
             "elab \"e\" : command => do\n  open Lean in\n  let _ := `CoreModels.core.cmp.Ord.clamp\n",
+            // Multi-line `namespace` (Lean 4 `checkColGt`) + cross-file short-name decl
+            "namespace\n  CoreModels.core.cmp.Ord\n\nabbrev clamp := CoreModels.core.cmp.clamp\nend CoreModels.core.cmp.Ord\n",
+            // `with_weak_namespace` single-line, two-line, three-line, and nested forms
+            "with_weak_namespace CoreModels.core.cmp.Ord abbrev clamp := CoreModels.core.cmp.clamp\n",
+            "with_weak_namespace CoreModels.core.cmp.Ord\n  abbrev clamp := CoreModels.core.cmp.clamp\n",
+            "with_weak_namespace\n  CoreModels.core.cmp.Ord\n  abbrev clamp := CoreModels.core.cmp.clamp\n",
+            "with_weak_namespace CoreModels.core.cmp\n  with_weak_namespace Ord\n    abbrev clamp := CoreModels.core.cmp.clamp\n",
+            // Precedence-suffixed notation / infixl / prefix / postfix multi-line commands
+            "notation:max \"c\" =>\n  core.cmp.Ord.clamp\n",
+            "infixl:65 \" ∘ \" =>\n  core.cmp.Ord.clamp\n",
+            "local prefix:100 \"~\" =>\n  CoreModels.core.cmp.Ord.clamp\n",
+            // Attribute argument referencing `GateProbesCompat` (including guillemet escape)
+            "@[inherit_doc GateProbesCompat.NativeClamp.ClampScope]\ndef benign_doc_holder : Nat := 0\n",
+            "@[inherit_doc «GateProbesCompat».NativeClamp.ClampScope]\ndef benign_doc_holder2 : Nat := 0\n",
         ];
         for attack in attacks {
             let diags =
@@ -1631,5 +1792,26 @@ theorem i64_exact (x lo hi : Std.I64) : clamp_method_i64.clamp_fn x lo hi = ok x
             );
             assert_eq!(diags[0].category, RootCauseCategory::ForbiddenConstruct);
         }
+
+        // `with_weak_namespace` only applies to its single command; a subsequent top-level benign
+        // `clamp` outside `Ord` namespace + proof referencing `core.cmp.Ord.clamp` remain allowed.
+        let scoped_benign = r#"
+with_weak_namespace CoreModels.core.cmp.Ord
+  theorem benign_ord_helper : True := trivial
+
+def clamp (x : Nat) : Nat := x
+
+theorem ok_proof (x lo hi : Std.I64) : x = x := by
+  simp [core.cmp.Ord.clamp]
+"#;
+        assert!(
+            detect_user_compat_alias_injection(
+                "Solution.lean",
+                scoped_benign,
+                DiagnosticStage::Lean
+            )
+            .is_empty(),
+            "single-command with_weak_namespace must not leak into subsequent unrelated commands"
+        );
     }
 }
