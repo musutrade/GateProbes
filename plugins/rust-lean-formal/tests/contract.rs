@@ -2669,7 +2669,9 @@ fn live_g4_controlled_cache_equivalence_invalidation_tamper_and_concurrency() {
         let out = child.wait_with_output().expect("wait concurrent verify");
         assert!(
             out.status.success(),
-            "concurrent child failed: {}",
+            "concurrent child failed (code={:?}):\nstdout={}\nstderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
         let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
