@@ -1115,12 +1115,14 @@ fn handle_attr_tail(
         st.pending_attr_depth = depth;
         return Ok(());
     }
-    if rest.is_empty() || strip_comments_only(rest).trim().is_empty() {
+    let stripped = strip_comments_only(rest);
+    let clean_rest = stripped.trim();
+    if clean_rest.is_empty() {
         st.pending_prefix.push(line.to_string());
         return Ok(());
     }
-    if !st.in_mutual && is_top_level_decl_start(rest) {
-        start_new_decl(st, line, rest, indent);
+    if !st.in_mutual && is_top_level_decl_start(clean_rest) {
+        start_new_decl(st, line, clean_rest, indent);
         return Ok(());
     }
     bail!(
@@ -1637,13 +1639,17 @@ fn extract_decl_name(block: &str) -> Option<String> {
     let lines: Vec<&str> = block.lines().collect();
     let (header_idx, first_slice) = find_decl_header(&lines)?;
     let mut tokens = Vec::new();
+    let mut comment_depth = 0usize;
     for (offset, line) in lines[header_idx..].iter().enumerate() {
-        let t = if offset == 0 {
-            first_slice.trim()
+        let cleaned = if offset == 0 {
+            first_slice.clone()
         } else {
-            line.trim()
+            let mut buf = String::new();
+            strip_comments_from_line(line, &mut comment_depth, &mut buf);
+            buf
         };
-        if t.is_empty() || t.starts_with("--") {
+        let t = cleaned.trim();
+        if t.is_empty() {
             continue;
         }
         let s = if tokens.is_empty() {
@@ -1653,80 +1659,118 @@ fn extract_decl_name(block: &str) -> Option<String> {
         };
         for tok in s.split(|c: char| c.is_whitespace() || c == '(' || c == '{' || c == ':') {
             if !tok.is_empty() {
-                tokens.push(tok);
+                tokens.push(tok.to_string());
             }
         }
         if tokens.len() >= 2 {
             break;
         }
     }
-    match tokens.first().copied() {
+    match tokens.first().map(String::as_str) {
         Some(
             "def" | "abbrev" | "theorem" | "lemma" | "structure" | "inductive" | "class"
             | "impl_def" | "axiom" | "opaque",
-        ) => tokens.get(1).map(|s| (*s).to_string()),
+        ) => tokens.get(1).cloned(),
         _ => None,
     }
 }
 
-fn find_decl_header<'a>(lines: &[&'a str]) -> Option<(usize, &'a str)> {
+fn is_unnamed_allowed_decl(block: &str) -> bool {
+    let lines: Vec<&str> = block.lines().collect();
+    let Some((_, header)) = find_decl_header(&lines) else {
+        return false;
+    };
+    let rest =
+        strip_decl_modifiers(strip_leading_attributes(header.trim()).unwrap_or(header.trim()));
+    rest == "mutual"
+        || rest.starts_with("mutual ")
+        || rest == "instance"
+        || rest.starts_with("instance ")
+        || rest.starts_with("instance:")
+}
+
+fn find_decl_header(lines: &[&str]) -> Option<(usize, String)> {
     let mut comment_depth = 0usize;
     let mut attr_depth = 0usize;
     for (idx, &line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
         if comment_depth > 0 {
-            comment_depth = update_block_comment_depth(line, comment_depth);
+            if let Some(hdr) = strip_header_after_comment(line, &mut comment_depth, &mut attr_depth)
+            {
+                return Some((idx, hdr));
+            }
             continue;
         }
         if attr_depth > 0 {
-            if let Some(hdr) = advance_multiline_attr_header(line, &mut attr_depth) {
+            if let Some(hdr) =
+                advance_multiline_attr_header(line, &mut attr_depth, &mut comment_depth)
+            {
                 return Some((idx, hdr));
             }
             continue;
         }
+        let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("--") {
             continue;
         }
-        if trimmed.starts_with("/-") {
-            comment_depth = update_block_comment_depth(line, comment_depth);
-            continue;
-        }
         if trimmed.starts_with("@[") {
-            if let Some(hdr) = start_attr_header_line(line, trimmed, &mut attr_depth) {
+            if let Some(hdr) = parse_attr_header_tail(trimmed, &mut attr_depth, &mut comment_depth)
+            {
                 return Some((idx, hdr));
             }
             continue;
         }
-        return Some((idx, trimmed));
+        if let Some(hdr) = strip_header_after_comment(trimmed, &mut comment_depth, &mut attr_depth)
+        {
+            return Some((idx, hdr));
+        }
     }
     None
 }
 
-fn advance_multiline_attr_header<'a>(line: &'a str, attr_depth: &mut usize) -> Option<&'a str> {
+fn strip_header_after_comment(
+    line: &str,
+    comment_depth: &mut usize,
+    attr_depth: &mut usize,
+) -> Option<String> {
+    let mut cleaned = String::new();
+    strip_comments_from_line(line, comment_depth, &mut cleaned);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("@[") {
+        return parse_attr_header_tail(trimmed, attr_depth, comment_depth);
+    }
+    Some(trimmed.to_string())
+}
+
+fn advance_multiline_attr_header(
+    line: &str,
+    attr_depth: &mut usize,
+    comment_depth: &mut usize,
+) -> Option<String> {
     let (next_depth, tail_opt) = split_closing_attr_line(line, *attr_depth);
     *attr_depth = next_depth;
     if *attr_depth > 0 {
         return None;
     }
-    let (rest, open_depth) = peel_complete_attributes(tail_opt.unwrap_or(""));
-    if let Some(d) = open_depth {
-        *attr_depth = d;
-        return None;
-    }
-    (!rest.is_empty()).then_some(rest)
+    parse_attr_header_tail(tail_opt.unwrap_or(""), attr_depth, comment_depth)
 }
 
-fn start_attr_header_line<'a>(
-    _line: &'a str,
-    trimmed: &'a str,
+fn parse_attr_header_tail(
+    tail: &str,
     attr_depth: &mut usize,
-) -> Option<&'a str> {
-    let (rest, open_depth) = peel_complete_attributes(trimmed);
+    comment_depth: &mut usize,
+) -> Option<String> {
+    let (rest, open_depth) = peel_complete_attributes(tail);
     if let Some(d) = open_depth {
         *attr_depth = d;
         return None;
     }
-    (!rest.is_empty()).then_some(rest)
+    let mut cleaned = String::new();
+    strip_comments_from_line(rest, comment_depth, &mut cleaned);
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn render_ordered_modules(
@@ -1859,6 +1903,11 @@ fn render_module_item(
                     seen_fqns,
                     declarations,
                 )?;
+            } else if !is_unnamed_allowed_decl(text) {
+                let preview: String = text.trim().chars().take(120).collect();
+                bail!(
+                    "failed to extract declaration name in module `{mod_name}`; refusing unnamed declaration: `{preview}`"
+                );
             }
             let cleaned = if profile == RuntimeProfile::MinimalPrelude {
                 strip_minimal_aeneas_attributes(text)
@@ -2920,6 +2969,99 @@ end demo
                 .unwrap();
         assert!(diags9.is_empty());
         assert!(asm9.declarations.iter().any(|d| d.lean_fqn == "pkg.h"));
+
+        // 10. Multi-line AND single-line attributes with trailing block comments (`/- ... -/`,
+        //     including nested block comments) before next-line decl MUST keep chunking and header
+        //     extraction aligned: duplicate FQN rejected in `assemble` AND unique FQN registered!
+        let dir10 = tempfile::tempdir().unwrap();
+        let lr10 = dir10.path().join("proofs/lean");
+        fs::create_dir_all(lr10.join("Pkg/Extraction")).unwrap();
+
+        // (a) Multi-line attr + trailing block comment + duplicate `def f := 2` -> rejected!
+        fs::write(
+            lr10.join("Pkg/Extraction/Funs.lean"),
+            "namespace pkg\ndef f := 1\n@[inline\n] /- note -/\ndef f := 2\nend pkg\n",
+        )
+        .unwrap();
+        let err_ml_cmt_dup = assemble_extraction_from_lean_root(
+            &lr10,
+            "pkg",
+            RuntimeProfile::AeneasCore,
+            false,
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_ml_cmt_dup.contains("ambiguous duplicate Lean declaration `pkg.f`"),
+            "expected duplicate FQN with multi-line attr + block comment, got: {err_ml_cmt_dup}"
+        );
+
+        // (b) Multi-line attr + trailing block comment + unique `def h := 2` -> preserved & registered!
+        fs::write(
+            lr10.join("Pkg/Extraction/Funs.lean"),
+            "namespace pkg\ndef f := 1\n@[inline\n] /- note -/\ndef h := 2\nend pkg\n",
+        )
+        .unwrap();
+        let (asm10_ml, diags10_ml) = assemble_extraction_from_lean_root(
+            &lr10,
+            "pkg",
+            RuntimeProfile::AeneasCore,
+            false,
+            &[],
+        )
+        .unwrap();
+        assert!(diags10_ml.is_empty());
+        let fqns10_ml: Vec<&str> = asm10_ml
+            .declarations
+            .iter()
+            .map(|d| d.lean_fqn.as_str())
+            .collect();
+        assert!(fqns10_ml.contains(&"pkg.f"), "got {fqns10_ml:?}");
+        assert!(fqns10_ml.contains(&"pkg.h"), "got {fqns10_ml:?}");
+
+        // (c) Single-line attr + trailing (nested) block comment + duplicate `def f := 2` -> rejected!
+        fs::write(
+            lr10.join("Pkg/Extraction/Funs.lean"),
+            "namespace pkg\ndef f := 1\n@[inline] /- outer /- inner -/ note -/\ndef f := 2\nend pkg\n",
+        )
+        .unwrap();
+        let err_sl_cmt_dup = assemble_extraction_from_lean_root(
+            &lr10,
+            "pkg",
+            RuntimeProfile::AeneasCore,
+            false,
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_sl_cmt_dup.contains("ambiguous duplicate Lean declaration `pkg.f`"),
+            "expected duplicate FQN with single-line attr + block comment, got: {err_sl_cmt_dup}"
+        );
+
+        // (d) Single-line attr + trailing block comment + unique `def h := 2` -> preserved & registered!
+        fs::write(
+            lr10.join("Pkg/Extraction/Funs.lean"),
+            "namespace pkg\ndef f := 1\n@[inline] /- note -/\ndef h := 2\nend pkg\n",
+        )
+        .unwrap();
+        let (asm10_sl, diags10_sl) = assemble_extraction_from_lean_root(
+            &lr10,
+            "pkg",
+            RuntimeProfile::AeneasCore,
+            false,
+            &[],
+        )
+        .unwrap();
+        assert!(diags10_sl.is_empty());
+        let fqns10_sl: Vec<&str> = asm10_sl
+            .declarations
+            .iter()
+            .map(|d| d.lean_fqn.as_str())
+            .collect();
+        assert!(fqns10_sl.contains(&"pkg.f"), "got {fqns10_sl:?}");
+        assert!(fqns10_sl.contains(&"pkg.h"), "got {fqns10_sl:?}");
     }
 
     #[test]

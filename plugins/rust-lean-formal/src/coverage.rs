@@ -161,6 +161,7 @@ pub struct LlbcFunctionInfo {
     pub col: Option<usize>,
     pub trait_path: Option<String>,
     pub self_type_path: Option<String>,
+    pub synthetic_trait_impl: bool,
     pub direct_callees: BTreeSet<String>,
 }
 
@@ -1618,7 +1619,10 @@ fn lookup_impl_method_exact(meta: &LlbcTraitImplMeta, selector: Option<&Value>) 
 }
 
 enum ResolvedLlbcOutcome {
-    Keep(String),
+    Keep {
+        path: String,
+        synthetic_trait_impl: bool,
+    },
     SkipDerived(SkippedDerivedHelperImpl),
 }
 
@@ -1632,7 +1636,7 @@ fn resolve_and_link_llbc_decls(
     BTreeMap<String, LlbcFunctionInfo>,
     Vec<SkippedDerivedHelperImpl>,
 )> {
-    let mut index_to_path: BTreeMap<usize, String> = BTreeMap::new();
+    let mut index_to_path: BTreeMap<usize, (String, bool)> = BTreeMap::new();
     let mut seen_paths = BTreeSet::new();
     let mut skipped_derived = Vec::new();
 
@@ -1641,26 +1645,29 @@ fn resolve_and_link_llbc_decls(
             ResolvedLlbcOutcome::SkipDerived(item) => {
                 skipped_derived.push(item);
             }
-            ResolvedLlbcOutcome::Keep(resolved_path) => {
+            ResolvedLlbcOutcome::Keep {
+                path: resolved_path,
+                synthetic_trait_impl,
+            } => {
                 if !seen_paths.insert(resolved_path.clone()) {
                     bail!(
                         "duplicate resolved Charon LLBC function path `{resolved_path}` (ambiguous inherent/trait impl or overload)"
                     );
                 }
-                index_to_path.insert(raw.decl_index, resolved_path);
+                index_to_path.insert(raw.decl_index, (resolved_path, synthetic_trait_impl));
             }
         }
     }
 
     let mut out = BTreeMap::new();
     for raw in raw_decls {
-        let Some(path) = index_to_path.get(&raw.decl_index).cloned() else {
+        let Some((path, synthetic_trait_impl)) = index_to_path.get(&raw.decl_index).cloned() else {
             continue;
         };
         let direct_callees: BTreeSet<String> = raw
             .callee_indices
             .iter()
-            .filter_map(|callee_idx| index_to_path.get(callee_idx).cloned())
+            .filter_map(|callee_idx| index_to_path.get(callee_idx).map(|(p, _)| p.clone()))
             .filter(|callee| callee != &path)
             .collect();
         let (trait_path, self_type_path) =
@@ -1674,6 +1681,7 @@ fn resolve_and_link_llbc_decls(
                 col: raw.col,
                 trait_path,
                 self_type_path,
+                synthetic_trait_impl,
                 direct_callees,
             },
         );
@@ -1706,9 +1714,15 @@ fn resolve_single_llbc_path(
     trait_impls: &BTreeMap<usize, LlbcTraitImplMeta>,
 ) -> Result<ResolvedLlbcOutcome> {
     match raw.impl_kind {
-        LlbcImplKind::Free => Ok(ResolvedLlbcOutcome::Keep(raw.path_parts.join("::"))),
+        LlbcImplKind::Free => Ok(ResolvedLlbcOutcome::Keep {
+            path: raw.path_parts.join("::"),
+            synthetic_trait_impl: false,
+        }),
         LlbcImplKind::Inherent => {
-            resolve_inherent_llbc_path(raw, all_syn_fns).map(ResolvedLlbcOutcome::Keep)
+            resolve_inherent_llbc_path(raw, all_syn_fns).map(|path| ResolvedLlbcOutcome::Keep {
+                path,
+                synthetic_trait_impl: false,
+            })
         }
         LlbcImplKind::Trait(ti_id) => resolve_trait_llbc_path(
             raw,
@@ -1785,7 +1799,10 @@ fn resolve_trait_llbc_path(
     if let Some(matched) =
         match_syn_trait_method(raw, trait_full_path, impl_self_type, all_syn_fns)?
     {
-        return Ok(ResolvedLlbcOutcome::Keep(matched));
+        return Ok(ResolvedLlbcOutcome::Keep {
+            path: matched,
+            synthetic_trait_impl: false,
+        });
     }
 
     if let Some(skipped) =
@@ -1795,7 +1812,8 @@ fn resolve_trait_llbc_path(
     }
 
     // Fail-closed: any unmatched local non-derive trait impl MUST remain visible as an unmapped
-    // `llbc_only` function instead of being silently skipped.
+    // `llbc_only` function instead of being silently skipped, AND is marked `synthetic_trait_impl`
+    // so it can NEVER be bound as 3-way verified or marked covered without a real `syn` record.
     let prefix = if raw.path_parts.len() > 1 {
         raw.path_parts[..raw.path_parts.len() - 1].join("::")
     } else {
@@ -1803,10 +1821,13 @@ fn resolve_trait_llbc_path(
     };
     let trait_label = trait_full_path.unwrap_or("UnknownTrait");
     let self_label = impl_self_type.unwrap_or("impl");
-    Ok(ResolvedLlbcOutcome::Keep(format!(
-        "{prefix}::<{self_label}#{ti_id} as {trait_label}>::{}",
-        raw.method_name
-    )))
+    Ok(ResolvedLlbcOutcome::Keep {
+        path: format!(
+            "{prefix}::<{self_label}#{ti_id} as {trait_label}>::{}",
+            raw.method_name
+        ),
+        synthetic_trait_impl: true,
+    })
 }
 
 fn match_syn_trait_method(
@@ -2130,15 +2151,15 @@ struct VerifiedTraitIdentity<'a> {
     col: usize,
     llbc_self: &'a str,
     llbc_trait: &'a str,
-    syn_self: Option<&'a str>,
-    syn_trait: Option<&'a str>,
+    syn_self: &'a str,
+    syn_trait: &'a str,
 }
 
 fn require_verified_trait_identity<'a>(
     func_path: &str,
     llbc: &'a LlbcFunctionInfo,
     syn_info: Option<&'a SynFunctionInfo>,
-) -> Result<VerifiedTraitIdentity<'a>> {
+) -> Result<Option<VerifiedTraitIdentity<'a>>> {
     let (Some(file), Some(line), Some(col)) = (llbc.rel_file.as_deref(), llbc.line, llbc.col)
     else {
         bail!(
@@ -2155,14 +2176,22 @@ fn require_verified_trait_identity<'a>(
             "business trait impl `{func_path}` lacks verified LLBC trait path identity; refusing unverified Lean constant binding"
         );
     };
-    let syn_self = syn_info.and_then(|s| s.self_type.as_deref());
-    let syn_trait = syn_info.and_then(|s| s.trait_path.as_deref());
-    if syn_info.is_some() && (syn_self.is_none() || syn_trait.is_none()) {
+    // If `all_syn_fns` has no real `syn` record (synthetic key / missing syn identity), NEVER bind
+    // a Lean constant as 3-way verified; return `Ok(None)` so coverage retains visibility of the
+    // `llbc_only` gap while guaranteeing it can never pass grounding or verification.
+    if llbc.synthetic_trait_impl {
+        return Ok(None);
+    }
+    let Some(syn) = syn_info else {
+        return Ok(None);
+    };
+    let (Some(syn_self), Some(syn_trait)) = (syn.self_type.as_deref(), syn.trait_path.as_deref())
+    else {
         bail!(
             "business trait impl `{func_path}` lacks syn Self/trait identity; refusing unverified Lean constant binding"
         );
-    }
-    Ok(VerifiedTraitIdentity {
+    };
+    Ok(Some(VerifiedTraitIdentity {
         file,
         line,
         col,
@@ -2170,7 +2199,7 @@ fn require_verified_trait_identity<'a>(
         llbc_trait,
         syn_self,
         syn_trait,
-    })
+    }))
 }
 
 fn match_trait_impl_lean_const(
@@ -2186,7 +2215,9 @@ fn match_trait_impl_lean_const(
         bail!("malformed trait impl function path `{func_path}`");
     };
     let method_suffix = format!(".{method_name}");
-    let id = require_verified_trait_identity(func_path, llbc, syn_info)?;
+    let Some(id) = require_verified_trait_identity(func_path, llbc, syn_info)? else {
+        return Ok(None);
+    };
 
     let line_candidates: Vec<&ExtractedLeanDecl> = decls
         .iter()
@@ -2257,15 +2288,11 @@ fn doc_matches_trait_identity(doc: &str, id: &VerifiedTraitIdentity<'_>) -> bool
     if !llbc_trait_matches_doc(id.llbc_trait, doc_trait) {
         return false;
     }
-    if let Some(ty) = id.syn_self {
-        if !rust_types_compatible(ty, doc_self) {
-            return false;
-        }
+    if !rust_types_compatible(id.syn_self, doc_self) {
+        return false;
     }
-    if let Some(tr) = id.syn_trait {
-        if !trait_paths_compatible(Some(tr), Some(doc_trait)) {
-            return false;
-        }
+    if !trait_paths_compatible(Some(id.syn_trait), Some(doc_trait)) {
+        return false;
     }
     true
 }
@@ -2605,6 +2632,18 @@ fn evaluate_mapping_grounding(
     mapped_theorems: &[String],
     input: &CoverageEvalInput<'_>,
 ) -> String {
+    // Fail-closed: a synthetic trait impl key (lacking a real Rust `syn` match in `all_fns`)
+    // MUST NEVER be accepted as baseline_approved, direct, or transitive coverage, even if a
+    // contract explicitly maps the synthetic key to a proved theorem.
+    if input
+        .llbc_fns
+        .get(func_path)
+        .map(|l| l.synthetic_trait_impl)
+        .unwrap_or(false)
+    {
+        return "ungrounded_pending_arbitration".to_string();
+    }
+
     // Hardened baseline path: for ANY function registered in `baseline.obligations`, EVERY
     // baseline-registered theorem and every mapped theorem MUST directly bind to this target
     // function/impl's real Lean elaborated type constant. Appending extra theorems in the
@@ -3013,6 +3052,7 @@ theorems = ["outer_ok"]
                 col: Some(0),
                 trait_path: None,
                 self_type_path: None,
+                synthetic_trait_impl: false,
                 direct_callees: BTreeSet::from(["demo::inner".to_string()]),
             },
         );
@@ -3025,6 +3065,7 @@ theorems = ["outer_ok"]
                 col: Some(0),
                 trait_path: None,
                 self_type_path: None,
+                synthetic_trait_impl: false,
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -3037,6 +3078,7 @@ theorems = ["outer_ok"]
                 col: Some(0),
                 trait_path: None,
                 self_type_path: None,
+                synthetic_trait_impl: false,
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -3136,6 +3178,7 @@ theorems = ["outer_ok"]
                 col: Some(0),
                 trait_path: None,
                 self_type_path: None,
+                synthetic_trait_impl: false,
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -3488,6 +3531,7 @@ theorems = ["outer_ok"]
                 col: Some(0),
                 trait_path: None,
                 self_type_path: None,
+                synthetic_trait_impl: false,
                 direct_callees: BTreeSet::from(["demo::helper".to_string()]),
             },
         );
@@ -3500,6 +3544,7 @@ theorems = ["outer_ok"]
                 col: Some(0),
                 trait_path: None,
                 self_type_path: None,
+                synthetic_trait_impl: false,
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -3513,6 +3558,7 @@ theorems = ["outer_ok"]
                 col: Some(0),
                 trait_path: None,
                 self_type_path: None,
+                synthetic_trait_impl: false,
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -3736,6 +3782,25 @@ theorems = ["b_ok"]
         }));
 
         // 2. Same-line two same-name trait methods with ONE doc-less Lean decl -> Fail-Closed Err!
+        let mut two_syn = BTreeMap::new();
+        for key in ["demo::<A as Tr>::run", "demo::<B as Tr>::run"] {
+            two_syn.insert(
+                key.into(),
+                SynFunctionInfo {
+                    path: key.into(),
+                    rel_file: "src/lib.rs".into(),
+                    fn_name: "run".into(),
+                    is_inherent_impl: false,
+                    is_trait_impl: true,
+                    self_type: Some("A".into()),
+                    trait_path: Some("Tr".into()),
+                    line: 10,
+                    col: 4,
+                    is_public: true,
+                    cfg_attrs: Vec::new(),
+                },
+            );
+        }
         let mut two_llbc = BTreeMap::new();
         two_llbc.insert(
             "demo::<A as Tr>::run".into(),
@@ -3746,6 +3811,7 @@ theorems = ["b_ok"]
                 col: Some(4),
                 trait_path: Some("demo::Tr".into()),
                 self_type_path: Some("demo::A".into()),
+                synthetic_trait_impl: false,
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -3758,6 +3824,7 @@ theorems = ["b_ok"]
                 col: Some(4),
                 trait_path: Some("demo::Tr".into()),
                 self_type_path: Some("demo::A".into()),
+                synthetic_trait_impl: false,
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -3769,7 +3836,7 @@ theorems = ["b_ok"]
             source_line: Some(10),
             source_col: Some(4),
         }];
-        let err_docless = build_lean_const_map(&two_llbc, &BTreeMap::new(), &docless_decl)
+        let err_docless = build_lean_const_map(&two_llbc, &two_syn, &docless_decl)
             .unwrap_err()
             .to_string();
         assert!(
@@ -3786,7 +3853,7 @@ theorems = ["b_ok"]
             source_line: Some(10),
             source_col: Some(4),
         }];
-        let err_m2o = build_lean_const_map(&two_llbc, &BTreeMap::new(), &shared_decl)
+        let err_m2o = build_lean_const_map(&two_llbc, &two_syn, &shared_decl)
             .unwrap_err()
             .to_string();
         assert!(
@@ -4462,6 +4529,7 @@ theorems = ["outer_ok"]
                 col: Some(4),
                 trait_path: Some("demo::Tr".into()),
                 self_type_path: Some("demo::Policy<u32>".into()),
+                synthetic_trait_impl: false,
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -4526,6 +4594,7 @@ theorems = ["outer_ok"]
                 col: Some(4),
                 trait_path: Some("demo::Tr".into()),
                 self_type_path: Some("&mut demo::B".into()),
+                synthetic_trait_impl: false,
                 direct_callees: BTreeSet::new(),
             },
         );
@@ -4648,5 +4717,142 @@ impl Evaluator for Policy {
             bound["qual_demo::<Policy as Evaluator>::evaluate"],
             "qual_demo.b.Policy.Insts.Qual_demoEvaluator.evaluate"
         );
+    }
+
+    #[test]
+    fn missing_syn_synthetic_trait_key_cannot_pass_coverage_even_when_contract_maps_it() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("proofs/lean/llbc")).unwrap();
+        fs::write(
+            dir.path().join("proofs/lean/llbc/qual_demo.llbc"),
+            r#"{
+  "charon_version": "0.1.333",
+  "has_errors": false,
+  "translated": {
+    "crate_name": "qual_demo",
+    "files": [{"id": 0, "name": {"Local": "src/lib.rs"}}],
+    "type_decls": [
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["qual_demo", 0]}, {"Ident": ["b", 0]}, {"Ident": ["Policy", 0]}]}}
+    ],
+    "trait_decls": [
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["qual_demo", 0]}, {"Ident": ["Evaluator", 0]}]}}
+    ],
+    "trait_impls": [
+      {"impl_trait": {"id": 0, "generics": {"types": [{"Adt": {"id": 0}}]}}, "methods": []}
+    ],
+    "fun_decls": [
+      {"item_meta": {"is_local": true, "name": [{"Ident": ["qual_demo", 0]}, {"Impl": {"Trait": 0}}, {"Ident": ["evaluate", 0]}], "span": {"Untagged": {"data": {"file_id": 0, "beg": {"line": 6, "col": 4}}}}}}
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+
+        let empty_syn = BTreeMap::new();
+        let llbc =
+            parse_charon_llbc_with_context(dir.path(), "qual_demo", &empty_syn, &[]).unwrap();
+        let synthetic_key = "qual_demo::<qual_demo::b::Policy#0 as qual_demo::Evaluator>::evaluate";
+        assert!(llbc.functions.contains_key(synthetic_key));
+        assert!(llbc.functions[synthetic_key].synthetic_trait_impl);
+
+        let ok_doc = vec![ExtractedLeanDecl {
+            lean_fqn: "qual_demo.b.Policy.Insts.Qual_demoEvaluator.evaluate".into(),
+            module_name: "QualDemo.Extraction.Funs".into(),
+            rust_doc_path: Some(
+                "qual_demo::{impl qual_demo::Evaluator for qual_demo::b::Policy}::evaluate".into(),
+            ),
+            source_file: Some("src/lib.rs".into()),
+            source_line: Some(6),
+            source_col: Some(4),
+        }];
+
+        // With empty `all_fns`, `build_lean_const_map` MUST NOT bind a Lean constant to the
+        // synthetic key, yet succeeds so `evaluate_obligation_coverage` keeps the gap visible.
+        let lean_consts = build_lean_const_map(&llbc.functions, &empty_syn, &ok_doc).unwrap();
+        assert!(
+            !lean_consts.contains_key(synthetic_key),
+            "synthetic key lacking syn record must not bind Lean constant: {lean_consts:?}"
+        );
+
+        fs::write(dir.path().join("proofs/Spec.lean"), "").unwrap();
+        let cp = dir.path().join("proofs/formal-contract.toml");
+        fs::write(
+            &cp,
+            format!(
+                r#"version = 1
+mode = "critical"
+[lean]
+specs = ["proofs/Spec.lean"]
+[[theorems]]
+name = "b_ok"
+statement = "theorem b_ok : True"
+[[obligations]]
+function = "{synthetic_key}"
+theorems = ["b_ok"]
+"#
+            ),
+        )
+        .unwrap();
+        let contract = crate::contract::load_formal_contract(&cp).unwrap();
+        let proved = BTreeSet::from(["b_ok".to_string()]);
+        let elaborated = BTreeMap::from([(
+            "b_ok".to_string(),
+            BTreeSet::from(["qual_demo.b.Policy.Insts.Qual_demoEvaluator.evaluate".to_string()]),
+        )]);
+
+        let rep = evaluate_obligation_coverage(&CoverageEvalInput {
+            contract: &contract,
+            baseline_contract: None,
+            syn_fns: &empty_syn,
+            llbc_fns: &llbc.functions,
+            llbc_path: Some(&llbc.llbc_path),
+            skipped_derived_helper_impls: &llbc.skipped_derived_helper_impls,
+            lean_const_by_function: &lean_consts,
+            proved_theorems: &proved,
+            elaborated_type_constants: &elaborated,
+        });
+        assert!(
+            !rep.passed,
+            "synthetic key without syn record must fail coverage"
+        );
+        assert_eq!(rep.summary.contract_covered_theorems_verified_functions, 0);
+        assert_eq!(rep.summary.llbc_only_functions, 1);
+        assert_eq!(rep.summary.ungrounded_mappings, 1);
+        assert_eq!(rep.pending_obligations.len(), 1);
+        assert_eq!(rep.pending_obligations[0].function, synthetic_key);
+        let rec = rep
+            .functions
+            .iter()
+            .find(|f| f.function == synthetic_key)
+            .expect("unmatched business impl must remain visible in coverage.functions");
+        assert_eq!(rec.source, "llbc_only");
+        assert_eq!(rec.mapping_grounding, "ungrounded_pending_arbitration");
+        assert_eq!(rec.theorem_verification_status, "pending_arbitration");
+
+        // Even if `lean_const_by_function` and `baseline_contract` were manually supplied for the
+        // synthetic key, `evaluate_obligation_coverage` MUST still reject it Fail-Closed!
+        let forced_consts = BTreeMap::from([(
+            synthetic_key.to_string(),
+            "qual_demo.b.Policy.Insts.Qual_demoEvaluator.evaluate".to_string(),
+        )]);
+        let rep_forced = evaluate_obligation_coverage(&CoverageEvalInput {
+            contract: &contract,
+            baseline_contract: Some(&contract),
+            syn_fns: &empty_syn,
+            llbc_fns: &llbc.functions,
+            llbc_path: Some(&llbc.llbc_path),
+            skipped_derived_helper_impls: &llbc.skipped_derived_helper_impls,
+            lean_const_by_function: &forced_consts,
+            proved_theorems: &proved,
+            elaborated_type_constants: &elaborated,
+        });
+        assert!(!rep_forced.passed);
+        assert_eq!(
+            rep_forced
+                .summary
+                .contract_covered_theorems_verified_functions,
+            0
+        );
+        assert_eq!(rep_forced.summary.ungrounded_mappings, 1);
     }
 }
