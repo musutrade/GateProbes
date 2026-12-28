@@ -1,7 +1,7 @@
 use crate::config::ResolvedVerifyConfig;
 use crate::coverage::{
-    derive_site_matches_doc, scan_crate_derive_sites, verify_llbc_native_clamp_calls_for_crates,
-    DeriveSite, NativeClampAuditReport,
+    derive_site_matches_doc, scan_crate_derive_sites_with_cfg,
+    verify_llbc_native_clamp_calls_for_crates, ActiveCfgFilter, DeriveSite, NativeClampAuditReport,
 };
 use crate::diagnostics::{
     detect_external_template_axioms, DiagnosticStage, RootCauseCategory, StructuredDiagnostic,
@@ -125,6 +125,7 @@ pub fn run_hax_extraction(
         if let Some(early) = extract_workspace_dep(
             cargo,
             dep,
+            &isolated.validated_cfgs,
             cfg,
             &run_env,
             &crate_ns,
@@ -201,6 +202,7 @@ fn build_hax_run_env(
 fn extract_workspace_dep(
     cargo: &Path,
     dep: &WorkspacePackageCopy,
+    validated_cfgs: &[String],
     cfg: &ResolvedVerifyConfig,
     run_env: &BTreeMap<String, String>,
     target_crate_ns: &str,
@@ -230,10 +232,12 @@ fn extract_workspace_dep(
             native_clamp_audit: None,
         }));
     }
+    let dep_cfg_filter = ActiveCfgFilter::from_resolved(&dep.resolved_features, validated_cfgs);
     match read_and_clean_crate_extraction(
         &dep.isolated_dir,
         &dep.crate_ident,
         &dep.rel_dir,
+        &dep_cfg_filter,
         cfg.runtime.profile,
         cfg.keep_trait_impls,
         &[],
@@ -316,10 +320,15 @@ fn assemble_target_and_deps(
     mut external_imports: Vec<String>,
     cross_crate_fqns: &mut BTreeMap<String, String>,
 ) -> Result<HaxExtractOnly> {
+    let target_cfg_filter = ActiveCfgFilter::from_resolved(
+        &isolated.target_resolved_features,
+        &isolated.validated_cfgs,
+    );
     match read_and_clean_crate_extraction(
         &isolated.crate_dir,
         &crate_ns,
         &isolated.crate_rel_dir,
+        &target_cfg_filter,
         cfg.runtime.profile,
         cfg.keep_trait_impls,
         &cfg.extract_defs,
@@ -743,13 +752,14 @@ fn read_and_clean_crate_extraction(
     crate_dir: &Path,
     crate_ns: &str,
     crate_rel_dir: &str,
+    cfg_filter: &ActiveCfgFilter,
     profile: RuntimeProfile,
     keep_trait_impls: bool,
     extract_defs: &[String],
 ) -> Result<(AssembledExtraction, Vec<StructuredDiagnostic>)> {
     let lean_root = crate_dir.join("proofs").join("lean");
     let derive_sites = if profile == RuntimeProfile::MinimalPrelude && !keep_trait_impls {
-        scan_crate_derive_sites(crate_dir, crate_ns)?
+        scan_crate_derive_sites_with_cfg(crate_dir, crate_ns, cfg_filter)?
     } else {
         Vec::new()
     };

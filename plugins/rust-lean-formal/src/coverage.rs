@@ -284,7 +284,21 @@ pub fn scan_rust_crate_functions(
 }
 
 pub fn scan_crate_derive_sites(crate_root: &Path, crate_ident: &str) -> Result<Vec<DeriveSite>> {
-    Ok(scan_rust_crate_full(crate_root, crate_ident, &CoverageConfig::default())?.derive_sites)
+    scan_crate_derive_sites_with_cfg(crate_root, crate_ident, &ActiveCfgFilter::default())
+}
+
+pub fn scan_crate_derive_sites_with_cfg(
+    crate_root: &Path,
+    crate_ident: &str,
+    cfg_filter: &ActiveCfgFilter,
+) -> Result<Vec<DeriveSite>> {
+    Ok(scan_rust_crate_full_with_cfg(
+        crate_root,
+        crate_ident,
+        &CoverageConfig::default(),
+        cfg_filter,
+    )?
+    .derive_sites)
 }
 
 pub fn derive_site_matches_doc(
