@@ -1133,4 +1133,49 @@ profile = "aeneas_core"
         assert!(!audit.passed);
         assert!(audit.violations.iter().any(|v| v.contains("opaque")));
     }
+
+    #[test]
+    fn baseline_blocks_coverage_scope_narrowing() {
+        let base_dir = tempdir().unwrap();
+        let base_p = write_sample_contract(
+            base_dir.path(),
+            "critical",
+            "[coverage]\nenabled = true\nvisibility = \"all\"\n",
+        );
+        let base = load_formal_contract(&base_p).unwrap();
+
+        let cases = [
+            (
+                "[coverage]\nenabled = false\nvisibility = \"all\"\n",
+                "coverage disabled",
+            ),
+            (
+                "[coverage]\nenabled = true\nvisibility = \"public\"\n",
+                "visibility narrowed",
+            ),
+            (
+                "[coverage]\nenabled = true\nvisibility = \"all\"\nexclude_paths = [\"src/skip.rs\"]\n",
+                "exclude_paths",
+            ),
+            (
+                "[coverage]\nenabled = true\nvisibility = \"all\"\ninclude_paths = [\"src/only.rs\"]\n",
+                "include_paths",
+            ),
+        ];
+        for (cov_toml, expected_substr) in cases {
+            let cand_dir = tempdir().unwrap();
+            let cand_p = write_sample_contract(cand_dir.path(), "critical", cov_toml);
+            let cand = load_formal_contract(&cand_p).unwrap();
+            let audit = verify_against_baseline(&base, cand.mode, Some(&cand));
+            assert!(
+                !audit.passed,
+                "expected narrowing `{cov_toml}` to be rejected"
+            );
+            assert!(
+                audit.violations.iter().any(|v| v.contains(expected_substr)),
+                "violations for `{cov_toml}` were {:?}",
+                audit.violations
+            );
+        }
+    }
 }

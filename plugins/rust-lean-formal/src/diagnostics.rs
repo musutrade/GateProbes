@@ -36,6 +36,17 @@ impl StageOutcome {
         }
     }
 
+    pub fn not_run_with_detail(detail: impl Into<String>) -> Self {
+        Self {
+            status: StageStatus::NotRun,
+            exit_code: None,
+            count: 0,
+            passed_count: 0,
+            failed_count: 0,
+            detail: Some(detail.into()),
+        }
+    }
+
     pub fn not_applicable(detail: impl Into<String>) -> Self {
         Self {
             status: StageStatus::NotApplicable,
@@ -342,29 +353,91 @@ fn span_looks_like_float_expr(span: Option<&SourceSpan>, crate_dir: Option<&Path
     let Ok(src) = fs::read_to_string(root.join(&span.file)) else {
         return false;
     };
-    let Some(line_no) = span.line else {
+    let Some(snippet) = extract_span_text(&src, span) else {
         return false;
     };
-    let Some(line_text) = src.lines().nth(line_no.saturating_sub(1)) else {
-        return false;
-    };
-    contains_float_literal_token(line_text) || src.contains("f64") || src.contains("f32")
+    contains_float_literal_token(&snippet) || contains_float_type_token(&snippet)
+}
+
+fn extract_span_text(src: &str, span: &SourceSpan) -> Option<String> {
+    let start_line = span.line?.checked_sub(1)?;
+    let end_line = span.end_line.unwrap_or(span.line?).saturating_sub(1);
+    let lines: Vec<&str> = src.lines().collect();
+    if start_line >= lines.len() {
+        return None;
+    }
+    let last = end_line.min(lines.len() - 1);
+    if start_line == last {
+        return Some(slice_single_line(lines[start_line], span.col, span.end_col));
+    }
+    let mut parts = Vec::new();
+    for (idx, line) in lines.iter().enumerate().take(last + 1).skip(start_line) {
+        if idx == start_line {
+            parts.push(slice_from_col(line, span.col));
+        } else if idx == last {
+            parts.push(slice_to_col(line, span.end_col));
+        } else {
+            parts.push((*line).to_string());
+        }
+    }
+    Some(parts.join("\n"))
+}
+
+fn slice_single_line(line: &str, col: Option<usize>, end_col: Option<usize>) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let s = col.unwrap_or(0).min(chars.len());
+    let e = end_col.unwrap_or(chars.len()).min(chars.len());
+    if s < e {
+        chars[s..e].iter().collect()
+    } else {
+        line.to_string()
+    }
+}
+
+fn slice_from_col(line: &str, col: Option<usize>) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let s = col.unwrap_or(0).min(chars.len());
+    chars[s..].iter().collect()
+}
+
+fn slice_to_col(line: &str, end_col: Option<usize>) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let e = end_col.unwrap_or(chars.len()).min(chars.len());
+    chars[..e].iter().collect()
+}
+
+fn contains_float_type_token(snippet: &str) -> bool {
+    snippet
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|tok| tok == "f32" || tok == "f64")
 }
 
 fn contains_float_literal_token(line: &str) -> bool {
     let bytes = line.as_bytes();
     for (idx, b) in bytes.iter().enumerate() {
-        if *b != b'.' {
-            continue;
+        if *b == b'.' && is_float_dot_at(bytes, idx) {
+            return true;
         }
-        let prev_digit = idx > 0 && bytes[idx - 1].is_ascii_digit();
-        let next_is_not_ident = idx + 1 >= bytes.len()
-            || (!bytes[idx + 1].is_ascii_alphabetic() && bytes[idx + 1] != b'.');
-        if prev_digit && next_is_not_ident {
+        if matches!(*b, b'f' | b'F') && is_float_suffix_at(bytes, idx) {
             return true;
         }
     }
     false
+}
+
+fn is_float_dot_at(bytes: &[u8], idx: usize) -> bool {
+    let prev_digit = idx > 0 && bytes[idx - 1].is_ascii_digit();
+    let next_ok = idx + 1 >= bytes.len()
+        || (!bytes[idx + 1].is_ascii_alphabetic()
+            && bytes[idx + 1] != b'.'
+            && bytes[idx + 1] != b'_');
+    prev_digit && next_ok
+}
+
+fn is_float_suffix_at(bytes: &[u8], idx: usize) -> bool {
+    let prev_ok = idx > 0 && (bytes[idx - 1].is_ascii_digit() || bytes[idx - 1] == b'_');
+    let tail = &bytes[idx..];
+    prev_ok && (tail.starts_with(b"f32") || tail.starts_with(b"f64"))
 }
 
 fn fallback_extract_diagnostic(combined: &str, exit_code: i32) -> StructuredDiagnostic {
@@ -449,7 +522,7 @@ fn classify_lean_keyword_error(
 ) -> Option<StructuredDiagnostic> {
     if trimmed.contains("statement do not match") {
         return Some(StructuredDiagnostic {
-            stage: DiagnosticStage::LeanKernel,
+            stage: stage_hint,
             category: RootCauseCategory::StatementMismatch,
             message: trimmed.to_string(),
             span,
@@ -457,14 +530,32 @@ fn classify_lean_keyword_error(
             symbol: None,
         });
     }
-    if trimmed.contains("unpermitted axiom") || trimmed.contains("sorryAx") {
+    if trimmed.contains("unpermitted axiom")
+        || (trimmed.contains("Axiom '") && trimmed.contains("is not permitted"))
+    {
         return Some(StructuredDiagnostic {
-            stage: DiagnosticStage::LeanKernel,
+            stage: stage_hint,
             category: RootCauseCategory::ForbiddenAxiom,
             message: trimmed.to_string(),
             span,
             exit_code,
             symbol: None,
+        });
+    }
+    if trimmed.contains("sorryAx") {
+        let is_print_axioms_info =
+            trimmed.starts_with("info:") || trimmed.contains("depends on axioms:");
+        return Some(StructuredDiagnostic {
+            stage: stage_hint,
+            category: if is_print_axioms_info {
+                RootCauseCategory::LeanElaborationError
+            } else {
+                RootCauseCategory::ForbiddenAxiom
+            },
+            message: trimmed.to_string(),
+            span,
+            exit_code,
+            symbol: Some("sorryAx".to_string()),
         });
     }
     if trimmed.contains(": error:") || trimmed.contains(": error(") || trimmed.starts_with("error:")
@@ -752,4 +843,118 @@ fn skip_string_preserving_newlines(chars: &[char], start: usize, out: &mut Strin
         }
     }
     idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn ansi_colored_aeneas_float_error_preserves_span_and_category() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn valid_quote(bid: f64, ask: f64) -> bool {\n    bid > 0. && ask > 0. && bid <= ask\n}\n",
+        )
+        .unwrap();
+        let out = CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: concat!(
+                "aeneas > [\x1b[91mError\x1b[39m] Improperly typed constant value\n",
+                "aeneas > Source: 'src/lib.rs', lines 2:4-2:12\n",
+                "aeneas > Name pattern: 'corpus_float_control::valid_quote'\n",
+            )
+            .to_string(),
+            timed_out: false,
+        };
+        let diags = classify_extract_diagnostics(&out, Some(dir.path()));
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].stage, DiagnosticStage::Extract);
+        assert_eq!(diags[0].category, RootCauseCategory::UnsupportedFloatExpr);
+        let span = diags[0].span.as_ref().unwrap();
+        assert_eq!(span.file, "src/lib.rs");
+        assert_eq!(span.line, Some(2));
+        assert_eq!(span.col, Some(4));
+        assert_eq!(span.end_line, Some(2));
+        assert_eq!(span.end_col, Some(12));
+        assert_eq!(
+            diags[0].symbol.as_deref(),
+            Some("corpus_float_control::valid_quote")
+        );
+    }
+
+    #[test]
+    fn mixed_float_and_int_file_classifies_only_float_span() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn valid_quote(bid: f64) -> bool {\n    bid > 0.\n}\n\npub fn int_step(x: u32) -> u32 {\n    x + 1\n}\n",
+        )
+        .unwrap();
+
+        let float_out = CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "aeneas > [Error] Improperly typed constant value\naeneas > Source: 'src/lib.rs', lines 2:4-2:12\n".into(),
+            timed_out: false,
+        };
+        let float_diags = classify_extract_diagnostics(&float_out, Some(dir.path()));
+        assert_eq!(
+            float_diags[0].category,
+            RootCauseCategory::UnsupportedFloatExpr
+        );
+
+        let int_out = CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "aeneas > [Error] Improperly typed constant value\naeneas > Source: 'src/lib.rs', lines 6:4-6:9\n".into(),
+            timed_out: false,
+        };
+        let int_diags = classify_extract_diagnostics(&int_out, Some(dir.path()));
+        assert_eq!(int_diags[0].category, RootCauseCategory::AeneasExtractError);
+    }
+
+    #[test]
+    fn lean_diagnostics_keep_pre_kernel_mismatch_and_print_axioms_sorry_in_lean_stage() {
+        let output = concat!(
+            "Solution.lean:5:2: error: tactic 'rfl' failed\n",
+            "info: Solution.lean:8:0: 't_ok' depends on axioms: [sorryAx]\n",
+            "error: statement do not match for `t_ok`\n",
+            "error: Axiom 'badAx' is not permitted; it is used by 't_ok'\n",
+        );
+        let diags = classify_lean_diagnostics(output, Some(1), DiagnosticStage::Lean);
+        assert!(diags.iter().all(|d| d.stage == DiagnosticStage::Lean));
+        assert!(diags
+            .iter()
+            .any(|d| d.category == RootCauseCategory::LeanElaborationError
+                && d.symbol.as_deref() == Some("sorryAx")));
+        assert!(!diags
+            .iter()
+            .any(|d| d.category == RootCauseCategory::ForbiddenAxiom
+                && d.symbol.as_deref() == Some("sorryAx")));
+        assert!(diags
+            .iter()
+            .any(|d| d.category == RootCauseCategory::StatementMismatch));
+        assert!(diags.iter().any(
+            |d| d.category == RootCauseCategory::ForbiddenAxiom && d.message.contains("badAx")
+        ));
+    }
+
+    #[test]
+    fn static_guard_rejects_sorry_and_admit_in_model_and_solution() {
+        let sorry_src = "theorem t : True := by sorry\n";
+        let admit_src = "theorem t : True := by admit\n";
+        let d_sorry =
+            detect_forbidden_lean_constructs("Solution.lean", sorry_src, DiagnosticStage::Lean);
+        let d_admit =
+            detect_forbidden_lean_constructs("Model.lean", admit_src, DiagnosticStage::Assemble);
+        assert_eq!(d_sorry.len(), 1);
+        assert_eq!(d_sorry[0].symbol.as_deref(), Some("sorry"));
+        assert_eq!(d_admit.len(), 1);
+        assert_eq!(d_admit[0].symbol.as_deref(), Some("admit"));
+    }
 }

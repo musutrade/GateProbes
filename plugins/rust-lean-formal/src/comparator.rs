@@ -5,16 +5,45 @@ use crate::diagnostics::{detect_forbidden_lean_constructs, DiagnosticStage, Stru
 use crate::extract::assemble_model_lean;
 use crate::process::{run_with_timeout, CommandOutput};
 use crate::runtime::{
-    choose_judge_temp_parent, sha256_bytes, stage_runtime_packages_for_comparator,
-    RuntimeBundleInspection, RuntimeProfile, StagedLakePackage,
+    lean_sysroot_from_bin, run_in_readonly_runtime_sandbox, sha256_bytes, RuntimeBundleInspection,
+    RuntimeProfile, SandboxSpec,
 };
 use crate::toolchain::ResolvedToolchain;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+
+const PRIMITIVE_EXPORT_TARGETS: &[&str] = &[
+    "Nat.add",
+    "Nat.sub",
+    "Nat.mul",
+    "Nat.pow",
+    "Nat.gcd",
+    "Nat.div",
+    "Nat.mod",
+    "Nat.beq",
+    "Nat.ble",
+    "Nat.land",
+    "Nat.lor",
+    "Nat.xor",
+    "Nat.shiftLeft",
+    "Nat.shiftRight",
+    "String.ofList",
+    "Char.ofNat",
+    "List",
+    "eagerReduce",
+    "Nat",
+    "String",
+    "String.mk",
+    "Char",
+    "optParam",
+    "autoParam",
+    "semiOutParam",
+    "outParam",
+];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ComparatorReport {
@@ -58,39 +87,34 @@ pub struct ComparatorInput<'a> {
     pub toolchain: &'a ResolvedToolchain,
 }
 
-/// Assemble an isolated offline Lake workspace (`Model.lean`, ephemeral `Challenge.lean`,
-/// `Solution.lean`, `lake-manifest.json`, `comparator.json`) and execute `lake comparator`
-/// with its default `bwrap` sandbox (and `nanoda_bin` in `critical` mode).
+/// Compile and export `Model.lean`, ephemeral `Challenge.lean`, and `Solution.lean` inside a
+/// network-isolated (`--unshare-all`) `bwrap` sandbox with any frozen `aeneas_core` runtime
+/// mounted strictly read-only (`--ro-bind`), then judge the exports with `lake comparator`
+/// (Lean default kernel + `nanoda_bin` in `critical` mode).
 pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutcome> {
     let lake = input
         .toolchain
         .lake
         .as_deref()
         .context("`lake` executable not found (required for strict/critical mode)")?;
-    let same_fs_parent = if input.runtime_profile == RuntimeProfile::AeneasCore {
-        choose_judge_temp_parent(
-            input.workspace_dir,
-            input
-                .runtime_inspection
-                .and_then(|i| i.flat_lib_dir.as_deref()),
-        )
-    } else {
-        None
-    };
-    let _ephemeral_judge_temp = match same_fs_parent {
-        Some(parent) => Some(
-            tempfile::Builder::new()
-                .prefix("hg-rust-lean-judge-")
-                .tempdir_in(parent)
-                .context("failed to create same-filesystem judge directory")?,
-        ),
-        None => None,
-    };
-    let judge_dir = _ephemeral_judge_temp
-        .as_ref()
-        .map(|t| t.path().to_path_buf())
-        .unwrap_or_else(|| input.workspace_dir.join("lake-judge"));
-    fs::create_dir_all(&judge_dir)?;
+    let lean = input
+        .toolchain
+        .lean
+        .as_deref()
+        .context("`lean` executable not found (required for strict/critical mode)")?;
+    let bwrap = input
+        .toolchain
+        .bwrap
+        .as_deref()
+        .context("`bwrap` executable not found (required for strict/critical mode)")?;
+    let lean_sysroot = lean_sysroot_from_bin(lean)?;
+    let leanexport = lean_sysroot.join("bin/leanexport");
+    if !leanexport.is_file() {
+        bail!(
+            "`leanexport` executable not found at {}",
+            leanexport.display()
+        );
+    }
 
     let helper_texts: Vec<&str> = input
         .contract
@@ -127,45 +151,216 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         ));
     }
 
-    let staged_packages = if input.runtime_profile == RuntimeProfile::AeneasCore {
-        let inspection = input
-            .runtime_inspection
-            .context("`aeneas_core` runtime inspection missing before comparator execution")?;
-        stage_runtime_packages_for_comparator(inspection, &judge_dir)?
-    } else {
-        Vec::new()
-    };
-
+    let (runtime_root, runtime_lib_rel) = resolve_readonly_runtime_mount(input)?;
+    let judge_temp = tempfile::Builder::new()
+        .prefix("hg-rust-lean-judge-")
+        .tempdir_in(input.workspace_dir)
+        .or_else(|_| {
+            tempfile::Builder::new()
+                .prefix("hg-rust-lean-judge-")
+                .tempdir()
+        })
+        .context("failed to create ephemeral judge build directory")?;
+    let judge_dir = judge_temp.path();
+    fs::create_dir_all(judge_dir.join("out"))?;
     write_judge_files(
-        &judge_dir,
+        judge_dir,
         &model_lean,
         &challenge_lean,
         &solution_lean,
-        &staged_packages,
         input.contract,
         input.mode,
     )?;
 
-    let args = vec![
+    let extra_paths = vec!["/tmp/gp-work/out".to_string()];
+    let sandbox = SandboxSpec {
+        bwrap,
+        lean_sysroot: &lean_sysroot,
+        runtime_root,
+        runtime_lib_rel,
+        work_dir: judge_dir,
+        extra_lean_paths: &extra_paths,
+        timeout_secs: input.contract.lean_timeout_secs,
+    };
+
+    let (build_ok, build_out) =
+        compile_and_export_in_sandbox(&sandbox, lean, &leanexport, judge_dir, input.contract)?;
+    if !build_ok {
+        return Ok(evaluate_comparator_output_with_build(
+            build_out,
+            false,
+            input.contract,
+            input.mode,
+            input.runtime_profile,
+            model_lean_sha256,
+        ));
+    }
+
+    let cmp_args = vec![
         "comparator".to_string(),
         "--config".to_string(),
         "comparator.json".to_string(),
+        "--challenge-from-export".to_string(),
+        "challenge.export".to_string(),
+        "--solution-from-export".to_string(),
+        "solution.export".to_string(),
     ];
-    let out = run_with_timeout(
+    let cmp_out = run_with_timeout(
         lake,
-        &args,
-        Some(&judge_dir),
+        &cmp_args,
+        Some(judge_dir),
         &input.toolchain.env,
         input.contract.lean_timeout_secs,
     )?;
+    let merged = merge_command_outputs(build_out, cmp_out);
 
-    Ok(evaluate_comparator_output(
-        out,
+    Ok(evaluate_comparator_output_with_build(
+        merged,
+        true,
         input.contract,
         input.mode,
         input.runtime_profile,
         model_lean_sha256,
     ))
+}
+
+fn resolve_readonly_runtime_mount<'a>(
+    input: &'a ComparatorInput<'a>,
+) -> Result<(Option<&'a Path>, Option<&'a str>)> {
+    if input.runtime_profile != RuntimeProfile::AeneasCore {
+        return Ok((None, None));
+    }
+    let inspection = input
+        .runtime_inspection
+        .context("`aeneas_core` runtime inspection missing before comparator execution")?;
+    if !inspection.report.healthy {
+        bail!(
+            "refusing to run comparator with unhealthy `aeneas_core` runtime: {}",
+            inspection.report.errors.join("; ")
+        );
+    }
+    let rt_root = inspection
+        .bundle_root
+        .as_deref()
+        .context("verified `aeneas_core` bundle root missing")?;
+    Ok((Some(rt_root), inspection.runtime_lib_rel.as_deref()))
+}
+
+fn compile_and_export_in_sandbox(
+    sandbox: &SandboxSpec<'_>,
+    lean: &Path,
+    leanexport: &Path,
+    judge_dir: &Path,
+    contract: &ResolvedContract,
+) -> Result<(bool, CommandOutput)> {
+    let mut combined_stdout = String::new();
+    let mut combined_stderr = String::new();
+
+    for (src, olean) in [
+        ("Model.lean", "/tmp/gp-work/out/Model.olean"),
+        ("Challenge.lean", "/tmp/gp-work/out/Challenge.olean"),
+        ("Solution.lean", "/tmp/gp-work/out/Solution.olean"),
+    ] {
+        let args = vec![
+            "-R".to_string(),
+            ".".to_string(),
+            "-o".to_string(),
+            olean.to_string(),
+            src.to_string(),
+        ];
+        let out = run_in_readonly_runtime_sandbox(sandbox, lean, &args, None)?;
+        append_output(&mut combined_stdout, &mut combined_stderr, &out);
+        if out.timed_out || out.exit_code != 0 {
+            return Ok((
+                false,
+                CommandOutput {
+                    exit_code: out.exit_code,
+                    stdout: combined_stdout,
+                    stderr: combined_stderr,
+                    timed_out: out.timed_out,
+                },
+            ));
+        }
+    }
+
+    let targets = build_export_targets(contract);
+    for (module, dest_file) in [
+        ("Challenge", "challenge.export"),
+        ("Solution", "solution.export"),
+    ] {
+        let mut args = vec![module.to_string(), "--".to_string()];
+        args.extend(targets.iter().cloned());
+        let out = run_in_readonly_runtime_sandbox(sandbox, leanexport, &args, None)?;
+        if out.timed_out || out.exit_code != 0 {
+            append_output(&mut combined_stdout, &mut combined_stderr, &out);
+            return Ok((
+                false,
+                CommandOutput {
+                    exit_code: out.exit_code,
+                    stdout: combined_stdout,
+                    stderr: combined_stderr,
+                    timed_out: out.timed_out,
+                },
+            ));
+        }
+        fs::write(judge_dir.join(dest_file), out.stdout.as_bytes())?;
+        if !out.stderr.trim().is_empty() {
+            append_line(&mut combined_stderr, &out.stderr);
+        }
+    }
+
+    Ok((
+        true,
+        CommandOutput {
+            exit_code: 0,
+            stdout: combined_stdout,
+            stderr: combined_stderr,
+            timed_out: false,
+        },
+    ))
+}
+
+fn build_export_targets(contract: &ResolvedContract) -> Vec<String> {
+    let mut targets = Vec::new();
+    if contract.allowed_axioms.contains("Quot.sound") {
+        targets.extend(["Quot", "Quot.mk", "Quot.lift", "Quot.ind"].map(str::to_string));
+    }
+    for thm in &contract.theorems {
+        targets.push(thm.name.clone());
+    }
+    for ax in &contract.allowed_axioms {
+        targets.push(ax.clone());
+    }
+    targets.extend(PRIMITIVE_EXPORT_TARGETS.iter().map(|s| (*s).to_string()));
+    targets
+}
+
+fn append_output(stdout_acc: &mut String, stderr_acc: &mut String, out: &CommandOutput) {
+    if !out.stdout.trim().is_empty() {
+        append_line(stdout_acc, &out.stdout);
+    }
+    if !out.stderr.trim().is_empty() {
+        append_line(stderr_acc, &out.stderr);
+    }
+}
+
+fn append_line(acc: &mut String, chunk: &str) {
+    if !acc.is_empty() && !acc.ends_with('\n') {
+        acc.push('\n');
+    }
+    acc.push_str(chunk);
+}
+
+fn merge_command_outputs(first: CommandOutput, second: CommandOutput) -> CommandOutput {
+    let mut stdout = first.stdout;
+    let mut stderr = first.stderr;
+    append_output(&mut stdout, &mut stderr, &second);
+    CommandOutput {
+        exit_code: second.exit_code,
+        stdout,
+        stderr,
+        timed_out: first.timed_out || second.timed_out,
+    }
 }
 
 fn static_rejection_outcome(
@@ -227,34 +422,9 @@ fn write_judge_files(
     model_lean: &str,
     challenge_lean: &str,
     solution_lean: &str,
-    staged_packages: &[StagedLakePackage],
     contract: &ResolvedContract,
     mode: VerificationMode,
 ) -> Result<()> {
-    let lakefile = render_judge_lakefile(staged_packages);
-    let manifest_pkgs: Vec<Value> = staged_packages
-        .iter()
-        .map(|p| {
-            json!({
-                "type": "path",
-                "scope": "",
-                "name": p.name,
-                "manifestFile": p.manifest_file,
-                "inherited": p.inherited,
-                "dir": p.rel_dir,
-                "configFile": p.config_file
-            })
-        })
-        .collect();
-    let manifest = json!({
-        "version": "1.3.0",
-        "packagesDir": ".lake/packages",
-        "packages": manifest_pkgs,
-        "name": "judge",
-        "lakeDir": ".lake",
-        "fixedToolchain": false
-    });
-
     let theorem_names: Vec<&str> = contract.theorems.iter().map(|t| t.name.as_str()).collect();
     let permitted_axioms: Vec<&str> = contract.allowed_axioms.iter().map(String::as_str).collect();
     let mut cmp_cfg = json!({
@@ -267,11 +437,6 @@ fn write_judge_files(
         cmp_cfg["external_kernels"] = json!({ "nanoda": ["nanoda_bin"] });
     }
 
-    fs::write(judge_dir.join("lakefile.toml"), lakefile)?;
-    fs::write(
-        judge_dir.join("lake-manifest.json"),
-        serde_json::to_string_pretty(&manifest)?,
-    )?;
     fs::write(judge_dir.join("Model.lean"), model_lean)?;
     fs::write(judge_dir.join("Challenge.lean"), challenge_lean)?;
     fs::write(judge_dir.join("Solution.lean"), solution_lean)?;
@@ -280,23 +445,6 @@ fn write_judge_files(
         serde_json::to_string_pretty(&cmp_cfg)?,
     )?;
     Ok(())
-}
-
-fn render_judge_lakefile(staged_packages: &[StagedLakePackage]) -> String {
-    let mut text =
-        String::from("name = \"judge\"\nversion = \"0.1.0\"\ndefaultTargets = [\"Solution\"]\n\n");
-    for pkg in staged_packages {
-        if !pkg.inherited {
-            text.push_str(&format!(
-                "[[require]]\nname = \"{}\"\npath = \"{}\"\n\n",
-                pkg.name, pkg.rel_dir
-            ));
-        }
-    }
-    text.push_str(
-        "[[lean_lib]]\nname = \"Model\"\n\n[[lean_lib]]\nname = \"Challenge\"\n\n[[lean_lib]]\nname = \"Solution\"\n",
-    );
-    text
 }
 
 /// Generate `Challenge.lean` solely inside the ephemeral temp directory (`:= by sorry` never
@@ -383,8 +531,35 @@ pub fn render_solution_module_for_profile(
     format!("{}\n", parts.join("\n\n"))
 }
 
+#[cfg(test)]
 fn evaluate_comparator_output(
     out: CommandOutput,
+    contract: &ResolvedContract,
+    mode: VerificationMode,
+    runtime_profile: RuntimeProfile,
+    model_lean_sha256: String,
+) -> ComparatorOutcome {
+    let combined = out.combined();
+    let inferred_build_ok = combined.contains("Running Lean default kernel on solution")
+        || combined.contains("Running nanoda kernel on solution")
+        || combined.contains("Lean default kernel accepts the solution")
+        || combined.contains("Your solution is okay!")
+        || combined.contains("statement do not match")
+        || combined.contains("unpermitted axiom")
+        || combined.contains("not found in environment");
+    evaluate_comparator_output_with_build(
+        out,
+        inferred_build_ok,
+        contract,
+        mode,
+        runtime_profile,
+        model_lean_sha256,
+    )
+}
+
+fn evaluate_comparator_output_with_build(
+    out: CommandOutput,
+    lean_build_passed: bool,
     contract: &ResolvedContract,
     mode: VerificationMode,
     runtime_profile: RuntimeProfile,
@@ -397,14 +572,13 @@ fn evaluate_comparator_output(
         .then(|| combined.contains("nanoda kernel accepts the solution"));
     let lean_kernel_ran = lean_ok
         || combined.contains("Running Lean default kernel on solution")
-        || combined.contains("statement do not match")
-        || combined.contains("unpermitted axiom")
-        || combined.contains("not found in environment");
+        || combined.contains("Lean default kernel rejected the solution")
+        || combined.contains("Error while interacting with Lean default kernel");
     let nanoda_kernel_ran = mode == VerificationMode::Critical
         && (nanoda_ok == Some(true)
             || combined.contains("Running nanoda kernel on solution")
-            || combined.contains("nanoda kernel"));
-    let lean_build_passed = lean_kernel_ran || nanoda_kernel_ran || solution_okay;
+            || combined.contains("nanoda kernel rejected the solution")
+            || combined.contains("Error while interacting with nanoda kernel"));
     let external_kernels = if mode == VerificationMode::Critical {
         vec!["nanoda_bin".to_string()]
     } else {
@@ -665,10 +839,31 @@ mod tests {
         assert!(dual_pass.report.nanoda_kernel_ran);
         assert_eq!(dual_pass.report.nanoda_kernel_accepted, Some(true));
 
+        let pre_kernel_mismatch = evaluate_comparator_output(
+            CommandOutput {
+                exit_code: 1,
+                stdout: "error: statement do not match for `t_ok`\n".into(),
+                stderr: String::new(),
+                timed_out: false,
+            },
+            &contract,
+            VerificationMode::Critical,
+            RuntimeProfile::MinimalPrelude,
+            "msha".into(),
+        );
+        assert!(pre_kernel_mismatch.report.lean_build_passed);
+        assert!(!pre_kernel_mismatch.report.lean_kernel_ran);
+        assert!(!pre_kernel_mismatch.report.lean_kernel_accepted);
+        assert!(!pre_kernel_mismatch.report.nanoda_kernel_ran);
+        assert_eq!(
+            pre_kernel_mismatch.report.nanoda_kernel_accepted,
+            Some(false)
+        );
+
         let lean_only_reject = evaluate_comparator_output(
             CommandOutput {
                 exit_code: 1,
-                stdout: "Running nanoda kernel on solution\nnanoda kernel accepts the solution\nRunning Lean default kernel on solution\nerror: statement do not match\n".into(),
+                stdout: "Running nanoda kernel on solution\nnanoda kernel accepts the solution\nRunning Lean default kernel on solution\nLean default kernel rejected the solution\n".into(),
                 stderr: String::new(),
                 timed_out: false,
             },

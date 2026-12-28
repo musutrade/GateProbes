@@ -30,7 +30,8 @@ pub fn builtin_corpus() -> Vec<CorpusCase> {
     vec![
         case_scalar_in_mmdd_window(),
         case_option_exact(),
-        case_bounds_exact(),
+        case_bounds_min_max_exact(),
+        case_native_clamp_upstream_gap(),
         case_range_exact(),
         case_checked_add_exact(),
         case_saturating_sub_exact(),
@@ -44,6 +45,13 @@ pub fn find_corpus_case(id: &str) -> Option<CorpusCase> {
     builtin_corpus().into_iter().find(|c| c.id == id)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CorpusRuntimePins<'a> {
+    pub manifest_sha256: Option<&'a str>,
+    pub bundle_sha256: Option<&'a str>,
+    pub tool_lock: Option<&'a str>,
+}
+
 /// Materialize a built-in corpus case (positive or deliberately mutated negative) into `dir`.
 pub fn materialize_corpus_case(
     case: &CorpusCase,
@@ -52,8 +60,28 @@ pub fn materialize_corpus_case(
     profile: RuntimeProfile,
     mode: VerificationMode,
 ) -> Result<()> {
+    materialize_corpus_case_with_pins(
+        case,
+        dir,
+        mutated,
+        profile,
+        mode,
+        &CorpusRuntimePins::default(),
+    )
+}
+
+/// Materialize a built-in corpus case into `dir` with optional pinned runtime/tool-lock digests
+/// so live pinned trials use byte-for-byte identical sources, specs, and contracts.
+pub fn materialize_corpus_case_with_pins(
+    case: &CorpusCase,
+    dir: &Path,
+    mutated: bool,
+    profile: RuntimeProfile,
+    mode: VerificationMode,
+    pins: &CorpusRuntimePins<'_>,
+) -> Result<()> {
     if let Some((sib_name, sib_src)) = case.extra_sibling_crate {
-        return materialize_two_crate_workspace(case, dir, sib_name, sib_src, profile, mode);
+        return materialize_two_crate_workspace(case, dir, sib_name, sib_src, profile, mode, pins);
     }
     fs::create_dir_all(dir.join("src"))?;
     fs::create_dir_all(dir.join("proofs"))?;
@@ -77,7 +105,7 @@ pub fn materialize_corpus_case(
     fs::write(dir.join("proofs/Spec.lean"), spec)?;
 
     if mode.is_strict_or_higher() {
-        let contract = render_case_contract(case, profile, mode);
+        let contract = render_case_contract(case, profile, mode, pins);
         fs::write(dir.join("proofs/formal-contract.toml"), contract)?;
     }
     Ok(())
@@ -90,6 +118,7 @@ fn materialize_two_crate_workspace(
     sib_src: &str,
     profile: RuntimeProfile,
     mode: VerificationMode,
+    pins: &CorpusRuntimePins<'_>,
 ) -> Result<()> {
     fs::create_dir_all(dir.join("consumer/src"))?;
     fs::create_dir_all(dir.join("consumer/proofs"))?;
@@ -117,7 +146,7 @@ fn materialize_two_crate_workspace(
             .unwrap_or("theorem placeholder : True := trivial\n#print axioms placeholder\n"),
     )?;
     if mode.is_strict_or_higher() {
-        let contract = render_case_contract(case, profile, mode);
+        let contract = render_case_contract(case, profile, mode, pins);
         fs::write(dir.join("consumer/proofs/formal-contract.toml"), contract)?;
     }
     Ok(())
@@ -127,6 +156,7 @@ fn render_case_contract(
     case: &CorpusCase,
     profile: RuntimeProfile,
     mode: VerificationMode,
+    pins: &CorpusRuntimePins<'_>,
 ) -> String {
     let syms = case
         .required_symbols
@@ -134,11 +164,27 @@ fn render_case_contract(
         .map(|s| format!("\"{s}\""))
         .collect::<Vec<_>>()
         .join(", ");
-    let runtime_block = if profile == RuntimeProfile::AeneasCore {
-        format!("\n[runtime]\nprofile = \"aeneas_core\"\nrequired_symbols = [{syms}]\n")
+    let mut runtime_block = if profile == RuntimeProfile::AeneasCore {
+        let mut s =
+            format!("\n[runtime]\nprofile = \"aeneas_core\"\nrequired_symbols = [{syms}]\n");
+        if let Some(m) = pins.manifest_sha256 {
+            s.push_str(&format!("manifest_sha256 = \"{m}\"\n"));
+        }
+        if let Some(b) = pins.bundle_sha256 {
+            s.push_str(&format!("bundle_sha256 = \"{b}\"\n"));
+        }
+        if let Some(tl) = pins.tool_lock {
+            s.push_str(&format!("tool_lock = \"{tl}\"\n"));
+        }
+        s
+    } else if let Some(tl) = pins.tool_lock {
+        format!("\n[runtime]\nprofile = \"minimal_prelude\"\ntool_lock = \"{tl}\"\n")
     } else {
         String::new()
     };
+    if !runtime_block.is_empty() && !runtime_block.ends_with('\n') {
+        runtime_block.push('\n');
+    }
     let theorems = case.contract_theorems_toml.unwrap_or(
         "[[theorems]]\nname = \"probe_stub\"\nstatement = \"theorem probe_stub : True\"\n",
     );
@@ -316,20 +362,20 @@ theorem option_exact (a b : core.option.Option Std.U32) (cutoff : Std.U32) :
     }
 }
 
-fn case_bounds_exact() -> CorpusCase {
+fn case_bounds_min_max_exact() -> CorpusCase {
     CorpusCase {
-        id: "bounds_exact",
+        id: "bounds_min_max_exact",
         crate_name: "corpus_bounds",
         group: "bounds",
-        description: "i64/u32 min/max/clamp via core::cmp::{min,max} including negative values and invalid bounds lo > hi",
+        description: "i64/u32 core::cmp::{min,max} composition with explicit Option::None error branch on invalid bounds lo > hi (distinct from native Ord::clamp)",
         target_profile: RuntimeProfile::AeneasCore,
         expected_minimal_category: Some(RootCauseCategory::MissingRuntimeSymbol),
         rust_positive: "\
-pub fn clamp_signed(qty: i64, lo: i64, hi: i64) -> i64 {
+pub fn bounded_signed(qty: i64, lo: i64, hi: i64) -> Option<i64> {
     if lo > hi {
-        lo
+        None
     } else {
-        core::cmp::min(core::cmp::max(qty, lo), hi)
+        Some(core::cmp::min(core::cmp::max(qty, lo), hi))
     }
 }
 
@@ -339,11 +385,11 @@ pub fn cap_unsigned(a: u32, b: u32, floor: u32) -> u32 {
 ",
         rust_negative: Some(
             "\
-pub fn clamp_signed(qty: i64, lo: i64, hi: i64) -> i64 {
+pub fn bounded_signed(qty: i64, lo: i64, hi: i64) -> Option<i64> {
     if lo > hi {
-        hi
+        Some(lo)
     } else {
-        core::cmp::min(core::cmp::max(qty, lo), hi)
+        Some(core::cmp::min(core::cmp::max(qty, lo), hi))
     }
 }
 
@@ -355,15 +401,15 @@ pub fn cap_unsigned(a: u32, b: u32, floor: u32) -> u32 {
         extra_sibling_crate: None,
         contract_theorems_toml: Some(
             r#"[[theorems]]
-name = "bounds_exact"
+name = "bounds_min_max_exact"
 open_namespaces = ["corpus_bounds"]
 statement = """
-theorem bounds_exact (qty lo hi : Std.I64) :
-    corpus_bounds.clamp_signed qty lo hi =
-      ok (if lo.val > hi.val then lo
-          else if qty.val < lo.val then lo
-          else if qty.val > hi.val then hi
-          else qty)
+theorem bounds_min_max_exact (qty lo hi : Std.I64) :
+    corpus_bounds.bounded_signed qty lo hi =
+      if lo.val > hi.val then ok core.option.Option.None
+      else if qty.val < lo.val then ok (core.option.Option.Some lo)
+      else if qty.val > hi.val then ok (core.option.Option.Some hi)
+      else ok (core.option.Option.Some qty)
 """
 
 [[theorems]]
@@ -378,34 +424,34 @@ theorem cap_unsigned_exact (a b floor : Std.U32) :
 "#,
         ),
         contract_obligations_toml: Some(
-            "[[obligations]]\nfunction = \"corpus_bounds::clamp_signed\"\ntheorems = [\"bounds_exact\"]\n\n[[obligations]]\nfunction = \"corpus_bounds::cap_unsigned\"\ntheorems = [\"cap_unsigned_exact\"]\n",
+            "[[obligations]]\nfunction = \"corpus_bounds::bounded_signed\"\ntheorems = [\"bounds_min_max_exact\"]\n\n[[obligations]]\nfunction = \"corpus_bounds::cap_unsigned\"\ntheorems = [\"cap_unsigned_exact\"]\n",
         ),
         spec_lean: Some(
             r#"open corpus_bounds
 
-theorem bounds_exact (qty lo hi : Std.I64) :
-    corpus_bounds.clamp_signed qty lo hi =
-      ok (if lo.val > hi.val then lo
-          else if qty.val < lo.val then lo
-          else if qty.val > hi.val then hi
-          else qty) := by
-  unfold corpus_bounds.clamp_signed core.cmp.max core.cmp.min core.I64.Insts.CoreCmpOrd core.mkIOrd
+theorem bounds_min_max_exact (qty lo hi : Std.I64) :
+    corpus_bounds.bounded_signed qty lo hi =
+      if lo.val > hi.val then ok core.option.Option.None
+      else if qty.val < lo.val then ok (core.option.Option.Some lo)
+      else if qty.val > hi.val then ok (core.option.Option.Some hi)
+      else ok (core.option.Option.Some qty) := by
+  unfold corpus_bounds.bounded_signed core.cmp.max core.cmp.min core.I64.Insts.CoreCmpOrd core.mkIOrd
   simp only [bind_ok, Ord.compare, compareOfLessAndEq, IScalar.lt_equiv]
   by_cases h0 : lo.val > hi.val
   · simp [h0]
   · simp only [h0, ↓reduceIte]
     by_cases h1 : qty.val < lo.val
     · simp only [h1, ↓reduceIte, bind_ok]
-      split_ifs <;> first | rfl | omega
+      split_ifs <;> simp only [bind_ok] <;> omega
     · by_cases h2 : qty.val = lo.val
       · have h_eq : lo = qty := by
           cases lo; cases qty; simp only [IScalar.val] at h2
           congr 1; exact BitVec.eq_of_toInt_eq h2.symm
         subst h_eq
         simp only [lt_irrefl, ↓reduceIte, bind_ok]
-        split_ifs <;> first | rfl | omega
+        split_ifs <;> simp only [bind_ok] <;> omega
       · simp only [h1, h2, ↓reduceIte, bind_ok]
-        split_ifs <;> first | rfl | omega
+        split_ifs <;> simp only [bind_ok] <;> omega
 
 theorem cap_unsigned_exact (a b floor : Std.U32) :
     corpus_bounds.cap_unsigned a b floor =
@@ -446,15 +492,49 @@ theorem cap_unsigned_exact (a b floor : Std.U32) :
           simp [hfe, heq]
         · simp [hf, hfe]
 
-#print axioms bounds_exact
+#print axioms bounds_min_max_exact
 #print axioms cap_unsigned_exact
 "#,
         ),
         required_symbols: &[
             "core.cmp.max core.I64.Insts.CoreCmpOrd",
+            "core.cmp.min core.I64.Insts.CoreCmpOrd",
+            "core.cmp.max core.U32.Insts.CoreCmpOrd",
             "core.cmp.min core.U32.Insts.CoreCmpOrd",
-            "core.cmp.clamp core.I64.Insts.CoreCmpOrd",
+            "core.option.Option",
         ],
+    }
+}
+
+fn case_native_clamp_upstream_gap() -> CorpusCase {
+    CorpusCase {
+        id: "native_clamp_upstream_gap",
+        crate_name: "corpus_native_clamp",
+        group: "native_clamp_gap",
+        description: "Native Ord::clamp (method & UFCS forms) extracts to invalid projection CoreCmpOrd.clamp under CoreModels v0.3.46; must fail closed as missing_runtime_symbol",
+        target_profile: RuntimeProfile::AeneasCore,
+        expected_minimal_category: Some(RootCauseCategory::MissingRuntimeSymbol),
+        rust_positive: "\
+pub fn clamp_i64_ufcs(x: i64, lo: i64, hi: i64) -> i64 {
+    <i64 as core::cmp::Ord>::clamp(x, lo, hi)
+}
+",
+        rust_negative: None,
+        extra_sibling_crate: None,
+        contract_theorems_toml: Some(
+            r#"[[theorems]]
+name = "native_clamp_probe"
+open_namespaces = ["corpus_native_clamp"]
+statement = "theorem native_clamp_probe (x lo hi : Std.I64) : corpus_native_clamp.clamp_i64_ufcs x lo hi = corpus_native_clamp.clamp_i64_ufcs x lo hi"
+"#,
+        ),
+        contract_obligations_toml: Some(
+            "[[obligations]]\nfunction = \"corpus_native_clamp::clamp_i64_ufcs\"\ntheorems = [\"native_clamp_probe\"]\n",
+        ),
+        spec_lean: Some(
+            "open corpus_native_clamp\ntheorem native_clamp_probe (x lo hi : Std.I64) : corpus_native_clamp.clamp_i64_ufcs x lo hi = corpus_native_clamp.clamp_i64_ufcs x lo hi := rfl\n#print axioms native_clamp_probe\n",
+        ),
+        required_symbols: &[],
     }
 }
 

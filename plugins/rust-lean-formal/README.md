@@ -8,7 +8,7 @@ runtime dependency).
 
 | Mode | Engine | Guarantees |
 | --- | --- | --- |
-| `lightweight` | `cargo-hax` + `lean` (`#print axioms`) | Onboarding & fast kernel axiom check (`{propext, Classical.choice, Quot.sound}`). |
+| `lightweight` | `cargo --offline hax` + `lean` (`#print axioms`) | Diagnostic-only onboarding & fast axiom check (`diagnostic_only = true`, `verified_theorems = 0`, `lean_kernel = not_applicable`; uses frozen read-only `bwrap` `LEAN_PATH` under `aeneas_core`). |
 | `strict` | `cargo-hax` + `lake comparator` (`bwrap` sandbox) + `syn`/`.llbc` coverage | Exact theorem statement matching against sorry-free protected contract, shared `Prelude`/`helpers` protection, `starter_identity` ban, function obligation coverage + structured `pending_obligations`. |
 | `critical` | Everything in `strict` + `nanoda_bin` external kernel | Independent dual-kernel acceptance (`Lean default kernel` + `nanoda_bin`) inside `bwrap`. |
 
@@ -34,19 +34,28 @@ gateprobes-rust-lean verify \
 - **Explicit runtime profile (`minimal_prelude` | `aeneas_core`)**: Defaults to
   `minimal_prelude` (100% compatible with existing contracts) and binds a
   deterministic SHA-256 digest even for the built-in prelude. `aeneas_core`
-  supports the frozen `gateprobes-lean-runtime/v1` offline bundle format
+  enforces mandatory core modules (`Aeneas`, `CoreModels`) and package closure
+  (`aeneas`, `hax-lean`, `mathlib`, `batteries`, `aesop`, `Qq`, append-only),
+  verifies the frozen `gateprobes-lean-runtime/v1` offline bundle format
   (`runtime-manifest.json` + byte-sorted `files.sha256` covering `lib/lean` and
-  `manifests` with `bundle_sha256 == sha256(files.sha256)`, symlink/extra-file/tamper
-  rejection, host Lean/Lake version checks, read-only staging inside `bwrap`),
-  active `lean --stdin` module/symbol probing in both `doctor` and `verify`, and
-  Fail-Closed rejection without silent fallback when packages or symbols are missing.
+  `manifests` with `bundle_sha256 == sha256(files.sha256)`, path-traversal/symlink/extra-file/tamper
+  rejection, host Lean/Lake version checks), mounts the frozen runtime strictly
+  read-only via `bwrap --ro-bind` + `--unshare-all` (zero hardlinks/copies into
+  writable build dirs) for both `doctor` probes and `verify` compilation/export,
+  enforces offline extraction (`cargo --offline hax` + `CARGO_NET_OFFLINE=true`),
+  and verifies `gateprobes-tool-lock/v1` versions and SHA-256 digests against
+  live discovered `cargo-hax`, `charon`, `aeneas`, `lean`, `lake`, and
+  `nanoda_bin` binaries.
 - **Independent stage breakdown (`stages` & `structured_diagnostics`)**: Splits
   `extract`, `assemble`, `lean`, `lean_kernel`, `nanoda_kernel`, and `unmapped`
-  statuses/counts (never counting `not_run`/`not_applicable` as passed, never
-  conflating comparator exit code with dual-kernel verdicts, and zeroing
-  `verified_theorems` on overall failure). Preserves Rust source spans and
-  root-cause categories (`unsupported_float_expr`, `aeneas_extract_error`,
-  `missing_external_def`, `missing_runtime_symbol`, `runtime_bundle_incomplete`,
+  statuses/counts (never counting `not_run`/`not_applicable` as passed, recording
+  `lean_kernel`/`nanoda_kernel` strictly from real kernel start/accept/reject
+  signals rather than pre-kernel `compareAt`/`checkAxioms` failures, separating
+  mapping gaps from `mapped_unproved_functions`, and zeroing `verified_theorems`
+  on overall failure or `lightweight` `diagnostic_only` runs). Preserves Rust
+  source spans and root-cause categories (`unsupported_float_expr` scoped to the
+  actual error span, `aeneas_extract_error`, `missing_external_def`,
+  `missing_runtime_symbol`, `runtime_bundle_incomplete`, `runtime_digest_mismatch`,
   `forbidden_construct`, etc.).
 - **Static & external-template red lines**: Rejects `FunsExternal*` /
   `TypesExternal*` template `axiom`/`opaque` stubs during `assemble` and rejects

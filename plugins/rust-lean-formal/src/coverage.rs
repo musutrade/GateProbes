@@ -70,11 +70,13 @@ pub struct CoverageSummary {
     pub registered_mapped_functions: usize,
     pub waived_functions: usize,
     pub contract_covered_theorems_verified_functions: usize,
+    pub mapped_theorem_failed_functions: usize,
     pub ungrounded_mappings: usize,
     pub unmapped_functions: usize,
     pub syn_only_unextracted_functions: usize,
     pub llbc_only_functions: usize,
     pub stale_obligations: usize,
+    pub invalid_waivers: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1045,6 +1047,7 @@ fn handle_mapped_fn(
     let grounding = evaluate_mapping_grounding(name, mapped, input);
 
     if !all_theorems_ok {
+        summary.mapped_theorem_failed_functions += 1;
         pending.push(PendingObligation {
             function: name.to_string(),
             file: file.clone(),
@@ -1217,7 +1220,6 @@ fn handle_syn_only(
     errors: &mut Vec<String>,
 ) -> FunctionCoverageRecord {
     let (file, line, col) = loc;
-    summary.syn_only_unextracted_functions += 1;
     if let Some(waiver) = contract.waivers.get(name) {
         if validate_waiver_runtime(waiver, now).is_none() {
             summary.waived_functions += 1;
@@ -1235,7 +1237,9 @@ fn handle_syn_only(
                 theorem_verification_status: "waived".to_string(),
             };
         }
+        summary.invalid_waivers += 1;
     }
+    summary.syn_only_unextracted_functions += 1;
     let mapped = contract.obligations.get(name).cloned().unwrap_or_default();
     let reason = format!(
         "function `{name}` exists in Rust source (`syn`) but was NOT extracted into Charon `.llbc` (possible cfg/namespace exclusion); cannot be silently counted as proven"
@@ -1281,6 +1285,7 @@ fn handle_waived_fn(
 ) -> FunctionCoverageRecord {
     let (file, line, col) = loc;
     if let Some(err) = validate_waiver_runtime(waiver, now) {
+        summary.invalid_waivers += 1;
         errors.push(err.clone());
         pending.push(PendingObligation {
             function: name.to_string(),
@@ -1547,5 +1552,76 @@ theorems = ["outer_ok"]
         assert_eq!(pend.file.as_deref(), Some("src/lib.rs"));
         assert_eq!(pend.line, Some(3));
         assert_eq!(pend.col, Some(0));
+    }
+
+    #[test]
+    fn separates_mapped_unproved_from_unmapped_gaps() {
+        let dir = tempdir().unwrap();
+        let contract_path = dir.path().join("formal-contract.toml");
+        fs::create_dir_all(dir.path().join("proofs")).unwrap();
+        fs::write(dir.path().join("proofs/Spec.lean"), "").unwrap();
+        fs::write(
+            &contract_path,
+            r#"
+version = 1
+mode = "critical"
+[lean]
+specs = ["proofs/Spec.lean"]
+[[theorems]]
+name = "outer_ok"
+statement = "theorem outer_ok : True"
+[[obligations]]
+function = "demo::outer"
+theorems = ["outer_ok"]
+"#,
+        )
+        .unwrap();
+        let contract = crate::contract::load_formal_contract(&contract_path).unwrap();
+        let mut syn_fns = BTreeMap::new();
+        syn_fns.insert(
+            "demo::outer".into(),
+            SynFunctionInfo {
+                path: "demo::outer".into(),
+                rel_file: "src/lib.rs".into(),
+                fn_name: "outer".into(),
+                is_inherent_impl: false,
+                line: 1,
+                col: 0,
+                is_public: true,
+                cfg_attrs: Vec::new(),
+            },
+        );
+        let mut llbc_fns = BTreeMap::new();
+        llbc_fns.insert(
+            "demo::outer".into(),
+            LlbcFunctionInfo {
+                path: "demo::outer".into(),
+                rel_file: Some("src/lib.rs".into()),
+                line: Some(1),
+                col: Some(0),
+                direct_callees: BTreeSet::new(),
+            },
+        );
+        let proved = BTreeSet::new();
+        let elaborated = BTreeMap::from([(
+            "outer_ok".to_string(),
+            BTreeSet::from(["demo.outer".to_string()]),
+        )]);
+        let report = evaluate_obligation_coverage(&CoverageEvalInput {
+            contract: &contract,
+            baseline_contract: None,
+            syn_fns: &syn_fns,
+            llbc_fns: &llbc_fns,
+            llbc_path: None,
+            proved_theorems: &proved,
+            elaborated_type_constants: &elaborated,
+        });
+        assert!(!report.passed);
+        assert!(report.errors.is_empty());
+        assert_eq!(report.summary.mapped_theorem_failed_functions, 1);
+        assert_eq!(report.summary.unmapped_functions, 0);
+        assert_eq!(report.summary.ungrounded_mappings, 0);
+        assert_eq!(report.summary.syn_only_unextracted_functions, 0);
+        assert_eq!(report.pending_obligations.len(), 1);
     }
 }

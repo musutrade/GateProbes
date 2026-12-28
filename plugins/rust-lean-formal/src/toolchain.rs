@@ -19,9 +19,12 @@ const DOCTOR_TIMEOUT_SECS: u64 = 15;
 pub struct ResolvedToolchain {
     pub tools_dir: Option<PathBuf>,
     pub runtime_bundle: Option<PathBuf>,
+    pub tool_lock: Option<PathBuf>,
     pub cargo: Option<PathBuf>,
     pub rustc: Option<PathBuf>,
     pub cargo_hax: Option<PathBuf>,
+    pub charon: Option<PathBuf>,
+    pub aeneas: Option<PathBuf>,
     pub lean: Option<PathBuf>,
     pub lake: Option<PathBuf>,
     pub bwrap: Option<PathBuf>,
@@ -47,6 +50,8 @@ pub struct DoctorReport {
     pub runtime_profile: RuntimeProfile,
     pub healthy: bool,
     pub toolchain_digest_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_lock_sha256: Option<String>,
     pub tools: Vec<ToolStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime: Option<RuntimeProbeReport>,
@@ -63,18 +68,44 @@ pub fn discover_toolchain(args: &ToolchainArgs) -> ResolvedToolchain {
     let nanoda = resolve_binary(args.nanoda.as_deref(), "nanoda_bin", &search_dirs);
 
     let env = build_process_env(args, &search_dirs, cargo_hax.as_deref(), bwrap.as_deref());
+    let cache_home = env.get("XDG_CACHE_HOME").map(PathBuf::from);
+    let aeneas = discover_hax_cached_tool(cache_home.as_deref(), "aeneas", "aeneas")
+        .or_else(|| resolve_binary(None, "aeneas", &search_dirs));
+    let charon = discover_hax_cached_tool(cache_home.as_deref(), "aeneas", "charon")
+        .or_else(|| discover_hax_cached_tool(cache_home.as_deref(), "charon", "charon"))
+        .or_else(|| resolve_binary(None, "charon", &search_dirs));
+
     ResolvedToolchain {
         tools_dir: args.tools_dir.clone(),
         runtime_bundle: args.runtime_bundle.clone(),
+        tool_lock: args.tool_lock.clone(),
         cargo,
         rustc,
         cargo_hax,
+        charon,
+        aeneas,
         lean,
         lake,
         bwrap,
         nanoda,
         env,
     }
+}
+
+fn discover_hax_cached_tool(
+    cache_home: Option<&Path>,
+    subdir: &str,
+    bin_name: &str,
+) -> Option<PathBuf> {
+    let root = cache_home?.join("hax/tools").join(subdir);
+    let entries = fs::read_dir(&root).ok()?;
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path().join(bin_name))
+        .filter(|p| is_executable_file(p))
+        .collect();
+    found.sort();
+    found.pop()
 }
 
 fn build_search_dirs(args: &ToolchainArgs) -> Vec<PathBuf> {
@@ -252,13 +283,36 @@ pub fn run_doctor_with_inspection(
     mode: VerificationMode,
     runtime_cfg: &ResolvedRuntimeConfig,
 ) -> (DoctorReport, RuntimeBundleInspection) {
+    let mut effective_rt = runtime_cfg.clone();
+    if effective_rt.bundle_dir.is_none() {
+        effective_rt.bundle_dir = toolchain.runtime_bundle.clone();
+    }
+    if effective_rt.tool_lock_path.is_none() {
+        if let Some(ref p) = toolchain.tool_lock {
+            effective_rt.tool_lock_path = Some(p.clone());
+            effective_rt.tool_lock_sha256 = sha256_file_opt(p);
+        }
+    }
+
     let mut tools = vec![
         probe_tool("cargo", toolchain.cargo.as_deref(), &toolchain.env),
         probe_tool("rustc", toolchain.rustc.as_deref(), &toolchain.env),
         probe_tool("cargo-hax", toolchain.cargo_hax.as_deref(), &toolchain.env),
+        probe_tool_with_arg(
+            "charon",
+            toolchain.charon.as_deref(),
+            "version",
+            &toolchain.env,
+        ),
+        probe_tool_with_arg(
+            "aeneas",
+            toolchain.aeneas.as_deref(),
+            "-version",
+            &toolchain.env,
+        ),
         probe_tool("lean", toolchain.lean.as_deref(), &toolchain.env),
     ];
-    if mode.is_strict_or_higher() {
+    if mode.is_strict_or_higher() || effective_rt.profile == RuntimeProfile::AeneasCore {
         tools.push(probe_tool(
             "lake",
             toolchain.lake.as_deref(),
@@ -266,14 +320,12 @@ pub fn run_doctor_with_inspection(
         ));
         tools.push(probe_bwrap(toolchain.bwrap.as_deref(), &toolchain.env));
     }
-    if mode == VerificationMode::Critical {
+    if mode == VerificationMode::Critical
+        || (effective_rt.tool_lock_path.is_some() && toolchain.nanoda.is_some())
+    {
         tools.push(probe_nanoda(toolchain.nanoda.as_deref(), &toolchain.env));
     }
 
-    let mut effective_rt = runtime_cfg.clone();
-    if effective_rt.bundle_dir.is_none() {
-        effective_rt.bundle_dir = toolchain.runtime_bundle.clone();
-    }
     let host_versions = HostToolVersions {
         lean_version: tools
             .iter()
@@ -287,9 +339,12 @@ pub fn run_doctor_with_inspection(
     let inspection = inspect_and_probe_runtime(
         &effective_rt,
         toolchain.lean.as_deref(),
+        toolchain.bwrap.as_deref(),
         &toolchain.env,
         toolchain.tools_dir.as_deref(),
         &host_versions,
+        mode,
+        &tools,
     );
 
     let tools_ok = tools.iter().all(|t| t.found && t.error.is_none());
@@ -302,6 +357,7 @@ pub fn run_doctor_with_inspection(
         runtime_profile: effective_rt.profile,
         healthy,
         toolchain_digest_sha256,
+        tool_lock_sha256: effective_rt.tool_lock_sha256,
         tools,
         runtime: Some(inspection.report.clone()),
     };
@@ -336,11 +392,20 @@ fn sha256_file_opt(path: &Path) -> Option<String> {
 }
 
 fn probe_tool(name: &str, path: Option<&Path>, env: &BTreeMap<String, String>) -> ToolStatus {
+    probe_tool_with_arg(name, path, "--version", env)
+}
+
+fn probe_tool_with_arg(
+    name: &str,
+    path: Option<&Path>,
+    flag: &str,
+    env: &BTreeMap<String, String>,
+) -> ToolStatus {
     let Some(bin) = path else {
         return missing_tool(name);
     };
 
-    let version_arg = vec!["--version".to_string()];
+    let version_arg = vec![flag.to_string()];
     match run_with_timeout(bin, &version_arg, None, env, DOCTOR_TIMEOUT_SECS) {
         Ok(out) if !out.timed_out && out.exit_code == 0 => ToolStatus {
             name: name.to_string(),
@@ -350,7 +415,7 @@ fn probe_tool(name: &str, path: Option<&Path>, env: &BTreeMap<String, String>) -
             sha256: sha256_file_opt(bin),
             error: None,
         },
-        Ok(out) => failed_probe(name, bin, "--version", out.exit_code, &out.combined()),
+        Ok(out) => failed_probe(name, bin, flag, out.exit_code, &out.combined()),
         Err(err) => spawn_error_probe(name, bin, &err.to_string()),
     }
 }
@@ -367,6 +432,7 @@ fn probe_bwrap(path: Option<&Path>, env: &BTreeMap<String, String>) -> ToolStatu
         "--ro-bind".to_string(),
         "/".to_string(),
         "/".to_string(),
+        "--unshare-net".to_string(),
         "--".to_string(),
         "true".to_string(),
     ];

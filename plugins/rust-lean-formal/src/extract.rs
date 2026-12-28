@@ -1,7 +1,10 @@
 use crate::config::ResolvedVerifyConfig;
 use crate::diagnostics::{detect_external_template_axioms, StructuredDiagnostic};
 use crate::process::{run_with_timeout, CommandOutput};
-use crate::runtime::{sha256_bytes, RuntimeProfile};
+use crate::runtime::{
+    lean_sysroot_from_bin, run_in_readonly_runtime_sandbox, sha256_bytes, RuntimeBundleInspection,
+    RuntimeProfile, SandboxSpec,
+};
 use crate::toolchain::ResolvedToolchain;
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -272,6 +275,7 @@ pub fn run_hax_extraction(
         "CARGO_TARGET_DIR".to_string(),
         isolated.target_dir.to_string_lossy().into_owned(),
     );
+    run_env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
 
     let hax_args = build_hax_args(cfg);
     let extract_output = run_with_timeout(
@@ -364,10 +368,12 @@ fn collect_rs_files_rec(root: &Path, cur: &Path, out: &mut BTreeMap<String, Stri
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_extraction_and_lean(
     isolated: &IsolatedCrate,
     cfg: &ResolvedVerifyConfig,
     toolchain: &ResolvedToolchain,
+    runtime_inspection: &RuntimeBundleInspection,
     prelude_text: &str,
     helper_texts: &[String],
     spec_texts: &[String],
@@ -409,19 +415,41 @@ pub fn run_extraction_and_lean(
     let verify_file = isolated.crate_dir.join("Verify.lean");
     fs::write(&verify_file, &combined)?;
 
-    let mut run_env = toolchain.env.clone();
-    run_env.insert(
-        "CARGO_TARGET_DIR".to_string(),
-        isolated.target_dir.to_string_lossy().into_owned(),
-    );
-    let lean_args = vec![verify_file.to_string_lossy().into_owned()];
-    let lean_output = run_with_timeout(
-        lean,
-        &lean_args,
-        Some(&isolated.crate_dir),
-        &run_env,
-        cfg.lean_timeout_secs,
-    )?;
+    let lean_output = if cfg.runtime.profile == RuntimeProfile::AeneasCore {
+        let bwrap = toolchain.bwrap.as_deref().context(
+            "`bwrap` executable required to mount frozen `aeneas_core` runtime read-only",
+        )?;
+        let rt_root = runtime_inspection
+            .bundle_root
+            .as_deref()
+            .context("verified `aeneas_core` runtime bundle root missing")?;
+        let sysroot = lean_sysroot_from_bin(lean)?;
+        let spec = SandboxSpec {
+            bwrap,
+            lean_sysroot: &sysroot,
+            runtime_root: Some(rt_root),
+            runtime_lib_rel: runtime_inspection.runtime_lib_rel.as_deref(),
+            work_dir: &isolated.crate_dir,
+            extra_lean_paths: &[],
+            timeout_secs: cfg.lean_timeout_secs,
+        };
+        let lean_args = vec!["Verify.lean".to_string()];
+        run_in_readonly_runtime_sandbox(&spec, lean, &lean_args, None)?
+    } else {
+        let mut run_env = toolchain.env.clone();
+        run_env.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            isolated.target_dir.to_string_lossy().into_owned(),
+        );
+        let lean_args = vec![verify_file.to_string_lossy().into_owned()];
+        run_with_timeout(
+            lean,
+            &lean_args,
+            Some(&isolated.crate_dir),
+            &run_env,
+            cfg.lean_timeout_secs,
+        )?
+    };
 
     Ok(ExtractionResult {
         extract_output: extracted.extract_output,
@@ -436,7 +464,11 @@ pub fn run_extraction_and_lean(
 }
 
 fn build_hax_args(cfg: &ResolvedVerifyConfig) -> Vec<String> {
-    let mut args = vec!["hax".to_string(), "into".to_string()];
+    let mut args = vec![
+        "--offline".to_string(),
+        "hax".to_string(),
+        "into".to_string(),
+    ];
     if let Some(ns) = &cfg.include_namespaces {
         args.push("-i".to_string());
         args.push(ns.clone());
@@ -849,7 +881,8 @@ end sample_kernel
         for required in [
             "scalar_in_mmdd_window",
             "option_exact",
-            "bounds_exact",
+            "bounds_min_max_exact",
+            "native_clamp_upstream_gap",
             "range_exact",
             "checked_add_exact",
             "saturating_sub_exact",
@@ -862,7 +895,7 @@ end sample_kernel
         for pair_id in [
             "scalar_in_mmdd_window",
             "option_exact",
-            "bounds_exact",
+            "bounds_min_max_exact",
             "range_exact",
             "checked_add_exact",
             "saturating_sub_exact",
@@ -878,5 +911,35 @@ end sample_kernel
             );
             assert!(case.spec_lean.is_some(), "{pair_id} missing Lean spec");
         }
+    }
+
+    #[test]
+    fn build_hax_args_enforces_offline_flag() {
+        let cfg = ResolvedVerifyConfig {
+            mode: crate::cli::VerificationMode::Critical,
+            base_dir: PathBuf::from("."),
+            manifest: PathBuf::from("Cargo.toml"),
+            package: None,
+            include_namespaces: None,
+            charon_args: None,
+            aeneas_args: None,
+            prelude: None,
+            helpers: Vec::new(),
+            specs: Vec::new(),
+            required_theorems: Vec::new(),
+            allowed_axioms: BTreeSet::new(),
+            keep_trait_impls: false,
+            extract_defs: Vec::new(),
+            hax_timeout_secs: 60,
+            lean_timeout_secs: 60,
+            runtime: crate::runtime::ResolvedRuntimeConfig::default(),
+            contract: None,
+            baseline_contract: None,
+            require_baseline: false,
+            candidate_config_error: None,
+        };
+        let args = build_hax_args(&cfg);
+        assert_eq!(args.first().map(String::as_str), Some("--offline"));
+        assert_eq!(args.get(1).map(String::as_str), Some("hax"));
     }
 }

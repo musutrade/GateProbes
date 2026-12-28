@@ -101,9 +101,11 @@ pub struct InputDigests {
 pub struct VerifySummary {
     pub required_theorems: usize,
     pub verified_theorems: usize,
+    pub diagnostic_passed_theorems: usize,
     pub counterexample_count: usize,
     pub error_count: usize,
     pub pending_obligation_count: usize,
+    pub mapped_unproved_functions: usize,
     pub unmapped_functions: usize,
     pub ungrounded_mappings: usize,
     pub unextracted_functions: usize,
@@ -236,7 +238,11 @@ fn build_initial_inputs(
         runtime_profile: cfg.runtime.profile,
         runtime_manifest_sha256: runtime.manifest_sha256.clone(),
         runtime_bundle_sha256: runtime.bundle_sha256.clone(),
-        tool_lock_sha256: cfg.runtime.tool_lock_sha256.clone(),
+        tool_lock_sha256: cfg
+            .runtime
+            .tool_lock_sha256
+            .clone()
+            .or_else(|| doctor.tool_lock_sha256.clone()),
         toolchain_digest_sha256: doctor.toolchain_digest_sha256.clone(),
     })
 }
@@ -486,27 +492,13 @@ fn build_strict_stages(
     coverage: Option<&CoverageReport>,
 ) -> StageBreakdown {
     let thm_count = contract.theorems.len();
-    let assemble_failed = static_diags
-        .iter()
-        .any(|d| d.stage == DiagnosticStage::Assemble);
-    let assemble = if assemble_failed {
-        StageOutcome::failed(
-            None,
-            1,
-            0,
-            1,
-            Some("forbidden construct detected in assembled Model.lean".to_string()),
-        )
+    let static_rejected = !static_diags.is_empty();
+    let assemble = if static_rejected {
+        StageOutcome::failed(None, 1, 0, 1, Some(static_rejection_detail(static_diags)))
     } else {
         StageOutcome::passed(None, 1, None)
     };
-    let lean = if assemble_failed {
-        StageOutcome::not_run()
-    } else if cmp.lean_build_passed {
-        StageOutcome::passed(Some(0), thm_count, None)
-    } else {
-        StageOutcome::failed(cmp.exit_code, thm_count.max(1), 0, thm_count.max(1), None)
-    };
+    let lean = build_strict_lean_stage(static_rejected, cmp, thm_count);
     let lean_kernel = build_lean_kernel_stage(cmp, thm_count);
     let nanoda_kernel = build_nanoda_kernel_stage(mode, cmp, thm_count);
     let unmapped = build_coverage_stage(contract.coverage.enabled, coverage);
@@ -519,6 +511,58 @@ fn build_strict_stages(
         nanoda_kernel,
         unmapped,
     }
+}
+
+fn static_rejection_detail(static_diags: &[StructuredDiagnostic]) -> String {
+    let has_model = static_diags
+        .iter()
+        .any(|d| d.stage == DiagnosticStage::Assemble);
+    let has_solution = static_diags
+        .iter()
+        .any(|d| d.stage == DiagnosticStage::Lean);
+    match (has_model, has_solution) {
+        (true, true) => {
+            "static policy rejected forbidden construct(s) in Model.lean and Solution.lean before Lean compilation".to_string()
+        }
+        (true, false) => {
+            "static policy rejected forbidden construct(s) in Model.lean before Lean compilation".to_string()
+        }
+        (false, true) => {
+            "static policy rejected forbidden construct(s) in Solution.lean before Lean compilation".to_string()
+        }
+        (false, false) => "static policy rejected candidate before Lean compilation".to_string(),
+    }
+}
+
+fn build_strict_lean_stage(
+    static_rejected: bool,
+    cmp: &ComparatorReport,
+    thm_count: usize,
+) -> StageOutcome {
+    if static_rejected {
+        return StageOutcome::not_run_with_detail(
+            "Lean compiler not run: static policy rejected forbidden construct before compilation",
+        );
+    }
+    if !cmp.lean_build_passed {
+        return StageOutcome::failed(
+            cmp.exit_code,
+            thm_count.max(1),
+            0,
+            thm_count.max(1),
+            Some("Lean compilation/export failed".to_string()),
+        );
+    }
+    if !cmp.lean_kernel_ran && !cmp.nanoda_kernel_ran && !cmp.solution_okay {
+        return StageOutcome::failed(
+            cmp.exit_code,
+            thm_count.max(1),
+            0,
+            thm_count.max(1),
+            Some("comparator pre-kernel check rejected candidate before kernels ran".to_string()),
+        );
+    }
+    StageOutcome::passed(Some(0), thm_count, None)
 }
 
 fn build_lean_kernel_stage(cmp: &ComparatorReport, thm_count: usize) -> StageOutcome {
@@ -570,23 +614,28 @@ fn build_coverage_stage(enabled: bool, coverage: Option<&CoverageReport>) -> Sta
         return StageOutcome::not_run();
     };
     let s = &cov.summary;
-    let gaps = s.unmapped_functions
+    let mapping_gaps = s.unmapped_functions
         + s.ungrounded_mappings
         + s.syn_only_unextracted_functions
-        + s.stale_obligations;
+        + s.stale_obligations
+        + s.invalid_waivers;
     let detail = Some(format!(
-        "unmapped={}, ungrounded={}, unextracted={}, stale={}",
+        "unmapped={}, ungrounded={}, unextracted={}, stale={}, invalid_waivers={}, mapped_unproved={}",
         s.unmapped_functions,
         s.ungrounded_mappings,
         s.syn_only_unextracted_functions,
-        s.stale_obligations
+        s.stale_obligations,
+        s.invalid_waivers,
+        s.mapped_theorem_failed_functions
     ));
-    let total = cov.functions.len().max(gaps);
-    if cov.passed {
-        StageOutcome::passed(None, total, detail)
+    if mapping_gaps == 0 && cov.errors.is_empty() {
+        StageOutcome::passed(None, cov.functions.len(), detail)
     } else {
-        let passed = s.contract_covered_theorems_verified_functions + s.waived_functions;
-        StageOutcome::failed(None, total, passed, gaps.max(cov.errors.len()), detail)
+        let failed = mapping_gaps.max(cov.errors.len());
+        let ok_cnt = s.contract_covered_theorems_verified_functions
+            + s.waived_functions
+            + s.mapped_theorem_failed_functions;
+        StageOutcome::failed(None, ok_cnt + failed, ok_cnt, failed, detail)
     }
 }
 
@@ -715,6 +764,7 @@ fn run_lightweight(
         &isolated,
         ctx.cfg,
         ctx.toolchain,
+        &ctx.runtime_inspection,
         prelude_text,
         helper_texts,
         spec_texts,
@@ -883,23 +933,26 @@ fn finalize_lightweight_lean(
         && audit.theorems.iter().all(|t| t.verified);
 
     let thm_total = required_theorems.len().max(1);
-    if lean_code == 0 && !lean_out.timed_out {
-        stages.lean = StageOutcome::passed(Some(0), thm_total, None);
-    } else {
-        stages.lean = StageOutcome::failed(Some(lean_code), thm_total, 0, thm_total, None);
-    }
-    stages.lean_kernel = if passed {
-        StageOutcome::passed(Some(0), audit.theorems.len(), None)
-    } else {
-        let verified_ok = audit.theorems.iter().filter(|t| t.verified).count();
-        StageOutcome::failed(
-            Some(lean_code),
+    if lean_code == 0 && !lean_out.timed_out && passed {
+        stages.lean = StageOutcome::passed(
+            Some(0),
             audit.theorems.len().max(1),
-            verified_ok,
-            audit.theorems.len().max(1).saturating_sub(verified_ok),
+            Some("lightweight diagnostic check passed (not formally kernel-verified)".to_string()),
+        );
+    } else {
+        let diag_ok = audit.theorems.iter().filter(|t| t.verified).count();
+        let total = audit.theorems.len().max(thm_total);
+        stages.lean = StageOutcome::failed(
+            Some(lean_code),
+            total,
+            diag_ok,
+            total.saturating_sub(diag_ok).max(1),
             None,
-        )
-    };
+        );
+    }
+    stages.lean_kernel = StageOutcome::not_applicable(
+        "lightweight mode is diagnostic-only and does not run comparator/kernel verification",
+    );
 
     if !passed {
         structured.extend(classify_lean_diagnostics(
@@ -1023,7 +1076,11 @@ fn safe_input_digests(
         runtime_profile: cfg.runtime.profile,
         runtime_manifest_sha256: runtime.manifest_sha256.clone(),
         runtime_bundle_sha256: runtime.bundle_sha256.clone(),
-        tool_lock_sha256: cfg.runtime.tool_lock_sha256.clone(),
+        tool_lock_sha256: cfg
+            .runtime
+            .tool_lock_sha256
+            .clone()
+            .or_else(|| doctor.tool_lock_sha256.clone()),
         toolchain_digest_sha256: doctor.toolchain_digest_sha256.clone(),
     }
 }
@@ -1191,27 +1248,35 @@ fn build_report_from_parts(
     pending_obligations: Vec<PendingObligation>,
     required_theorems: usize,
 ) -> VerifyReport {
-    let verified_theorems = if passed {
+    let diagnostic_only = cfg.mode == VerificationMode::Lightweight;
+    let passed_count = if passed {
         theorems.iter().filter(|t| t.verified).count()
     } else {
         0
     };
-    let (unmapped_functions, ungrounded_mappings, unextracted_functions) = coverage
-        .as_ref()
-        .map(|c| {
-            (
-                c.summary.unmapped_functions,
-                c.summary.ungrounded_mappings,
-                c.summary.syn_only_unextracted_functions,
-            )
-        })
-        .unwrap_or((0, 0, 0));
+    let (verified_theorems, diagnostic_passed_theorems) = if diagnostic_only {
+        (0, passed_count)
+    } else {
+        (passed_count, 0)
+    };
+    let (mapped_unproved_functions, unmapped_functions, ungrounded_mappings, unextracted_functions) =
+        coverage
+            .as_ref()
+            .map(|c| {
+                (
+                    c.summary.mapped_theorem_failed_functions,
+                    c.summary.unmapped_functions,
+                    c.summary.ungrounded_mappings,
+                    c.summary.syn_only_unextracted_functions,
+                )
+            })
+            .unwrap_or((0, 0, 0, 0));
 
     VerifyReport {
         schema: "gateprobes-rust-lean/v1".to_string(),
         mode: cfg.mode,
         runtime_profile: cfg.runtime.profile,
-        diagnostic_only: cfg.mode == VerificationMode::Lightweight,
+        diagnostic_only,
         passed,
         crate_name,
         allowed_kernel_axioms: cfg.allowed_axioms.iter().cloned().collect(),
@@ -1219,9 +1284,11 @@ fn build_report_from_parts(
         summary: VerifySummary {
             required_theorems,
             verified_theorems,
+            diagnostic_passed_theorems,
             counterexample_count: counterexamples.len(),
             error_count: errors.len(),
             pending_obligation_count: pending_obligations.len(),
+            mapped_unproved_functions,
             unmapped_functions,
             ungrounded_mappings,
             unextracted_functions,

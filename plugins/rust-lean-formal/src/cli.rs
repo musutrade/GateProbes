@@ -63,6 +63,10 @@ pub struct ToolchainArgs {
     #[arg(long, global = true, env = "RUST_LEAN_RUNTIME_DIR")]
     pub runtime_bundle: Option<PathBuf>,
 
+    /// Path to a `gateprobes-tool-lock/v1` JSON/TOML file pinning tool versions and SHA-256 digests.
+    #[arg(long, global = true, env = "RUST_LEAN_TOOL_LOCK")]
+    pub tool_lock: Option<PathBuf>,
+
     /// Explicit path to the cargo-hax executable.
     #[arg(long, global = true)]
     pub cargo_hax: Option<PathBuf>,

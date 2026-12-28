@@ -123,7 +123,7 @@ fn doctor_fails_closed_when_tools_are_missing() {
     let report: Value = serde_json::from_slice(&output.stdout).expect("valid JSON doctor output");
     assert_eq!(report["schema"], "gateprobes-rust-lean-doctor/v1");
     assert_eq!(report["healthy"], false);
-    assert_eq!(report["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(report["tools"].as_array().unwrap().len(), 6);
 }
 
 #[test]
@@ -152,6 +152,8 @@ fn doctor_critical_mode_checks_lake_bwrap_and_nanoda() {
             "cargo",
             "rustc",
             "cargo-hax",
+            "charon",
+            "aeneas",
             "lean",
             "lake",
             "bwrap",
@@ -391,6 +393,13 @@ fn live_critical_mode_end_to_end_covers_weakening_missing_drift_cfg_and_downgrad
     let rep_weak: Value = serde_json::from_slice(&out_weak.stdout).unwrap();
     assert_eq!(rep_weak["passed"], false);
     assert_eq!(rep_weak["summary"]["verified_theorems"], 0);
+    assert_eq!(rep_weak["summary"]["mapped_unproved_functions"], 1);
+    assert_eq!(rep_weak["summary"]["pending_obligation_count"], 1);
+    assert_eq!(rep_weak["comparator"]["lean_kernel_ran"], false);
+    assert_eq!(rep_weak["comparator"]["nanoda_kernel_ran"], false);
+    assert_eq!(rep_weak["stages"]["lean_kernel"]["status"], "not_run");
+    assert_eq!(rep_weak["stages"]["nanoda_kernel"]["status"], "not_run");
+    assert_eq!(rep_weak["stages"]["unmapped"]["status"], "passed");
     assert!(rep_weak["diagnostics"]
         .as_str()
         .unwrap()
@@ -858,6 +867,36 @@ fn verify_critical_rejects_missing_nanoda_or_bwrap_without_fallback() {
         .unwrap()
         .iter()
         .any(|d| d["category"] == "missing_tool" && d["symbol"] == "nanoda_bin"));
+
+    // Distinct test: missing ONLY bwrap while nanoda_bin is present
+    let out_bwrap = Command::new(bin_path())
+        .current_dir(dir.path())
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "--bwrap",
+            "/nonexistent/bwrap",
+            "verify",
+            "--contract",
+            "proofs/formal-contract.toml",
+        ])
+        .output()
+        .expect("run verify with missing bwrap");
+    assert!(!out_bwrap.status.success());
+    let rep_bwrap: Value = serde_json::from_slice(&out_bwrap.stdout).unwrap();
+    assert_eq!(rep_bwrap["passed"], false);
+    assert_eq!(rep_bwrap["summary"]["verified_theorems"], 0);
+    assert_eq!(rep_bwrap["stages"]["lean"]["status"], "not_run");
+    assert!(rep_bwrap["structured_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["category"] == "missing_tool" && d["symbol"] == "bwrap"));
+    assert!(rep_bwrap["doctor"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "nanoda_bin" && t["found"] == true));
 }
 
 #[test]
@@ -865,29 +904,76 @@ fn verify_rejects_unreviewed_opaque_and_axiom_in_solution() {
     let Some(tools) = live_tools_dir() else {
         return;
     };
-    let dir = tempdir().unwrap();
-    let bad_spec = format!("{GOOD_PROBE_SPEC}\nopaque hidden_hole : UInt32\n");
-    write_strict_probe_project(dir.path(), "critical", GOOD_PROBE_RS, &bad_spec);
-    let out = Command::new(bin_path())
-        .current_dir(dir.path())
-        .args([
-            "--tools-dir",
-            tools.to_str().unwrap(),
-            "verify",
-            "--contract",
-            "proofs/formal-contract.toml",
-        ])
-        .output()
-        .expect("run opaque rejection test");
-    assert!(!out.status.success());
-    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(rep["passed"], false);
-    assert_eq!(rep["summary"]["verified_theorems"], 0);
-    assert!(rep["structured_diagnostics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|d| d["category"] == "forbidden_construct" && d["symbol"] == "opaque"));
+    for (kw, spec_body) in [
+        ("opaque", format!("{GOOD_PROBE_SPEC}\nopaque hidden_hole : UInt32\n")),
+        (
+            "sorry",
+            "open strict_probe\ntheorem ready_matches_spec (target daily minute : UInt32) (needsMinute : Bool) : strict_probe.ready target daily minute needsMinute = ok (expectedReady target daily minute needsMinute) := by sorry\n"
+                .to_string(),
+        ),
+        (
+            "admit",
+            "open strict_probe\ntheorem ready_matches_spec (target daily minute : UInt32) (needsMinute : Bool) : strict_probe.ready target daily minute needsMinute = ok (expectedReady target daily minute needsMinute) := by admit\n"
+                .to_string(),
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        write_strict_probe_project(dir.path(), "critical", GOOD_PROBE_RS, &spec_body);
+        let out = Command::new(bin_path())
+            .current_dir(dir.path())
+            .args([
+                "--tools-dir",
+                tools.to_str().unwrap(),
+                "verify",
+                "--contract",
+                "proofs/formal-contract.toml",
+            ])
+            .output()
+            .expect("run static rejection test");
+        assert!(!out.status.success(), "expected static rejection for `{kw}`");
+        let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(rep["passed"], false);
+        assert_eq!(rep["summary"]["verified_theorems"], 0);
+        assert_eq!(rep["stages"]["assemble"]["status"], "failed");
+        assert_eq!(rep["stages"]["lean"]["status"], "not_run");
+        assert_eq!(rep["stages"]["lean_kernel"]["status"], "not_run");
+        assert_eq!(rep["stages"]["nanoda_kernel"]["status"], "not_run");
+        assert!(rep["structured_diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["category"] == "forbidden_construct" && d["symbol"] == kw));
+    }
+
+    // Also test `sorry` and `admit` injected inside Model.lean via helper file
+    for kw in ["sorry", "admit"] {
+        let dir = tempdir().unwrap();
+        write_strict_probe_project(dir.path(), "critical", GOOD_PROBE_RS, GOOD_PROBE_SPEC);
+        let mut helper = fs::read_to_string(dir.path().join("proofs/Helpers.lean")).unwrap();
+        helper.push_str(&format!("\ntheorem helper_hole : True := by {kw}\n"));
+        fs::write(dir.path().join("proofs/Helpers.lean"), helper).unwrap();
+        let out = Command::new(bin_path())
+            .current_dir(dir.path())
+            .args([
+                "--tools-dir",
+                tools.to_str().unwrap(),
+                "verify",
+                "--contract",
+                "proofs/formal-contract.toml",
+            ])
+            .output()
+            .expect("run model static rejection test");
+        assert!(!out.status.success(), "expected model rejection for `{kw}`");
+        let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(rep["passed"], false);
+        assert_eq!(rep["stages"]["assemble"]["status"], "failed");
+        assert_eq!(rep["stages"]["lean"]["status"], "not_run");
+        assert!(rep["structured_diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["category"] == "forbidden_construct" && d["symbol"] == kw));
+    }
 }
 
 #[test]
@@ -1094,10 +1180,10 @@ fn live_g0_corpus_scalar_positive_negative_float_control_and_minimal_symbol_gap(
 
 #[test]
 fn frozen_runtime_v1_manifest_verifies_files_index_rejects_tampering_and_stages_readonly() {
-    use gateprobes_rust_lean::cli::ToolchainArgs;
+    use gateprobes_rust_lean::cli::{ToolchainArgs, VerificationMode};
     use gateprobes_rust_lean::runtime::{
-        inspect_and_probe_runtime, sha256_bytes, stage_runtime_packages_for_comparator,
-        HostToolVersions, ResolvedRuntimeConfig, RuntimeProfile,
+        inspect_and_probe_runtime, sha256_bytes, HostToolVersions, ResolvedRuntimeConfig,
+        RuntimeProfile,
     };
     use gateprobes_rust_lean::toolchain::discover_toolchain;
 
@@ -1111,7 +1197,8 @@ fn frozen_runtime_v1_manifest_verifies_files_index_rejects_tampering_and_stages_
     let lean = tc.lean.as_deref().expect("lean binary");
 
     // Compile a tiny test module into a synthetic `gateprobes-lean-runtime/v1` bundle
-    // (pure format/tamper/staging test; NOT a stand-in for Aeneas/CoreModels).
+    // to verify B3(a) (a single-module test_pkg CANNOT be reported AeneasCore healthy)
+    // as well as tamper, extra-file, symlink, pin-mismatch, and version-mismatch checks.
     let work = tempdir().unwrap();
     let src_dir = work.path().join("srcmod");
     let bundle_dir = work.path().join("bundle");
@@ -1179,45 +1266,47 @@ fn frozen_runtime_v1_manifest_verifies_files_index_rejects_tampering_and_stages_
     cfg.required_modules = vec!["TestFrozenMod".to_string()];
     cfg.required_symbols = vec!["testFrozenConst".to_string()];
 
-    // 1. Clean bundle passes verification, symbol probe, and read-only comparator staging
-    let ok_insp = inspect_and_probe_runtime(
+    // 1. Even if caller attempts to replace required_modules with TestFrozenMod only,
+    //    B3(a) MUST refuse to report AeneasCore healthy when Aeneas/CoreModels/mathlib are missing.
+    let single_mod_insp = inspect_and_probe_runtime(
         &cfg,
         tc.lean.as_deref(),
+        tc.bwrap.as_deref(),
         &tc.env,
         Some(&tools),
         &host_versions,
+        VerificationMode::Critical,
+        &[],
     );
     assert!(
-        ok_insp.report.healthy,
-        "expected healthy v1 bundle, errors={:?}",
-        ok_insp.report.errors
+        !single_mod_insp.report.healthy,
+        "single-module test_pkg MUST NOT be reported AeneasCore healthy"
     );
-    assert_eq!(ok_insp.report.verified_file_count, Some(2));
-    assert_eq!(
-        ok_insp.report.probed_modules.get("TestFrozenMod"),
-        Some(&true)
-    );
-    assert_eq!(
-        ok_insp.report.probed_symbols.get("testFrozenConst"),
-        Some(&true)
-    );
-
-    let judge_dir = work.path().join("judge_stage");
-    let staged = stage_runtime_packages_for_comparator(&ok_insp, &judge_dir).unwrap();
-    assert_eq!(staged.len(), 1);
-    assert_eq!(staged[0].name, "frozen_runtime");
-    assert!(judge_dir
-        .join(".lake/packages/frozen_runtime/.lake/build/lib/lean/TestFrozenMod.olean")
-        .is_file());
+    assert_eq!(single_mod_insp.report.verified_file_count, Some(2));
+    assert!(single_mod_insp
+        .report
+        .missing_modules
+        .contains(&"Aeneas".to_string()));
+    assert!(single_mod_insp
+        .report
+        .missing_modules
+        .contains(&"CoreModels".to_string()));
+    assert!(single_mod_insp
+        .report
+        .missing_packages
+        .contains(&"mathlib".to_string()));
 
     // 2. Unregistered extra file rejected
     fs::write(bundle_dir.join("lib/lean/Unregistered.olean"), b"evil").unwrap();
     let extra_insp = inspect_and_probe_runtime(
         &cfg,
         tc.lean.as_deref(),
+        tc.bwrap.as_deref(),
         &tc.env,
         Some(&tools),
         &host_versions,
+        VerificationMode::Critical,
+        &[],
     );
     assert!(!extra_insp.report.healthy);
     assert!(extra_insp
@@ -1238,9 +1327,12 @@ fn frozen_runtime_v1_manifest_verifies_files_index_rejects_tampering_and_stages_
         let sym_insp = inspect_and_probe_runtime(
             &cfg,
             tc.lean.as_deref(),
+            tc.bwrap.as_deref(),
             &tc.env,
             Some(&tools),
             &host_versions,
+            VerificationMode::Critical,
+            &[],
         );
         assert!(!sym_insp.report.healthy);
         assert!(sym_insp.report.errors.iter().any(|e| e.contains("symlink")));
@@ -1256,9 +1348,12 @@ fn frozen_runtime_v1_manifest_verifies_files_index_rejects_tampering_and_stages_
     let tamper_insp = inspect_and_probe_runtime(
         &cfg,
         tc.lean.as_deref(),
+        tc.bwrap.as_deref(),
         &tc.env,
         Some(&tools),
         &host_versions,
+        VerificationMode::Critical,
+        &[],
     );
     assert!(!tamper_insp.report.healthy);
     assert!(tamper_insp
@@ -1268,28 +1363,18 @@ fn frozen_runtime_v1_manifest_verifies_files_index_rejects_tampering_and_stages_
         .any(|e| e.contains("tampered runtime file")));
     fs::write(bundle_dir.join("manifests/lake-manifest.json"), man_bytes).unwrap();
 
-    // 5. Missing symbol rejected even when module loads
-    let mut missing_sym_cfg = cfg.clone();
-    missing_sym_cfg.required_symbols = vec!["nonexistentSymbolXYZ".to_string()];
-    let sym_fail = inspect_and_probe_runtime(
-        &missing_sym_cfg,
-        tc.lean.as_deref(),
-        &tc.env,
-        Some(&tools),
-        &host_versions,
-    );
-    assert!(!sym_fail.report.healthy);
-    assert_ne!(sym_fail.report.import_probe_exit_code, Some(0));
-
-    // 6. Pinned manifest_sha256 mismatch rejected
+    // 5. Pinned manifest_sha256 mismatch rejected
     let mut bad_pin = cfg.clone();
     bad_pin.pinned_manifest_sha256 = Some("0".repeat(64));
     let pin_fail = inspect_and_probe_runtime(
         &bad_pin,
         tc.lean.as_deref(),
+        tc.bwrap.as_deref(),
         &tc.env,
         Some(&tools),
         &host_versions,
+        VerificationMode::Critical,
+        &[],
     );
     assert!(!pin_fail.report.healthy);
     assert!(pin_fail
@@ -1298,17 +1383,484 @@ fn frozen_runtime_v1_manifest_verifies_files_index_rejects_tampering_and_stages_
         .iter()
         .any(|e| e.contains("manifest_sha256 mismatch")));
 
-    // 7. Host lean version mismatch rejected
+    // 6. Host lean version mismatch rejected
     let bad_host = HostToolVersions {
         lean_version: Some("Lean (version 4.99.0)"),
         lake_version: host_versions.lake_version,
     };
-    let ver_fail =
-        inspect_and_probe_runtime(&cfg, tc.lean.as_deref(), &tc.env, Some(&tools), &bad_host);
+    let ver_fail = inspect_and_probe_runtime(
+        &cfg,
+        tc.lean.as_deref(),
+        tc.bwrap.as_deref(),
+        &tc.env,
+        Some(&tools),
+        &bad_host,
+        VerificationMode::Critical,
+        &[],
+    );
     assert!(!ver_fail.report.healthy);
     assert!(ver_fail
         .report
         .errors
         .iter()
         .any(|e| e.contains("requires `lean` version")));
+}
+
+fn live_runtime_bundle_dir() -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("RUST_LEAN_RUNTIME_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.join("runtime-manifest.json").is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[test]
+fn live_lightweight_diagnostic_only_and_aeneas_core_frozen_lean_path() {
+    let Some(tools) = live_tools_dir() else {
+        return;
+    };
+
+    // 1. Minimal lightweight diagnostic success: diagnostic_only=true, verified_theorems=0, lean_kernel=not_applicable
+    let mmdd = gateprobes_rust_lean::corpus::find_corpus_case("scalar_in_mmdd_window").unwrap();
+    let min_dir = tempdir().unwrap();
+    gateprobes_rust_lean::corpus::materialize_corpus_case(
+        &mmdd,
+        min_dir.path(),
+        false,
+        gateprobes_rust_lean::runtime::RuntimeProfile::MinimalPrelude,
+        gateprobes_rust_lean::cli::VerificationMode::Lightweight,
+    )
+    .unwrap();
+    let min_out = Command::new(bin_path())
+        .current_dir(min_dir.path())
+        .env_remove("LEAN_PATH")
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--mode",
+            "lightweight",
+            "--manifest",
+            "Cargo.toml",
+            "--spec",
+            "proofs/Spec.lean",
+        ])
+        .output()
+        .expect("run lightweight minimal");
+    assert!(
+        min_out.status.success(),
+        "lightweight minimal failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&min_out.stdout),
+        String::from_utf8_lossy(&min_out.stderr)
+    );
+    let min_rep: Value = serde_json::from_slice(&min_out.stdout).unwrap();
+    assert_eq!(min_rep["passed"], true);
+    assert_eq!(min_rep["diagnostic_only"], true);
+    assert_eq!(min_rep["summary"]["verified_theorems"], 0);
+    assert_eq!(min_rep["summary"]["diagnostic_passed_theorems"], 1);
+    assert_eq!(min_rep["stages"]["lean"]["status"], "passed");
+    assert_eq!(min_rep["stages"]["lean_kernel"]["status"], "not_applicable");
+    assert_eq!(
+        min_rep["stages"]["nanoda_kernel"]["status"],
+        "not_applicable"
+    );
+
+    // 2. lightweight + aeneas_core without external LEAN_PATH: diagnostic success AND missing symbol
+    let Some(rt_dir) = live_runtime_bundle_dir() else {
+        return;
+    };
+    let sat = gateprobes_rust_lean::corpus::find_corpus_case("saturating_sub_exact").unwrap();
+    let sat_dir = tempdir().unwrap();
+    gateprobes_rust_lean::corpus::materialize_corpus_case(
+        &sat,
+        sat_dir.path(),
+        false,
+        gateprobes_rust_lean::runtime::RuntimeProfile::AeneasCore,
+        gateprobes_rust_lean::cli::VerificationMode::Lightweight,
+    )
+    .unwrap();
+    let sat_out = Command::new(bin_path())
+        .current_dir(sat_dir.path())
+        .env_remove("LEAN_PATH")
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "--runtime-bundle",
+            rt_dir.to_str().unwrap(),
+            "verify",
+            "--mode",
+            "lightweight",
+            "--runtime-profile",
+            "aeneas_core",
+            "--manifest",
+            "Cargo.toml",
+            "--spec",
+            "proofs/Spec.lean",
+        ])
+        .output()
+        .expect("run lightweight aeneas_core positive");
+    assert!(
+        sat_out.status.success(),
+        "lightweight aeneas_core positive failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sat_out.stdout),
+        String::from_utf8_lossy(&sat_out.stderr)
+    );
+    let sat_rep: Value = serde_json::from_slice(&sat_out.stdout).unwrap();
+    assert_eq!(sat_rep["passed"], true);
+    assert_eq!(sat_rep["diagnostic_only"], true);
+    assert_eq!(sat_rep["runtime_profile"], "aeneas_core");
+    assert_eq!(sat_rep["summary"]["verified_theorems"], 0);
+    assert_eq!(sat_rep["summary"]["diagnostic_passed_theorems"], 1);
+    assert_eq!(sat_rep["stages"]["lean"]["status"], "passed");
+    assert_eq!(sat_rep["stages"]["lean_kernel"]["status"], "not_applicable");
+
+    let emb = gateprobes_rust_lean::corpus::find_corpus_case("closure_slice_embargo_gap").unwrap();
+    let emb_dir = tempdir().unwrap();
+    gateprobes_rust_lean::corpus::materialize_corpus_case(
+        &emb,
+        emb_dir.path(),
+        false,
+        gateprobes_rust_lean::runtime::RuntimeProfile::AeneasCore,
+        gateprobes_rust_lean::cli::VerificationMode::Lightweight,
+    )
+    .unwrap();
+    let emb_out = Command::new(bin_path())
+        .current_dir(emb_dir.path())
+        .env_remove("LEAN_PATH")
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "--runtime-bundle",
+            rt_dir.to_str().unwrap(),
+            "verify",
+            "--mode",
+            "lightweight",
+            "--runtime-profile",
+            "aeneas_core",
+            "--manifest",
+            "Cargo.toml",
+            "--spec",
+            "proofs/Spec.lean",
+        ])
+        .output()
+        .expect("run lightweight aeneas_core missing symbol");
+    assert!(!emb_out.status.success());
+    let emb_rep: Value = serde_json::from_slice(&emb_out.stdout).unwrap();
+    assert_eq!(emb_rep["passed"], false);
+    assert_eq!(emb_rep["diagnostic_only"], true);
+    assert_eq!(emb_rep["summary"]["verified_theorems"], 0);
+    assert_eq!(emb_rep["stages"]["extract"]["status"], "passed");
+    assert_eq!(emb_rep["stages"]["lean"]["status"], "failed");
+    assert!(emb_rep["structured_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["category"] == "missing_runtime_symbol"));
+}
+
+#[test]
+fn live_aeneas_core_strict_critical_model_equivalence_tool_lock_and_baseline_tamper() {
+    let Some(tools) = live_tools_dir() else {
+        return;
+    };
+    let Some(rt_dir) = live_runtime_bundle_dir() else {
+        return;
+    };
+
+    // 1. Discover live tools via doctor to build a real gateprobes-tool-lock/v1 file
+    let doc_out = Command::new(bin_path())
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "--runtime-bundle",
+            rt_dir.to_str().unwrap(),
+            "doctor",
+            "--mode",
+            "critical",
+            "--runtime-profile",
+            "aeneas_core",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run doctor for tool lock");
+    assert!(doc_out.status.success(), "doctor failed");
+    let doc_rep: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    let manifest_sha = doc_rep["runtime"]["manifest_sha256"].as_str().unwrap();
+    let bundle_sha = doc_rep["runtime"]["bundle_sha256"].as_str().unwrap();
+
+    let mut lock_tools = serde_json::Map::new();
+    for t in doc_rep["tools"].as_array().unwrap() {
+        let name = t["name"].as_str().unwrap();
+        if matches!(
+            name,
+            "cargo-hax" | "charon" | "aeneas" | "lean" | "lake" | "nanoda_bin"
+        ) {
+            lock_tools.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "version": t["version"].as_str().unwrap(),
+                    "sha256": t["sha256"].as_str().unwrap()
+                }),
+            );
+        }
+    }
+    let lock_json = serde_json::json!({
+        "schema": "gateprobes-tool-lock/v1",
+        "tools": lock_tools
+    });
+
+    let sat = gateprobes_rust_lean::corpus::find_corpus_case("saturating_sub_exact").unwrap();
+    let strict_dir = tempdir().unwrap();
+    let crit_dir = tempdir().unwrap();
+    let lock_text = serde_json::to_string_pretty(&lock_json).unwrap();
+    fs::create_dir_all(strict_dir.path().join("proofs")).unwrap();
+    fs::create_dir_all(crit_dir.path().join("proofs")).unwrap();
+    fs::write(strict_dir.path().join("proofs/tool-lock.json"), &lock_text).unwrap();
+    fs::write(crit_dir.path().join("proofs/tool-lock.json"), &lock_text).unwrap();
+
+    let pins = gateprobes_rust_lean::corpus::CorpusRuntimePins {
+        manifest_sha256: Some(manifest_sha),
+        bundle_sha256: Some(bundle_sha),
+        tool_lock: Some("proofs/tool-lock.json"),
+    };
+    gateprobes_rust_lean::corpus::materialize_corpus_case_with_pins(
+        &sat,
+        strict_dir.path(),
+        false,
+        gateprobes_rust_lean::runtime::RuntimeProfile::AeneasCore,
+        gateprobes_rust_lean::cli::VerificationMode::Strict,
+        &pins,
+    )
+    .unwrap();
+    gateprobes_rust_lean::corpus::materialize_corpus_case_with_pins(
+        &sat,
+        crit_dir.path(),
+        false,
+        gateprobes_rust_lean::runtime::RuntimeProfile::AeneasCore,
+        gateprobes_rust_lean::cli::VerificationMode::Critical,
+        &pins,
+    )
+    .unwrap();
+
+    let s_out = Command::new(bin_path())
+        .current_dir(strict_dir.path())
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "--runtime-bundle",
+            rt_dir.to_str().unwrap(),
+            "verify",
+            "--contract",
+            "proofs/formal-contract.toml",
+        ])
+        .output()
+        .expect("run strict aeneas_core");
+    assert!(
+        s_out.status.success(),
+        "strict aeneas_core failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&s_out.stdout),
+        String::from_utf8_lossy(&s_out.stderr)
+    );
+    let s_rep: Value = serde_json::from_slice(&s_out.stdout).unwrap();
+
+    let c_out = Command::new(bin_path())
+        .current_dir(crit_dir.path())
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "--runtime-bundle",
+            rt_dir.to_str().unwrap(),
+            "verify",
+            "--contract",
+            "proofs/formal-contract.toml",
+            "--baseline-contract",
+            crit_dir
+                .path()
+                .join("proofs/formal-contract.toml")
+                .to_str()
+                .unwrap(),
+            "--require-baseline",
+        ])
+        .output()
+        .expect("run critical aeneas_core");
+    assert!(
+        c_out.status.success(),
+        "critical aeneas_core failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&c_out.stdout),
+        String::from_utf8_lossy(&c_out.stderr)
+    );
+    let c_rep: Value = serde_json::from_slice(&c_out.stdout).unwrap();
+
+    assert_eq!(
+        s_rep["inputs"]["model_lean_sha256"],
+        c_rep["inputs"]["model_lean_sha256"]
+    );
+    assert_eq!(
+        s_rep["inputs"]["extracted_lean_sha256"],
+        c_rep["inputs"]["extracted_lean_sha256"]
+    );
+    assert_eq!(
+        s_rep["inputs"]["rust_sources_closure_sha256"],
+        c_rep["inputs"]["rust_sources_closure_sha256"]
+    );
+    assert_eq!(
+        s_rep["inputs"]["runtime_manifest_sha256"],
+        c_rep["inputs"]["runtime_manifest_sha256"]
+    );
+    assert_eq!(
+        s_rep["inputs"]["runtime_bundle_sha256"],
+        c_rep["inputs"]["runtime_bundle_sha256"]
+    );
+    assert_eq!(
+        s_rep["inputs"]["tool_lock_sha256"],
+        c_rep["inputs"]["tool_lock_sha256"]
+    );
+    assert!(c_rep["inputs"]["tool_lock_sha256"].is_string());
+    assert_eq!(s_rep["stages"]["lean_kernel"]["status"], "passed");
+    assert_eq!(s_rep["stages"]["nanoda_kernel"]["status"], "not_applicable");
+    assert_eq!(c_rep["stages"]["lean_kernel"]["status"], "passed");
+    assert_eq!(c_rep["stages"]["nanoda_kernel"]["status"], "passed");
+    assert_eq!(c_rep["baseline_audit"]["baseline_attested"], true);
+    assert_eq!(c_rep["baseline_audit"]["passed"], true);
+
+    // 2. Real --baseline-contract + --require-baseline (baseline_attested=true) runtime digest tamper negative
+    let tamper_dir = tempdir().unwrap();
+    fs::create_dir_all(tamper_dir.path().join("proofs")).unwrap();
+    fs::write(tamper_dir.path().join("proofs/tool-lock.json"), &lock_text).unwrap();
+    let bad_sha = "0".repeat(64);
+    let bad_pins = gateprobes_rust_lean::corpus::CorpusRuntimePins {
+        manifest_sha256: Some(manifest_sha),
+        bundle_sha256: Some(&bad_sha),
+        tool_lock: Some("proofs/tool-lock.json"),
+    };
+    gateprobes_rust_lean::corpus::materialize_corpus_case_with_pins(
+        &sat,
+        tamper_dir.path(),
+        false,
+        gateprobes_rust_lean::runtime::RuntimeProfile::AeneasCore,
+        gateprobes_rust_lean::cli::VerificationMode::Critical,
+        &bad_pins,
+    )
+    .unwrap();
+    let t_out = Command::new(bin_path())
+        .current_dir(tamper_dir.path())
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "--runtime-bundle",
+            rt_dir.to_str().unwrap(),
+            "verify",
+            "--contract",
+            "proofs/formal-contract.toml",
+            "--baseline-contract",
+            crit_dir
+                .path()
+                .join("proofs/formal-contract.toml")
+                .to_str()
+                .unwrap(),
+            "--require-baseline",
+        ])
+        .output()
+        .expect("run baseline attested tamper test");
+    assert!(!t_out.status.success());
+    let t_rep: Value = serde_json::from_slice(&t_out.stdout).unwrap();
+    assert_eq!(t_rep["passed"], false);
+    assert_eq!(t_rep["summary"]["verified_theorems"], 0);
+    assert_eq!(t_rep["baseline_audit"]["baseline_attested"], true);
+    assert_eq!(t_rep["baseline_audit"]["passed"], false);
+    assert!(t_rep["structured_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["category"] == "baseline_violation"));
+
+    // 3. Tampered tool_lock sha256 fails closed at runtime preflight
+    let bad_lock_dir = tempdir().unwrap();
+    let mut bad_lock = lock_json.clone();
+    bad_lock["tools"]["aeneas"]["sha256"] = serde_json::json!("f".repeat(64));
+    fs::create_dir_all(bad_lock_dir.path().join("proofs")).unwrap();
+    fs::write(
+        bad_lock_dir.path().join("proofs/tool-lock.json"),
+        serde_json::to_string_pretty(&bad_lock).unwrap(),
+    )
+    .unwrap();
+    gateprobes_rust_lean::corpus::materialize_corpus_case_with_pins(
+        &sat,
+        bad_lock_dir.path(),
+        false,
+        gateprobes_rust_lean::runtime::RuntimeProfile::AeneasCore,
+        gateprobes_rust_lean::cli::VerificationMode::Critical,
+        &pins,
+    )
+    .unwrap();
+    let bl_out = Command::new(bin_path())
+        .current_dir(bad_lock_dir.path())
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "--runtime-bundle",
+            rt_dir.to_str().unwrap(),
+            "verify",
+            "--contract",
+            "proofs/formal-contract.toml",
+        ])
+        .output()
+        .expect("run bad tool_lock test");
+    assert!(!bl_out.status.success());
+    let bl_rep: Value = serde_json::from_slice(&bl_out.stdout).unwrap();
+    assert_eq!(bl_rep["passed"], false);
+    assert_eq!(bl_rep["summary"]["verified_theorems"], 0);
+    assert!(bl_rep["structured_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["category"] == "runtime_digest_mismatch"
+            && d["message"].as_str().unwrap_or("").contains("aeneas")));
+
+    // 4. Offline cargo hax enforcement: uncached crates.io dep fails offline without network
+    let offline_dir = tempdir().unwrap();
+    fs::create_dir_all(offline_dir.path().join("src")).unwrap();
+    fs::create_dir_all(offline_dir.path().join("proofs")).unwrap();
+    fs::write(
+        offline_dir.path().join("Cargo.toml"),
+        "[package]\nname = \"offline_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nnonexistent_offline_crate_xyz = \"99.99.99\"\n",
+    )
+    .unwrap();
+    fs::write(
+        offline_dir.path().join("src/lib.rs"),
+        "pub fn f(x: u32) -> u32 { x }\n",
+    )
+    .unwrap();
+    fs::write(
+        offline_dir.path().join("proofs/Spec.lean"),
+        "theorem t : True := trivial\n#print axioms t\n",
+    )
+    .unwrap();
+    let off_out = Command::new(bin_path())
+        .current_dir(offline_dir.path())
+        .args([
+            "--tools-dir",
+            tools.to_str().unwrap(),
+            "verify",
+            "--mode",
+            "lightweight",
+            "--manifest",
+            "Cargo.toml",
+            "--spec",
+            "proofs/Spec.lean",
+        ])
+        .output()
+        .expect("run offline cargo hax check");
+    assert!(!off_out.status.success());
+    let off_rep: Value = serde_json::from_slice(&off_out.stdout).unwrap();
+    assert_eq!(off_rep["passed"], false);
+    assert_eq!(off_rep["stages"]["extract"]["status"], "failed");
+    assert!(off_rep["diagnostics"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("offline"));
 }

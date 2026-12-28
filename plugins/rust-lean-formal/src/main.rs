@@ -29,6 +29,14 @@ fn dispatch(cli: Cli) -> anyhow::Result<bool> {
             let mut runtime_cfg = ResolvedRuntimeConfig::for_profile(args.runtime_profile);
             runtime_cfg.bundle_dir = cli.toolchain.runtime_bundle.clone();
             runtime_cfg.required_symbols = args.check_symbols.clone();
+            if let Some(lock_path) = &cli.toolchain.tool_lock {
+                let bytes = std::fs::read(lock_path).map_err(|e| {
+                    anyhow::anyhow!("failed to read tool_lock {}: {e}", lock_path.display())
+                })?;
+                runtime_cfg.tool_lock_path = Some(lock_path.clone());
+                runtime_cfg.tool_lock_sha256 =
+                    Some(gateprobes_rust_lean::runtime::sha256_bytes(&bytes));
+            }
             let report = run_doctor_for_profile(&toolchain, args.mode, &runtime_cfg);
             println!("{}", format_doctor_report(&report, &args)?);
             Ok(report.healthy)

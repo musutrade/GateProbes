@@ -1,7 +1,10 @@
+use crate::cli::VerificationMode;
 use crate::diagnostics::{
     classify_lean_diagnostics, DiagnosticStage, RootCauseCategory, StructuredDiagnostic,
 };
 use crate::extract::DEFAULT_PRELUDE;
+use crate::process::{run_with_timeout, CommandOutput};
+use crate::toolchain::ToolStatus;
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -17,6 +20,8 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 pub const RUNTIME_MANIFEST_SCHEMA: &str = "gateprobes-lean-runtime/v1";
+pub const TOOL_LOCK_SCHEMA: &str = "gateprobes-tool-lock/v1";
+const PROBE_TIMEOUT_SECS: u64 = 60;
 
 pub const AENEAS_CORE_PRELUDE: &str = "\
 import Aeneas
@@ -51,6 +56,20 @@ impl RuntimeProfile {
         match self {
             Self::MinimalPrelude => vec!["Std".to_string()],
             Self::AeneasCore => vec!["Aeneas".to_string(), "CoreModels".to_string()],
+        }
+    }
+
+    pub fn default_required_packages(self) -> Vec<String> {
+        match self {
+            Self::MinimalPrelude => Vec::new(),
+            Self::AeneasCore => vec![
+                "aeneas".to_string(),
+                "hax-lean".to_string(),
+                "mathlib".to_string(),
+                "batteries".to_string(),
+                "aesop".to_string(),
+                "Qq".to_string(),
+            ],
         }
     }
 
@@ -123,12 +142,27 @@ impl ResolvedRuntimeConfig {
             pinned_aeneas_version: None,
             pinned_hax_lean_version: None,
             required_modules: profile.default_required_modules(),
-            required_packages: Vec::new(),
+            required_packages: profile.default_required_packages(),
             required_symbols: Vec::new(),
             tool_lock_path: None,
             tool_lock_sha256: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolLockEntry {
+    #[serde(default)]
+    pub version: Option<String>,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolLockFile {
+    pub schema: String,
+    pub tools: BTreeMap<String, ToolLockEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -177,6 +211,8 @@ pub struct RuntimeProbeReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_lock_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_file_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle_digest_ms: Option<u64>,
@@ -218,15 +254,19 @@ pub struct RuntimeBundleInspection {
     pub lean_path_entries: Vec<PathBuf>,
     pub package_dirs: Vec<DiscoveredPackageDir>,
     pub flat_lib_dir: Option<PathBuf>,
+    pub bundle_root: Option<PathBuf>,
+    pub runtime_lib_rel: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-pub struct StagedLakePackage {
-    pub name: String,
-    pub rel_dir: String,
-    pub config_file: String,
-    pub manifest_file: String,
-    pub inherited: bool,
+pub struct SandboxSpec<'a> {
+    pub bwrap: &'a Path,
+    pub lean_sysroot: &'a Path,
+    pub runtime_root: Option<&'a Path>,
+    pub runtime_lib_rel: Option<&'a str>,
+    pub work_dir: &'a Path,
+    pub extra_lean_paths: &'a [String],
+    pub timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -257,11 +297,9 @@ pub fn resolve_runtime_config(
         .as_deref()
         .map(|p| resolve_relative(base_dir, p));
     let (tool_lock_path, tool_lock_sha256) = resolve_tool_lock(base_dir, raw.tool_lock.as_deref())?;
-    let required_modules = if raw.required_modules.is_empty() {
-        profile.default_required_modules()
-    } else {
-        raw.required_modules.clone()
-    };
+    let required_modules = merge_unique(&profile.default_required_modules(), &raw.required_modules);
+    let required_packages =
+        merge_unique(&profile.default_required_packages(), &raw.required_packages);
 
     Ok(ResolvedRuntimeConfig {
         profile,
@@ -273,11 +311,21 @@ pub fn resolve_runtime_config(
         pinned_aeneas_version: raw.aeneas_version.clone(),
         pinned_hax_lean_version: raw.hax_lean_version.clone(),
         required_modules,
-        required_packages: raw.required_packages.clone(),
+        required_packages,
         required_symbols: raw.required_symbols.clone(),
         tool_lock_path,
         tool_lock_sha256,
     })
+}
+
+fn merge_unique(mandatory: &[String], extra: &[String]) -> Vec<String> {
+    let mut merged = Vec::new();
+    for item in mandatory.iter().chain(extra.iter()) {
+        if !item.trim().is_empty() && !merged.contains(item) {
+            merged.push(item.clone());
+        }
+    }
+    merged
 }
 
 fn resolve_bundle_override(
@@ -316,19 +364,36 @@ fn resolve_relative(base: &Path, path: &Path) -> PathBuf {
 /// Supports the frozen `gateprobes-lean-runtime/v1` bundle layout (`runtime-manifest.json` +
 /// `files.sha256` + `lib/lean` + `manifests`) as well as diagnosing legacy incomplete Aeneas
 /// backend directories fail-closed. Never falls back from `aeneas_core` to `minimal_prelude`.
+#[allow(clippy::too_many_arguments)]
 pub fn inspect_and_probe_runtime(
     cfg: &ResolvedRuntimeConfig,
     lean_bin: Option<&Path>,
+    bwrap_bin: Option<&Path>,
     env_map: &BTreeMap<String, String>,
     tools_dir: Option<&Path>,
     host_versions: &HostToolVersions<'_>,
+    mode: VerificationMode,
+    probed_tools: &[ToolStatus],
 ) -> RuntimeBundleInspection {
-    match cfg.profile {
+    let mut insp = match cfg.profile {
         RuntimeProfile::MinimalPrelude => inspect_minimal_prelude(cfg, lean_bin, env_map),
         RuntimeProfile::AeneasCore => {
-            inspect_aeneas_core(cfg, lean_bin, env_map, tools_dir, host_versions)
+            inspect_aeneas_core(cfg, lean_bin, bwrap_bin, env_map, tools_dir, host_versions)
         }
+    };
+    insp.report.tool_lock_sha256 = cfg.tool_lock_sha256.clone();
+    if let Some(lock_path) = &cfg.tool_lock_path {
+        verify_tool_lock_against_tools(
+            lock_path,
+            probed_tools,
+            mode,
+            cfg.profile,
+            &mut insp.report.errors,
+            &mut insp.report.diagnostics,
+        );
+        insp.report.healthy = insp.report.errors.is_empty();
     }
+    insp
 }
 
 fn inspect_minimal_prelude(
@@ -356,11 +421,17 @@ fn inspect_minimal_prelude(
         }
     }
 
+    let required_modules = merge_unique(
+        &RuntimeProfile::MinimalPrelude.default_required_modules(),
+        &cfg.required_modules,
+    );
     let probe = run_lean_import_and_symbol_probe(
         lean_bin,
+        None,
         env_map,
-        &[],
-        &cfg.required_modules,
+        None,
+        None,
+        &required_modules,
         &cfg.required_symbols,
         Some(DEFAULT_PRELUDE),
     );
@@ -375,6 +446,7 @@ fn inspect_minimal_prelude(
         manifest_path: None,
         manifest_sha256: None,
         bundle_sha256: Some(bundle_sha),
+        tool_lock_sha256: cfg.tool_lock_sha256.clone(),
         verified_file_count: None,
         bundle_digest_ms: Some(digest_ms),
         lean_toolchain: None,
@@ -394,12 +466,15 @@ fn inspect_minimal_prelude(
         lean_path_entries: Vec::new(),
         package_dirs: Vec::new(),
         flat_lib_dir: None,
+        bundle_root: None,
+        runtime_lib_rel: None,
     }
 }
 
 fn inspect_aeneas_core(
     cfg: &ResolvedRuntimeConfig,
     lean_bin: Option<&Path>,
+    bwrap_bin: Option<&Path>,
     env_map: &BTreeMap<String, String>,
     tools_dir: Option<&Path>,
     host_versions: &HostToolVersions<'_>,
@@ -429,12 +504,13 @@ fn inspect_aeneas_core(
             &root,
             &frozen_manifest,
             lean_bin,
+            bwrap_bin,
             env_map,
             host_versions,
         );
     }
 
-    inspect_legacy_lake_bundle(cfg, &root, lean_bin, env_map)
+    inspect_legacy_lake_bundle(cfg, &root, lean_bin, bwrap_bin, env_map)
 }
 
 fn inspect_frozen_v1_bundle(
@@ -442,6 +518,7 @@ fn inspect_frozen_v1_bundle(
     root: &Path,
     manifest_path: &Path,
     lean_bin: Option<&Path>,
+    bwrap_bin: Option<&Path>,
     env_map: &BTreeMap<String, String>,
     host_versions: &HostToolVersions<'_>,
 ) -> RuntimeBundleInspection {
@@ -456,16 +533,26 @@ fn inspect_frozen_v1_bundle(
 
     validate_frozen_manifest_fields(&manifest, host_versions, &mut errors, &mut diagnostics);
 
+    let effective_modules = merge_unique(
+        &RuntimeProfile::AeneasCore.default_required_modules(),
+        &cfg.required_modules,
+    );
+    let effective_packages = merge_unique(
+        &RuntimeProfile::AeneasCore.default_required_packages(),
+        &cfg.required_packages,
+    );
+
     let declared_packages: BTreeMap<String, String> = manifest
         .packages
         .iter()
         .map(|(k, v)| (k.clone(), format_pkg_pin(v)))
         .collect();
-    let missing_packages =
-        find_missing_declared_packages(&manifest.packages, &cfg.required_packages);
+    let missing_packages = find_missing_declared_packages(&manifest.packages, &effective_packages);
     record_missing_packages(&missing_packages, &mut errors, &mut diagnostics);
 
-    let lib_dir = validate_safe_rel_path(&manifest.lib_dir)
+    let safe_lib_rel = validate_safe_rel_path(&manifest.lib_dir);
+    let lib_dir = safe_lib_rel
+        .as_ref()
         .map(|rel| root.join(rel))
         .unwrap_or_else(|| root.join("lib/lean"));
     let start = Instant::now();
@@ -488,19 +575,21 @@ fn inspect_frozen_v1_bundle(
         &mut diagnostics,
     );
 
-    let lean_path_entries = if lib_dir.is_dir() {
+    let lean_path_entries = if safe_lib_rel.is_some() && lib_dir.is_dir() {
         vec![lib_dir.clone()]
     } else {
         Vec::new()
     };
-    let missing_modules = find_missing_module_oleans(&cfg.required_modules, &lean_path_entries);
+    let missing_modules = find_missing_module_oleans(&effective_modules, &lean_path_entries);
     record_missing_modules(&missing_modules, &mut errors, &mut diagnostics);
 
     let probe = run_lean_import_and_symbol_probe(
         lean_bin,
+        bwrap_bin,
         env_map,
-        &lean_path_entries,
-        &cfg.required_modules,
+        safe_lib_rel.as_ref().map(|_| root),
+        safe_lib_rel.as_ref().map(|_| manifest.lib_dir.as_str()),
+        &effective_modules,
         &cfg.required_symbols,
         None,
     );
@@ -515,6 +604,7 @@ fn inspect_frozen_v1_bundle(
         manifest_path: Some(manifest_path.display().to_string()),
         manifest_sha256: manifest_sha,
         bundle_sha256: actual_bundle_sha.or(Some(manifest.bundle_sha256)),
+        tool_lock_sha256: cfg.tool_lock_sha256.clone(),
         verified_file_count: Some(verified_files),
         bundle_digest_ms: Some(digest_ms),
         lean_toolchain: Some(manifest.lean.version),
@@ -533,7 +623,9 @@ fn inspect_frozen_v1_bundle(
         report,
         lean_path_entries,
         package_dirs: Vec::new(),
-        flat_lib_dir: lib_dir.is_dir().then_some(lib_dir),
+        flat_lib_dir: (safe_lib_rel.is_some() && lib_dir.is_dir()).then_some(lib_dir),
+        bundle_root: safe_lib_rel.as_ref().map(|_| root.to_path_buf()),
+        runtime_lib_rel: safe_lib_rel.map(|_| manifest.lib_dir),
     }
 }
 
@@ -591,6 +683,7 @@ fn failed_v1_inspection(
             manifest_path: Some(manifest_path.display().to_string()),
             manifest_sha256: manifest_sha,
             bundle_sha256: None,
+            tool_lock_sha256: None,
             verified_file_count: None,
             bundle_digest_ms: None,
             lean_toolchain: None,
@@ -607,6 +700,8 @@ fn failed_v1_inspection(
         lean_path_entries: Vec::new(),
         package_dirs: Vec::new(),
         flat_lib_dir: None,
+        bundle_root: None,
+        runtime_lib_rel: None,
     }
 }
 
@@ -1104,6 +1199,7 @@ fn inspect_legacy_lake_bundle(
     cfg: &ResolvedRuntimeConfig,
     root: &Path,
     lean_bin: Option<&Path>,
+    bwrap_bin: Option<&Path>,
     env_map: &BTreeMap<String, String>,
 ) -> RuntimeBundleInspection {
     let mut errors = Vec::new();
@@ -1115,12 +1211,21 @@ fn inspect_legacy_lake_bundle(
         .ok()
         .map(|s| s.trim().to_string());
 
+    let effective_modules = merge_unique(
+        &RuntimeProfile::AeneasCore.default_required_modules(),
+        &cfg.required_modules,
+    );
+    let effective_packages = merge_unique(
+        &RuntimeProfile::AeneasCore.default_required_packages(),
+        &cfg.required_packages,
+    );
+
     let (package_dirs, missing_packages) =
-        locate_offline_packages(root, &manifest_entries, &cfg.required_packages);
+        locate_offline_packages(root, &manifest_entries, &effective_packages);
     record_missing_packages(&missing_packages, &mut errors, &mut diagnostics);
 
     let lean_path_entries = collect_bundle_lean_paths(root, &package_dirs);
-    let missing_modules = find_missing_module_oleans(&cfg.required_modules, &lean_path_entries);
+    let missing_modules = find_missing_module_oleans(&effective_modules, &lean_path_entries);
     record_missing_modules(&missing_modules, &mut errors, &mut diagnostics);
 
     let start = Instant::now();
@@ -1138,11 +1243,21 @@ fn inspect_legacy_lake_bundle(
         &mut diagnostics,
     );
 
+    let legacy_lib_rel = if root.join("lib/lean").is_dir() {
+        Some("lib/lean")
+    } else if root.join(".lake/build/lib/lean").is_dir() {
+        Some(".lake/build/lib/lean")
+    } else {
+        None
+    };
+
     let probe = run_lean_import_and_symbol_probe(
         lean_bin,
+        bwrap_bin,
         env_map,
-        &lean_path_entries,
-        &cfg.required_modules,
+        Some(root),
+        legacy_lib_rel,
+        &effective_modules,
         &cfg.required_symbols,
         None,
     );
@@ -1159,6 +1274,7 @@ fn inspect_legacy_lake_bundle(
             .then(|| manifest_path.display().to_string()),
         manifest_sha256: manifest_sha,
         bundle_sha256: bundle_sha,
+        tool_lock_sha256: cfg.tool_lock_sha256.clone(),
         verified_file_count: None,
         bundle_digest_ms: Some(digest_ms),
         lean_toolchain,
@@ -1178,6 +1294,8 @@ fn inspect_legacy_lake_bundle(
         lean_path_entries,
         package_dirs,
         flat_lib_dir: None,
+        bundle_root: Some(root.to_path_buf()),
+        runtime_lib_rel: legacy_lib_rel.map(str::to_string),
     }
 }
 
@@ -1196,6 +1314,7 @@ fn empty_failed_inspection(
             manifest_path: None,
             manifest_sha256: None,
             bundle_sha256: None,
+            tool_lock_sha256: None,
             verified_file_count: None,
             bundle_digest_ms: None,
             lean_toolchain: None,
@@ -1212,6 +1331,8 @@ fn empty_failed_inspection(
         lean_path_entries: Vec::new(),
         package_dirs: Vec::new(),
         flat_lib_dir: None,
+        bundle_root: None,
+        runtime_lib_rel: None,
     }
 }
 
@@ -1764,45 +1885,69 @@ struct LeanProbeOutcome {
     diagnostics: Vec<StructuredDiagnostic>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_lean_import_and_symbol_probe(
     lean_bin: Option<&Path>,
+    bwrap_bin: Option<&Path>,
     env_map: &BTreeMap<String, String>,
-    lean_paths: &[PathBuf],
+    runtime_root: Option<&Path>,
+    runtime_lib_rel: Option<&str>,
     required_modules: &[String],
     required_symbols: &[String],
     extra_prelude: Option<&str>,
 ) -> LeanProbeOutcome {
-    let mut probed_modules: BTreeMap<String, bool> = required_modules
+    let probed_modules: BTreeMap<String, bool> = required_modules
         .iter()
         .map(|m| (m.clone(), false))
         .collect();
-    let mut probed_symbols: BTreeMap<String, bool> = required_symbols
+    let probed_symbols: BTreeMap<String, bool> = required_symbols
         .iter()
         .map(|s| (s.clone(), false))
         .collect();
 
     let Some(lean) = lean_bin else {
-        return LeanProbeOutcome {
-            exit_code: None,
-            diagnostic: Some("`lean` executable unavailable for runtime probe".to_string()),
-            probed_modules,
-            probed_symbols,
-            errors: vec!["`lean` executable unavailable for runtime probe".to_string()],
-            diagnostics: vec![runtime_diag(
-                RootCauseCategory::MissingTool,
-                "`lean` executable unavailable for runtime probe".to_string(),
-                Some("lean".to_string()),
-            )],
-        };
+        return probe_missing_tool_outcome("lean", probed_modules, probed_symbols);
     };
 
     let snippet = build_probe_snippet(required_modules, required_symbols, extra_prelude);
-    let mut probe_env = env_map.clone();
-    if let Some(joined) = build_lean_path_env(lean, lean_paths) {
-        probe_env.insert("LEAN_PATH".to_string(), joined);
-    }
+    let outcome = if let Some(rt_root) = runtime_root {
+        let Some(bwrap) = bwrap_bin else {
+            return probe_missing_tool_outcome("bwrap", probed_modules, probed_symbols);
+        };
+        run_sandboxed_lean_stdin_probe(bwrap, lean, rt_root, runtime_lib_rel, &snippet)
+    } else {
+        run_lean_stdin_probe(lean, &snippet, env_map)
+    };
 
-    match run_lean_stdin_probe(lean, &snippet, &probe_env) {
+    finalize_lean_probe_outcome(outcome, probed_modules, probed_symbols)
+}
+
+fn probe_missing_tool_outcome(
+    tool_name: &str,
+    probed_modules: BTreeMap<String, bool>,
+    probed_symbols: BTreeMap<String, bool>,
+) -> LeanProbeOutcome {
+    let msg = format!("`{tool_name}` executable unavailable for offline read-only runtime probe");
+    LeanProbeOutcome {
+        exit_code: None,
+        diagnostic: Some(msg.clone()),
+        probed_modules,
+        probed_symbols,
+        errors: vec![msg.clone()],
+        diagnostics: vec![runtime_diag(
+            RootCauseCategory::MissingTool,
+            msg,
+            Some(tool_name.to_string()),
+        )],
+    }
+}
+
+fn finalize_lean_probe_outcome(
+    outcome: Result<(i32, String)>,
+    mut probed_modules: BTreeMap<String, bool>,
+    mut probed_symbols: BTreeMap<String, bool>,
+) -> LeanProbeOutcome {
+    match outcome {
         Ok((0, _output)) => {
             for v in probed_modules.values_mut() {
                 *v = true;
@@ -1855,6 +2000,32 @@ fn run_lean_import_and_symbol_probe(
     }
 }
 
+fn run_sandboxed_lean_stdin_probe(
+    bwrap: &Path,
+    lean: &Path,
+    runtime_root: &Path,
+    runtime_lib_rel: Option<&str>,
+    snippet: &str,
+) -> Result<(i32, String)> {
+    let sysroot = lean_sysroot_from_bin(lean)?;
+    let work = tempfile::Builder::new()
+        .prefix("hg-lean-probe-")
+        .tempdir()
+        .context("failed to create ephemeral probe workdir")?;
+    let spec = SandboxSpec {
+        bwrap,
+        lean_sysroot: &sysroot,
+        runtime_root: Some(runtime_root),
+        runtime_lib_rel,
+        work_dir: work.path(),
+        extra_lean_paths: &[],
+        timeout_secs: PROBE_TIMEOUT_SECS,
+    };
+    let args = vec!["--stdin".to_string()];
+    let out = run_in_readonly_runtime_sandbox(&spec, lean, &args, Some(snippet.as_bytes()))?;
+    Ok((out.exit_code, out.combined()))
+}
+
 fn build_probe_snippet(
     required_modules: &[String],
     required_symbols: &[String],
@@ -1885,25 +2056,6 @@ fn build_probe_snippet(
     }
     lines.push(String::new());
     lines.join("\n")
-}
-
-fn build_lean_path_env(lean_bin: &Path, extra_paths: &[PathBuf]) -> Option<String> {
-    if extra_paths.is_empty() {
-        return None;
-    }
-    let mut all = extra_paths.to_vec();
-    if let Some(lib_lean) = lean_bin
-        .parent()
-        .and_then(Path::parent)
-        .map(|p| p.join("lib/lean"))
-    {
-        if lib_lean.is_dir() && !all.contains(&lib_lean) {
-            all.push(lib_lean);
-        }
-    }
-    env::join_paths(&all)
-        .ok()
-        .and_then(|os| os.to_str().map(str::to_string))
 }
 
 fn run_lean_stdin_probe(
@@ -1966,157 +2118,532 @@ fn runtime_diag(
     }
 }
 
-/// Stage verified offline runtime packages (either a frozen `gateprobes-lean-runtime/v1` flat
-/// `lib/lean` tree or legacy Lake package dirs) into `judge_dir/.lake/packages/<pkg>` as read-only
-/// local path packages so `lake comparator` loads them strictly offline inside `bwrap`.
-pub fn stage_runtime_packages_for_comparator(
-    inspection: &RuntimeBundleInspection,
-    judge_dir: &Path,
-) -> Result<Vec<StagedLakePackage>> {
-    if !inspection.report.healthy {
-        bail!(
-            "refusing to stage unhealthy `{}` runtime bundle: {}",
-            inspection.report.profile,
-            inspection.report.errors.join("; ")
+/// Resolve the Lean sysroot directory (`<sysroot>/bin/lean` -> `<sysroot>`).
+pub fn lean_sysroot_from_bin(lean_bin: &Path) -> Result<PathBuf> {
+    let canonical = fs::canonicalize(lean_bin).unwrap_or_else(|_| lean_bin.to_path_buf());
+    canonical
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .with_context(|| format!("cannot derive Lean sysroot from {}", lean_bin.display()))
+}
+
+/// Build `bwrap` arguments mounting `/` read-only, covering user homes, mounting the frozen
+/// runtime root read-only at `/tmp/gp-runtime`, mounting the ephemeral build directory writable
+/// at `/tmp/gp-work`, and unsharing network + namespaces (`--unshare-all`, no `--share-net`).
+pub fn build_bwrap_args(spec: &SandboxSpec<'_>, cmd: &Path, cmd_args: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--ro-bind",
+        "/",
+        "/",
+        "--tmpfs",
+        "/home",
+        "--tmpfs",
+        "/root",
+        "--tmpfs",
+        "/run/user",
+        "--tmpfs",
+        "/tmp",
+        "--tmpfs",
+        "/var",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--clearenv",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+
+    let sysroot_str = spec.lean_sysroot.to_string_lossy().into_owned();
+    args.extend(["--ro-bind".into(), sysroot_str.clone(), sysroot_str.clone()]);
+
+    if let Some(rt_root) = spec.runtime_root {
+        let rt_str = rt_root.to_string_lossy().into_owned();
+        args.extend(["--ro-bind".into(), rt_str, "/tmp/gp-runtime".into()]);
+    }
+
+    let work_str = spec.work_dir.to_string_lossy().into_owned();
+    args.extend(["--bind".into(), work_str, "/tmp/gp-work".into()]);
+
+    let path_env = format!("{}/bin:/usr/bin:/bin", sysroot_str);
+    let lean_path = compose_sandbox_lean_path(spec, &sysroot_str);
+    args.extend([
+        "--setenv".into(),
+        "PATH".into(),
+        path_env,
+        "--setenv".into(),
+        "LEAN_PATH".into(),
+        lean_path,
+        "--setenv".into(),
+        "HOME".into(),
+        "/tmp/gp-work/home".into(),
+        "--setenv".into(),
+        "LEAN_ABORT_ON_PANIC".into(),
+        "1".into(),
+        "--unshare-all".into(),
+        "--die-with-parent".into(),
+        "--new-session".into(),
+        "--chdir".into(),
+        "/tmp/gp-work".into(),
+        "--".into(),
+        cmd.to_string_lossy().into_owned(),
+    ]);
+    args.extend(cmd_args.iter().cloned());
+    args
+}
+
+fn compose_sandbox_lean_path(spec: &SandboxSpec<'_>, sysroot_str: &str) -> String {
+    let mut entries: Vec<String> = spec.extra_lean_paths.to_vec();
+    if spec.runtime_root.is_some() {
+        let lib_rel = spec
+            .runtime_lib_rel
+            .unwrap_or("lib/lean")
+            .trim_start_matches('/');
+        entries.push(format!("/tmp/gp-runtime/{lib_rel}"));
+    }
+    entries.push(format!("{sysroot_str}/lib/lean"));
+    entries.join(":")
+}
+
+/// Execute `cmd` inside a read-only-runtime, network-isolated (`--unshare-all`) `bwrap` sandbox.
+pub fn run_in_readonly_runtime_sandbox(
+    spec: &SandboxSpec<'_>,
+    cmd: &Path,
+    cmd_args: &[String],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<CommandOutput> {
+    fs::create_dir_all(spec.work_dir.join("home"))?;
+    let bwrap_args = build_bwrap_args(spec, cmd, cmd_args);
+    if let Some(input) = stdin_bytes {
+        return run_bwrap_with_stdin(spec.bwrap, &bwrap_args, input);
+    }
+    let empty_env = BTreeMap::new();
+    run_with_timeout(spec.bwrap, &bwrap_args, None, &empty_env, spec.timeout_secs)
+}
+
+fn run_bwrap_with_stdin(bwrap: &Path, args: &[String], input: &[u8]) -> Result<CommandOutput> {
+    let mut child = Command::new(bwrap)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn `{}`", bwrap.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input)?;
+    }
+    let out = child.wait_with_output()?;
+    Ok(CommandOutput {
+        exit_code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        timed_out: false,
+    })
+}
+
+/// Parse a `gateprobes-tool-lock/v1` JSON or TOML file and verify every pinned tool's actual
+/// version and SHA-256 digest against the live discovered toolchain.
+pub fn verify_tool_lock_against_tools(
+    lock_path: &Path,
+    probed_tools: &[ToolStatus],
+    mode: VerificationMode,
+    profile: RuntimeProfile,
+    errors: &mut Vec<String>,
+    diagnostics: &mut Vec<StructuredDiagnostic>,
+) {
+    let parsed = match load_tool_lock_file(lock_path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            push_runtime_error(
+                RootCauseCategory::RuntimeDigestMismatch,
+                format!("invalid tool_lock at {}: {err}", lock_path.display()),
+                errors,
+                diagnostics,
+            );
+            return;
+        }
+    };
+    if parsed.schema != TOOL_LOCK_SCHEMA {
+        push_runtime_error(
+            RootCauseCategory::RuntimeDigestMismatch,
+            format!(
+                "unsupported tool_lock schema `{}` (expected `{TOOL_LOCK_SCHEMA}`)",
+                parsed.schema
+            ),
+            errors,
+            diagnostics,
+        );
+        return;
+    }
+    if parsed.tools.is_empty() {
+        push_runtime_error(
+            RootCauseCategory::RuntimeDigestMismatch,
+            "tool_lock declares zero pinned tools".to_string(),
+            errors,
+            diagnostics,
+        );
+        return;
+    }
+
+    verify_required_lock_entries(&parsed, mode, profile, errors, diagnostics);
+    for (name, pin) in &parsed.tools {
+        verify_single_tool_pin(name, pin, probed_tools, errors, diagnostics);
+    }
+}
+
+fn load_tool_lock_file(lock_path: &Path) -> Result<ToolLockFile> {
+    let raw = fs::read_to_string(lock_path)
+        .with_context(|| format!("failed to read {}", lock_path.display()))?;
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') {
+        Ok(serde_json::from_str(&raw)?)
+    } else {
+        Ok(toml::from_str(&raw)?)
+    }
+}
+
+fn verify_required_lock_entries(
+    lock: &ToolLockFile,
+    mode: VerificationMode,
+    profile: RuntimeProfile,
+    errors: &mut Vec<String>,
+    diagnostics: &mut Vec<StructuredDiagnostic>,
+) {
+    let mut required = vec!["cargo-hax", "charon", "aeneas", "lean"];
+    if mode.is_strict_or_higher() || profile == RuntimeProfile::AeneasCore {
+        required.push("lake");
+    }
+    if mode == VerificationMode::Critical {
+        required.push("nanoda_bin");
+    }
+    for name in required {
+        if !lock.tools.contains_key(name) {
+            push_runtime_error(
+                RootCauseCategory::RuntimeDigestMismatch,
+                format!("tool_lock is missing required tool entry `{name}` for mode `{mode}`"),
+                errors,
+                diagnostics,
+            );
+        }
+    }
+}
+
+fn verify_single_tool_pin(
+    name: &str,
+    pin: &ToolLockEntry,
+    probed_tools: &[ToolStatus],
+    errors: &mut Vec<String>,
+    diagnostics: &mut Vec<StructuredDiagnostic>,
+) {
+    if !is_lowercase_sha256_hex(&pin.sha256) {
+        push_runtime_error(
+            RootCauseCategory::RuntimeDigestMismatch,
+            format!(
+                "tool_lock entry `{name}` has invalid sha256 `{}`",
+                pin.sha256
+            ),
+            errors,
+            diagnostics,
+        );
+        return;
+    }
+    let Some(actual) = probed_tools.iter().find(|t| t.name == name) else {
+        push_runtime_error(
+            RootCauseCategory::RuntimeDigestMismatch,
+            format!("tool_lock pins `{name}`, which was not probed in host toolchain"),
+            errors,
+            diagnostics,
+        );
+        return;
+    };
+    if !actual.found || actual.error.is_some() {
+        push_runtime_error(
+            RootCauseCategory::RuntimeDigestMismatch,
+            format!(
+                "tool_lock pins `{name}`, but host tool is missing or unhealthy: {}",
+                actual.error.as_deref().unwrap_or("missing")
+            ),
+            errors,
+            diagnostics,
+        );
+        return;
+    }
+    if actual.sha256.as_deref() != Some(pin.sha256.as_str()) {
+        push_runtime_error(
+            RootCauseCategory::RuntimeDigestMismatch,
+            format!(
+                "tool_lock sha256 mismatch for `{name}`: expected `{}`, actual `{}`",
+                pin.sha256,
+                actual.sha256.as_deref().unwrap_or("<none>")
+            ),
+            errors,
+            diagnostics,
         );
     }
-    let pkg_root = judge_dir.join(".lake/packages");
-    fs::create_dir_all(&pkg_root)?;
-
-    if let Some(flat_lib) = &inspection.flat_lib_dir {
-        return stage_flat_frozen_runtime_pkg(flat_lib, &pkg_root);
-    }
-
-    let mut staged = Vec::new();
-    for pkg in &inspection.package_dirs {
-        let dst = pkg_root.join(&pkg.name);
-        stage_dir_hardlink_or_copy(&pkg.src_dir, &dst)?;
-        set_tree_readonly(&dst);
-        staged.push(StagedLakePackage {
-            name: pkg.name.clone(),
-            rel_dir: format!(".lake/packages/{}", pkg.name),
-            config_file: pkg.config_file.clone(),
-            manifest_file: pkg.manifest_file.clone(),
-            inherited: pkg.inherited,
-        });
-    }
-    Ok(staged)
-}
-
-fn stage_flat_frozen_runtime_pkg(
-    flat_lib: &Path,
-    pkg_root: &Path,
-) -> Result<Vec<StagedLakePackage>> {
-    let pkg_dir = pkg_root.join("frozen_runtime");
-    let lib_dst = pkg_dir.join(".lake/build/lib/lean");
-    stage_dir_hardlink_or_copy(flat_lib, &lib_dst)?;
-    let lakefile_path = pkg_dir.join("lakefile.toml");
-    let manifest_path = pkg_dir.join("lake-manifest.json");
-    fs::write(
-        &lakefile_path,
-        "name = \"frozen_runtime\"\nversion = \"0.1.0\"\n",
-    )?;
-    fs::write(
-        &manifest_path,
-        "{\"version\":\"1.3.0\",\"packagesDir\":\".lake/packages\",\"packages\":[],\"name\":\"frozen_runtime\",\"lakeDir\":\".lake\",\"fixedToolchain\":false}\n",
-    )?;
-    set_file_readonly(&lakefile_path);
-    set_file_readonly(&manifest_path);
-    Ok(vec![StagedLakePackage {
-        name: "frozen_runtime".to_string(),
-        rel_dir: ".lake/packages/frozen_runtime".to_string(),
-        config_file: "lakefile.toml".to_string(),
-        manifest_file: "lake-manifest.json".to_string(),
-        inherited: false,
-    }])
-}
-
-#[cfg(unix)]
-fn set_file_readonly(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = fs::metadata(path) {
-        let mut perms = meta.permissions();
-        perms.set_mode(perms.mode() & !0o222);
-        let _ = fs::set_permissions(path, perms);
-    }
-}
-
-#[cfg(not(unix))]
-fn set_file_readonly(_path: &Path) {}
-
-/// Choose a temp directory on the same filesystem as `flat_lib_dir` when available (e.g. `/var/tmp`)
-/// so staging 47k frozen runtime files uses O(files) zero-copy hardlinks instead of a multi-GB copy.
-pub fn choose_judge_temp_parent(
-    workspace_dir: &Path,
-    flat_lib_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    let lib_dir = flat_lib_dir?;
-    if same_filesystem(workspace_dir, lib_dir) {
-        return None;
-    }
-    let var_tmp = Path::new("/var/tmp");
-    if var_tmp.is_dir() && same_filesystem(var_tmp, lib_dir) {
-        return Some(var_tmp.to_path_buf());
-    }
-    None
-}
-
-#[cfg(unix)]
-fn same_filesystem(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (fs::metadata(a), fs::metadata(b)) {
-        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
-        _ => false,
-    }
-}
-
-#[cfg(not(unix))]
-fn same_filesystem(_a: &Path, _b: &Path) -> bool {
-    false
-}
-
-fn stage_dir_hardlink_or_copy(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == ".git" || name == "packages" {
-            continue;
-        }
-        let src_path = entry.path();
-        let dst_path = dst.join(&name);
-        let ft = entry.file_type()?;
-        if ft.is_dir() {
-            stage_dir_hardlink_or_copy(&src_path, &dst_path)?;
-        } else if ft.is_file() && fs::hard_link(&src_path, &dst_path).is_err() {
-            fs::copy(&src_path, &dst_path)?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_tree_readonly(root: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                set_tree_readonly(&p);
-            } else if let Ok(meta) = fs::metadata(&p) {
-                let mut perms = meta.permissions();
-                perms.set_mode(perms.mode() & !0o222);
-                let _ = fs::set_permissions(&p, perms);
-            }
+    if let Some(exp_ver) = pin.version.as_deref().filter(|v| !v.is_empty()) {
+        let ver_ok = actual
+            .version
+            .as_deref()
+            .map(|v| v.contains(exp_ver))
+            .unwrap_or(false);
+        if !ver_ok {
+            push_runtime_error(
+                RootCauseCategory::RuntimeDigestMismatch,
+                format!(
+                    "tool_lock version mismatch for `{name}`: expected substring `{exp_ver}`, actual `{}`",
+                    actual.version.as_deref().unwrap_or("<none>")
+                ),
+                errors,
+                diagnostics,
+            );
         }
     }
 }
-
-#[cfg(not(unix))]
-fn set_tree_readonly(_root: &Path) {}
 
 pub fn sha256_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn aeneas_core_config_cannot_shrink_mandatory_modules_or_packages() {
+        let dir = tempdir().unwrap();
+        let raw = RuntimeConfig {
+            profile: Some(RuntimeProfile::AeneasCore),
+            required_modules: vec!["CustomMod".to_string()],
+            required_packages: vec!["custom_pkg".to_string()],
+            ..RuntimeConfig::default()
+        };
+        let resolved = resolve_runtime_config(dir.path(), None, &raw, None, None).unwrap();
+        assert!(resolved.required_modules.contains(&"Aeneas".to_string()));
+        assert!(resolved
+            .required_modules
+            .contains(&"CoreModels".to_string()));
+        assert!(resolved.required_modules.contains(&"CustomMod".to_string()));
+        for pkg in [
+            "aeneas",
+            "hax-lean",
+            "mathlib",
+            "batteries",
+            "aesop",
+            "Qq",
+            "custom_pkg",
+        ] {
+            assert!(
+                resolved.required_packages.contains(&pkg.to_string()),
+                "missing mandatory package {pkg}"
+            );
+        }
+    }
+
+    #[test]
+    fn frozen_v1_rejects_path_traversal_in_manifest_and_files_sha256() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("lib/lean")).unwrap();
+        fs::create_dir_all(dir.path().join("manifests")).unwrap();
+        let fake_sha = "a".repeat(64);
+        let bad_index =
+            format!("{fake_sha}  ../etc/passwd\n{fake_sha}  lib/lean/../../escape.olean\n");
+        fs::write(dir.path().join("files.sha256"), &bad_index).unwrap();
+        let bundle_sha = sha256_bytes(bad_index.as_bytes());
+        let manifest = serde_json::json!({
+            "schema": RUNTIME_MANIFEST_SCHEMA,
+            "profile": "aeneas_core",
+            "lib_dir": "../escape_lib",
+            "lean": { "version": "4.36.0" },
+            "lake": { "version": "5.0.0" },
+            "packages": {},
+            "files_sha256": "../files.sha256",
+            "bundle_sha256": bundle_sha
+        });
+        fs::write(
+            dir.path().join("runtime-manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let mut cfg = ResolvedRuntimeConfig::for_profile(RuntimeProfile::AeneasCore);
+        cfg.bundle_dir = Some(dir.path().to_path_buf());
+        let insp = inspect_and_probe_runtime(
+            &cfg,
+            None,
+            None,
+            &BTreeMap::new(),
+            None,
+            &HostToolVersions::default(),
+            VerificationMode::Critical,
+            &[],
+        );
+        assert!(!insp.report.healthy);
+        let joined = insp.report.errors.join("\n");
+        assert!(joined.contains("unsafe `lib_dir` path"));
+        assert!(joined.contains("unsafe `files_sha256` path"));
+
+        // Also test traversal directly inside files.sha256 when manifest paths are safe
+        let manifest_safe = serde_json::json!({
+            "schema": RUNTIME_MANIFEST_SCHEMA,
+            "profile": "aeneas_core",
+            "lib_dir": "lib/lean",
+            "lean": { "version": "4.36.0" },
+            "lake": { "version": "5.0.0" },
+            "packages": {},
+            "files_sha256": "files.sha256",
+            "bundle_sha256": bundle_sha
+        });
+        fs::write(
+            dir.path().join("runtime-manifest.json"),
+            serde_json::to_string_pretty(&manifest_safe).unwrap(),
+        )
+        .unwrap();
+        let insp2 = inspect_and_probe_runtime(
+            &cfg,
+            None,
+            None,
+            &BTreeMap::new(),
+            None,
+            &HostToolVersions::default(),
+            VerificationMode::Critical,
+            &[],
+        );
+        assert!(!insp2.report.healthy);
+        assert!(insp2
+            .report
+            .errors
+            .iter()
+            .any(|e| e.contains("out-of-scope or unsafe path `../etc/passwd`")));
+        assert!(insp2
+            .report
+            .errors
+            .iter()
+            .any(|e| e.contains("out-of-scope or unsafe path `lib/lean/../../escape.olean`")));
+    }
+
+    #[test]
+    fn tool_lock_verifies_real_sha256_and_version_and_rejects_mismatch() {
+        let dir = tempdir().unwrap();
+        let make_tool = |name: &str, ver: &str, hex_char: char| ToolStatus {
+            name: name.to_string(),
+            found: true,
+            path: Some(format!("/usr/bin/{name}")),
+            version: Some(ver.to_string()),
+            sha256: Some(hex_char.to_string().repeat(64)),
+            error: None,
+        };
+        let tools = vec![
+            make_tool("cargo-hax", "hax version=0.5.1", '1'),
+            make_tool("charon", "0.1.333", '2'),
+            make_tool("aeneas", "aeneas build-cfd79c8", '3'),
+            make_tool("lean", "Lean (version 4.36.0)", '4'),
+            make_tool("lake", "Lake version 5.0.0", '5'),
+            make_tool("nanoda_bin", "nanoda_bin 0.4.17", '6'),
+        ];
+
+        let lock_path = dir.path().join("tool-lock.json");
+        let write_lock = |aeneas_sha: String, lean_ver: &str| {
+            let doc = serde_json::json!({
+                "schema": TOOL_LOCK_SCHEMA,
+                "tools": {
+                    "cargo-hax": { "version": "0.5.1", "sha256": "1".repeat(64) },
+                    "charon": { "version": "0.1.333", "sha256": "2".repeat(64) },
+                    "aeneas": { "version": "build-cfd79c8", "sha256": aeneas_sha },
+                    "lean": { "version": lean_ver, "sha256": "4".repeat(64) },
+                    "lake": { "version": "5.0.0", "sha256": "5".repeat(64) },
+                    "nanoda_bin": { "version": "0.4.17", "sha256": "6".repeat(64) }
+                }
+            });
+            fs::write(&lock_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        };
+
+        write_lock("3".repeat(64), "4.36.0");
+        let mut errs = Vec::new();
+        let mut diags = Vec::new();
+        verify_tool_lock_against_tools(
+            &lock_path,
+            &tools,
+            VerificationMode::Critical,
+            RuntimeProfile::AeneasCore,
+            &mut errs,
+            &mut diags,
+        );
+        assert!(
+            errs.is_empty(),
+            "expected clean lock verification: {errs:?}"
+        );
+
+        write_lock("f".repeat(64), "4.99.0");
+        let mut bad_errs = Vec::new();
+        let mut bad_diags = Vec::new();
+        verify_tool_lock_against_tools(
+            &lock_path,
+            &tools,
+            VerificationMode::Critical,
+            RuntimeProfile::AeneasCore,
+            &mut bad_errs,
+            &mut bad_diags,
+        );
+        assert!(bad_errs
+            .iter()
+            .any(|e| e.contains("tool_lock sha256 mismatch for `aeneas`")));
+        assert!(bad_errs
+            .iter()
+            .any(|e| e.contains("tool_lock version mismatch for `lean`")));
+        assert!(bad_diags
+            .iter()
+            .all(|d| d.category == RootCauseCategory::RuntimeDigestMismatch));
+    }
+
+    #[test]
+    fn bwrap_sandbox_enforces_readonly_runtime_writable_work_and_network_isolation() {
+        let bwrap = Path::new("/usr/bin/bwrap");
+        if !bwrap.is_file() {
+            return;
+        }
+        let temp = tempdir().unwrap();
+        let rt_root = temp.path().join("fake_rt");
+        let work_dir = temp.path().join("work");
+        let sysroot = temp.path().join("sysroot");
+        fs::create_dir_all(rt_root.join("lib/lean")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(sysroot.join("bin")).unwrap();
+        fs::create_dir_all(sysroot.join("lib/lean")).unwrap();
+
+        let spec = SandboxSpec {
+            bwrap,
+            lean_sysroot: &sysroot,
+            runtime_root: Some(&rt_root),
+            runtime_lib_rel: Some("lib/lean"),
+            work_dir: &work_dir,
+            extra_lean_paths: &[],
+            timeout_secs: 15,
+        };
+        let args = vec![
+            "-c".to_string(),
+            concat!(
+                "touch /tmp/gp-work/writable_ok && echo WORK_OK; ",
+                "if touch /tmp/gp-runtime/lib/lean/mutated 2>/dev/null; then echo RT_WRITABLE; else echo RT_RO_OK; fi; ",
+                "printf 'NET='; awk -F: 'NR>2 {gsub(/ /,\"\",$1); printf \"%s,\", $1}' /proc/net/dev; echo"
+            )
+            .to_string(),
+        ];
+        let out = run_in_readonly_runtime_sandbox(&spec, Path::new("/bin/sh"), &args, None)
+            .expect("run bwrap sandbox check");
+        assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
+        assert!(out.stdout.contains("WORK_OK"), "stdout={}", out.stdout);
+        assert!(out.stdout.contains("RT_RO_OK"), "stdout={}", out.stdout);
+        assert!(
+            out.stdout.contains("NET=lo,"),
+            "expected isolated loopback-only network namespace, stdout={}",
+            out.stdout
+        );
+        assert!(work_dir.join("writable_ok").is_file());
+        assert!(!rt_root.join("lib/lean/mutated").exists());
+    }
 }
