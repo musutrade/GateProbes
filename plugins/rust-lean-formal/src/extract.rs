@@ -1,6 +1,6 @@
 use crate::cache::{
     build_extract_crate_slots, lookup_extract_cache, store_extract_cache, CacheIntegrityError,
-    CacheLayerReport, ExtractCacheLookup,
+    CacheLayerReport, CacheStoreOutcome, ExtractCacheLookup,
 };
 use crate::config::ResolvedVerifyConfig;
 use crate::coverage::{
@@ -10,7 +10,9 @@ use crate::coverage::{
 use crate::diagnostics::{
     detect_external_template_axioms, DiagnosticStage, RootCauseCategory, StructuredDiagnostic,
 };
-use crate::process::{run_with_timeout, CommandOutput};
+use crate::process::{
+    build_isolated_cargo_env, run_with_clean_env_timeout, run_with_timeout, CommandOutput,
+};
 use crate::runtime::{
     lean_sysroot_from_bin, run_in_readonly_runtime_sandbox, sha256_bytes, RuntimeBundleInspection,
     RuntimeProfile, SandboxSpec, NATIVE_CLAMP_ADAPTER_LEAN,
@@ -268,10 +270,10 @@ fn obtain_raw_extraction_outputs(
     }
 
     let started = std::time::Instant::now();
-    let run_env = build_hax_run_env(isolated, toolchain);
+    let run_env = build_hax_run_env(isolated, toolchain)?;
     for dep in &isolated.extract_deps {
         let dep_args = build_dep_hax_args(dep);
-        let dep_out = run_with_timeout(
+        let dep_out = run_with_clean_env_timeout(
             cargo,
             &dep_args,
             Some(&dep.isolated_dir),
@@ -291,7 +293,7 @@ fn obtain_raw_extraction_outputs(
     }
 
     let hax_args = build_hax_args_for_workspace(cfg, isolated);
-    let extract_output = run_with_timeout(
+    let extract_output = run_with_clean_env_timeout(
         cargo,
         &hax_args,
         Some(&isolated.crate_dir),
@@ -317,20 +319,44 @@ fn obtain_raw_extraction_outputs(
         ));
     };
     match store_extract_cache(ctx.cache_root, ctx.cache_key, &slots, &extract_output) {
-        Ok(stored_files) => {
-            let rep = make_extract_miss_report(
-                Some(ctx),
-                true,
-                Some(stored_files),
-                elapsed_ms,
-                "cold extraction completed and atomically published to controlled cache",
-            );
+        Ok(outcome) => {
+            let rep = make_extract_store_report(ctx, outcome, elapsed_ms);
             Ok(RawExtractionOutcome::Ready(extract_output, rep))
         }
         Err(err) => {
             let rep = CacheLayerReport::corrupted(Some(ctx.cache_key.to_string()), err.to_string());
             Ok(RawExtractionOutcome::CacheCorrupted(err, rep))
         }
+    }
+}
+
+fn make_extract_store_report(
+    ctx: ExtractCacheContext<'_>,
+    outcome: CacheStoreOutcome,
+    elapsed_ms: u64,
+) -> CacheLayerReport {
+    match outcome {
+        CacheStoreOutcome::Published { verified_files } => make_extract_miss_report(
+            Some(ctx),
+            true,
+            Some(verified_files),
+            elapsed_ms,
+            "cold extraction completed and atomically published to controlled cache",
+        ),
+        CacheStoreOutcome::VerifiedConcurrentWinner { verified_files } => make_extract_miss_report(
+            Some(ctx),
+            false,
+            Some(verified_files),
+            elapsed_ms,
+            "cold extraction completed; concurrent winner already published and passed full integrity verification",
+        ),
+        CacheStoreOutcome::Skipped => make_extract_miss_report(
+            Some(ctx),
+            false,
+            None,
+            elapsed_ms,
+            "extraction output not cached",
+        ),
     }
 }
 
@@ -357,26 +383,13 @@ fn make_extract_miss_report(
 fn build_hax_run_env(
     isolated: &IsolatedWorkspace,
     toolchain: &ResolvedToolchain,
-) -> BTreeMap<String, String> {
-    let mut run_env = toolchain.env.clone();
-    run_env.insert(
-        "CARGO_TARGET_DIR".to_string(),
-        isolated.target_dir.to_string_lossy().into_owned(),
-    );
-    run_env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
-    if !isolated.validated_cfgs.is_empty() {
-        run_env.remove("RUSTFLAGS");
-        let mut encoded_parts = Vec::with_capacity(isolated.validated_cfgs.len() * 2);
-        for flag in &isolated.validated_cfgs {
-            encoded_parts.push("--cfg".to_string());
-            encoded_parts.push(flag.clone());
-        }
-        run_env.insert(
-            "CARGO_ENCODED_RUSTFLAGS".to_string(),
-            encoded_parts.join("\x1f"),
-        );
-    }
-    run_env
+) -> Result<BTreeMap<String, String>> {
+    build_isolated_cargo_env(
+        &toolchain.env,
+        isolated._temp.path(),
+        &isolated.target_dir,
+        &isolated.validated_cfgs,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6242,18 +6255,39 @@ build_helper = { path = "build_helper" }
         let rt_root = dir.path().join("frozen_rt");
         fs::create_dir_all(rt_root.join("lib/lean")).unwrap();
 
-        // 1) validate_cache_root rejects runtime overlap (existing & non-existent subpath) & symlinks
+        // 1) validate_cache_root rejects runtime overlap (existing, non-existent, `..`, & symlinks)
+        //    BEFORE creating any directory
         assert!(validate_cache_root(&rt_root, Some(&rt_root)).is_err());
         assert!(validate_cache_root(&rt_root.join("nested/sub"), Some(&rt_root)).is_err());
         assert!(
             !rt_root.join("nested").exists(),
             "must reject runtime overlap BEFORE creating directories"
         );
+        assert!(validate_cache_root(&rt_root.join("new/../sub"), Some(&rt_root)).is_err());
+        assert!(
+            !rt_root.join("new").exists() && !rt_root.join("sub").exists(),
+            "must reject frozen_rt/new/../sub with ZERO directory creation"
+        );
+        assert!(validate_cache_root(&rt_root.join("a/b/../../sub"), Some(&rt_root)).is_err());
+        assert!(
+            !rt_root.join("a").exists() && !rt_root.join("sub").exists(),
+            "must reject nested .. across missing dirs with ZERO directory creation"
+        );
+        assert!(validate_cache_root(&rt_root.join("lib/../sub"), Some(&rt_root)).is_err());
+        assert!(
+            !rt_root.join("sub").exists(),
+            "must reject existing-dir + .. overlap with ZERO directory creation"
+        );
         #[cfg(unix)]
         {
             let sym_cache = dir.path().join("sym_cache");
             std::os::unix::fs::symlink(dir.path(), &sym_cache).unwrap();
             assert!(validate_cache_root(&sym_cache, Some(&rt_root)).is_err());
+
+            let sym_rt = dir.path().join("sym_rt_ancestor");
+            std::os::unix::fs::symlink(&rt_root, &sym_rt).unwrap();
+            assert!(validate_cache_root(&sym_rt.join("sub_via_sym"), Some(&rt_root)).is_err());
+            assert!(!rt_root.join("sub_via_sym").exists());
         }
         let cache_root = validate_cache_root(&dir.path().join("cache"), Some(&rt_root)).unwrap();
 
@@ -6528,7 +6562,7 @@ build_helper = { path = "build_helper" }
             ExtractCacheLookup::Miss
         ));
         let stored = store_extract_cache(&cache_root, &k_base, &src_slots, &cmd_ok).unwrap();
-        assert_eq!(stored, 4);
+        assert_eq!(stored, CacheStoreOutcome::Published { verified_files: 4 });
 
         // Restore into a completely fresh TempDir
         let fresh = tempfile::tempdir().unwrap();
@@ -6628,16 +6662,254 @@ build_helper = { path = "build_helper" }
                             isolated_dir: &ts,
                         },
                     ];
-                    store_extract_cache(&cr, &key, &slots, &out).unwrap();
+                    store_extract_cache(&cr, &key, &slots, &out).unwrap()
                 })
             })
             .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
+        let outcomes: Vec<CacheStoreOutcome> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let published = outcomes
+            .iter()
+            .filter(|o| matches!(o, CacheStoreOutcome::Published { verified_files: 4 }))
+            .count();
+        let verified_winner = outcomes
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    CacheStoreOutcome::VerifiedConcurrentWinner { verified_files: 4 }
+                )
+            })
+            .count();
+        assert_eq!(
+            published, 1,
+            "exactly one thread must publish: {outcomes:?}"
+        );
+        assert_eq!(
+            verified_winner, 7,
+            "all other 7 threads must verify winner: {outcomes:?}"
+        );
+        let staging_left = fs::read_dir(cache_root.join("extract/v1/.staging"))
+            .unwrap()
+            .count();
+        assert_eq!(staging_left, 0, ".staging must have zero leftover entries");
         match lookup_extract_cache(&cache_root, &conc_key, &fresh_slots).unwrap() {
             ExtractCacheLookup::Hit(hit) => assert_eq!(hit.verified_files, 4),
             ExtractCacheLookup::Miss => panic!("expected concurrent hit"),
         }
+    }
+
+    #[test]
+    fn g4_rework1_workspace_non_rs_inputs_bijection_and_pure_lean_layer_reuse() {
+        use crate::workspace::{prepare_isolated_workspace, WorkspaceBuildOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        fs::create_dir_all(ws.join("build_helper/src")).unwrap();
+        fs::create_dir_all(ws.join("consumer/src")).unwrap();
+        fs::create_dir_all(ws.join("consumer/proofs")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"build_helper\", \"consumer\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("build_helper/Cargo.toml"),
+            "[package]\nname = \"build_helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("build_helper/flag.txt"), "on\n").unwrap();
+        fs::write(
+            ws.join("build_helper/src/lib.rs"),
+            "pub fn flag_on() -> bool { include_str!(\"../flag.txt\").trim() == \"on\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("consumer/Cargo.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [build-dependencies]\nbuild_helper = { path = \"../build_helper\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("consumer/build.rs"),
+            "fn main() { if build_helper::flag_on() { println!(\"cargo::rustc-cfg=from_build\"); } }\n",
+        )
+        .unwrap();
+        fs::write(ws.join("consumer/src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        fs::write(
+            ws.join("consumer/proofs/Helper.lean"),
+            "def helper_v : Nat := 1\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("consumer/proofs/Spec.lean"),
+            "theorem t : True := trivial\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("consumer/proofs/formal-contract.toml"),
+            "version = 1\nmode = \"strict\"\n",
+        )
+        .unwrap();
+        generate_offline_lockfile(ws);
+
+        let iso1 = prepare_isolated_workspace(
+            &ws.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        assert!(iso1
+            .rust_sources_sha256
+            .contains_key("build_helper/flag.txt"));
+        assert!(!iso1
+            .rust_sources_sha256
+            .contains_key("consumer/proofs/Helper.lean"));
+        assert!(!iso1
+            .rust_sources_sha256
+            .contains_key("consumer/proofs/Spec.lean"));
+        assert!(!iso1
+            .rust_sources_sha256
+            .contains_key("consumer/proofs/formal-contract.toml"));
+        assert!(!iso1.crate_dir.join("proofs/Helper.lean").exists());
+        assert!(!iso1.crate_dir.join("proofs/Spec.lean").exists());
+        assert!(!iso1.crate_dir.join("proofs/formal-contract.toml").exists());
+
+        // Modifying pure Lean Helper.lean / Spec.lean MUST NOT change closure digests
+        fs::write(
+            ws.join("consumer/proofs/Helper.lean"),
+            "def helper_v : Nat := 2\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("consumer/proofs/Spec.lean"),
+            "theorem t : True := by trivial\n",
+        )
+        .unwrap();
+        let iso_lean_edit = prepare_isolated_workspace(
+            &ws.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        assert_eq!(iso1.rust_sources_sha256, iso_lean_edit.rust_sources_sha256);
+
+        // Modifying build_helper/flag.txt MUST change closure digests
+        fs::write(ws.join("build_helper/flag.txt"), "off\n").unwrap();
+        let iso_flag_edit = prepare_isolated_workspace(
+            &ws.join("consumer/Cargo.toml"),
+            &WorkspaceBuildOptions::default(),
+            &test_cargo_bin(),
+            &test_cargo_env(),
+        )
+        .unwrap();
+        assert_ne!(
+            iso1.rust_sources_sha256["build_helper/flag.txt"],
+            iso_flag_edit.rust_sources_sha256["build_helper/flag.txt"]
+        );
+    }
+
+    #[test]
+    fn g4_rework1_isolated_cargo_env_strips_uncontrolled_host_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("target");
+        let mut dirty_base = BTreeMap::new();
+        dirty_base.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        dirty_base.insert("BONUS".to_string(), "on".to_string());
+        dirty_base.insert("RUSTFLAGS".to_string(), "--cfg forged".to_string());
+        dirty_base.insert("CARGO_ENCODED_RUSTFLAGS".to_string(), "forged".to_string());
+        dirty_base.insert("CARGO_FEATURE_EVIL".to_string(), "1".to_string());
+
+        let cfgs = vec!["tier=\"pro\"".to_string()];
+        let isolated_env =
+            build_isolated_cargo_env(&dirty_base, dir.path(), &target_dir, &cfgs).unwrap();
+        assert!(!isolated_env.contains_key("BONUS"));
+        assert!(!isolated_env.contains_key("RUSTFLAGS"));
+        assert!(!isolated_env.contains_key("CARGO_FEATURE_EVIL"));
+        assert_eq!(
+            isolated_env.get("CARGO_NET_OFFLINE").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            isolated_env
+                .get("CARGO_ENCODED_RUSTFLAGS")
+                .map(String::as_str),
+            Some("--cfg\x1ftier=\"pro\"")
+        );
+
+        #[cfg(unix)]
+        {
+            let out = run_with_clean_env_timeout(
+                Path::new("/bin/sh"),
+                &[
+                    "-c".to_string(),
+                    "printf 'BONUS=%s|RUSTFLAGS=%s|OFFLINE=%s' \"${BONUS:-unset}\" \"${RUSTFLAGS:-unset}\" \"${CARGO_NET_OFFLINE:-unset}\"".to_string(),
+                ],
+                None,
+                &isolated_env,
+                10,
+            )
+            .unwrap();
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(out.stdout, "BONUS=unset|RUSTFLAGS=unset|OFFLINE=true");
+        }
+    }
+
+    #[test]
+    fn g4_rework1_extract_cache_rejects_disallowed_artifact_with_valid_sidecar() {
+        use crate::cache::{
+            lookup_extract_cache, validate_cache_root, ExtractCrateSlot, EXTRACT_CACHE_SCHEMA,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_root = validate_cache_root(&dir.path().join("cache"), None).unwrap();
+        let key = "c".repeat(64);
+        let entry_dir = cache_root.join("extract/v1").join(&key);
+        fs::create_dir_all(entry_dir.join("payload/target")).unwrap();
+        let evil_bytes = b"#!/bin/sh\necho evil\n";
+        fs::write(entry_dir.join("payload/target/evil.sh"), evil_bytes).unwrap();
+        let evil_sha = sha256_bytes(evil_bytes);
+        let manifest_json = serde_json::json!({
+            "schema": EXTRACT_CACHE_SCHEMA,
+            "cache_key": key,
+            "crates": [{
+                "slot_id": "target",
+                "package_name": "demo",
+                "crate_ident": "demo",
+                "rel_dir": ""
+            }],
+            "exit_code": 0,
+            "timed_out": false,
+            "stdout": "",
+            "stderr": "",
+            "files": {
+                "target/evil.sh": evil_sha
+            }
+        });
+        let raw_manifest = serde_json::to_vec_pretty(&manifest_json).unwrap();
+        fs::write(entry_dir.join("entry.json"), &raw_manifest).unwrap();
+        fs::write(
+            entry_dir.join("entry.json.sha256"),
+            format!("{}\n", sha256_bytes(&raw_manifest)),
+        )
+        .unwrap();
+
+        let restore_dir = dir.path().join("restore_target");
+        fs::create_dir_all(&restore_dir).unwrap();
+        let slots = vec![ExtractCrateSlot {
+            slot_id: "target".to_string(),
+            package_name: "demo",
+            crate_ident: "demo",
+            rel_dir: "",
+            isolated_dir: &restore_dir,
+        }];
+        let err = lookup_extract_cache(&cache_root, &key, &slots).unwrap_err();
+        assert!(
+            err.message.contains("disallowed extract artifact"),
+            "unexpected err: {err}"
+        );
+        assert!(!restore_dir.join("proofs/lean/evil.sh").exists());
     }
 }

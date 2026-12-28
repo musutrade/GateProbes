@@ -4,6 +4,7 @@ use crate::runtime::{sha256_bytes, RuntimeProfile};
 use crate::workspace::IsolatedWorkspace;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -327,21 +328,43 @@ pub enum ModelCacheLookup {
     Hit(RestoredModelCache),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheStoreOutcome {
+    Skipped,
+    Published { verified_files: usize },
+    VerifiedConcurrentWinner { verified_files: usize },
+}
+
 /// Validate and initialize the controlled cache root directory without following symlinks and
-/// refusing any overlap with a read-only frozen Lean runtime bundle.
+/// refusing any overlap with a read-only frozen Lean runtime bundle BEFORE creating any directory.
 pub fn validate_cache_root(
     cache_root: &Path,
     runtime_bundle_root: Option<&Path>,
 ) -> Result<PathBuf, CacheIntegrityError> {
-    if cache_root.as_os_str().is_empty() {
+    if cache_root.as_os_str().is_empty() || cache_root.as_os_str().as_encoded_bytes().contains(&0) {
         return Err(CacheIntegrityError::new(
             "root",
-            "cache directory path must not be empty",
+            "cache directory path must not be empty or contain NUL",
         ));
     }
-    check_cache_root_not_overlapping_runtime_before_create(cache_root, runtime_bundle_root)?;
-    ensure_real_directory(cache_root, "root", true)?;
-    let canon_cache = fs::canonicalize(cache_root).map_err(|e| {
+    let abs_root = absolutize_cache_root(cache_root)?;
+    let (existing_prefix, missing_suffix) = project_cache_root_before_create(&abs_root)?;
+    let mut projected = fs::canonicalize(&existing_prefix).map_err(|e| {
+        CacheIntegrityError::new(
+            "root",
+            format!(
+                "failed to canonicalize existing cache ancestor {}: {e}",
+                existing_prefix.display()
+            ),
+        )
+    })?;
+    for seg in &missing_suffix {
+        projected.push(seg);
+    }
+    check_canonical_overlap(&projected, runtime_bundle_root)?;
+    create_missing_dirs_no_symlinks(&existing_prefix, &missing_suffix)?;
+    ensure_real_directory(&abs_root, "root", false)?;
+    let canon_cache = fs::canonicalize(&abs_root).map_err(|e| {
         CacheIntegrityError::new(
             "root",
             format!(
@@ -354,41 +377,121 @@ pub fn validate_cache_root(
     Ok(canon_cache)
 }
 
-fn check_cache_root_not_overlapping_runtime_before_create(
-    cache_root: &Path,
-    runtime_bundle_root: Option<&Path>,
+fn absolutize_cache_root(cache_root: &Path) -> Result<PathBuf, CacheIntegrityError> {
+    if cache_root.is_absolute() {
+        return Ok(cache_root.to_path_buf());
+    }
+    let cwd = std::env::current_dir().map_err(|e| {
+        CacheIntegrityError::new("root", format!("failed to resolve current directory: {e}"))
+    })?;
+    Ok(cwd.join(cache_root))
+}
+
+fn project_cache_root_before_create(
+    abs_root: &Path,
+) -> Result<(PathBuf, Vec<OsString>), CacheIntegrityError> {
+    let mut existing = PathBuf::new();
+    let mut missing: Vec<OsString> = Vec::new();
+    let mut in_missing_tail = false;
+
+    for comp in abs_root.components() {
+        match comp {
+            Component::Prefix(p) => existing.push(p.as_os_str()),
+            Component::RootDir => existing.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if in_missing_tail {
+                    return Err(CacheIntegrityError::new(
+                        "root",
+                        format!(
+                            "refusing `..` across non-existent directory in cache path {}",
+                            abs_root.display()
+                        ),
+                    ));
+                }
+                if !existing.pop() {
+                    return Err(CacheIntegrityError::new(
+                        "root",
+                        format!(
+                            "cache directory path {} escapes filesystem root",
+                            abs_root.display()
+                        ),
+                    ));
+                }
+            }
+            Component::Normal(seg) => {
+                if in_missing_tail {
+                    missing.push(seg.to_os_string());
+                    continue;
+                }
+                let next = existing.join(seg);
+                if probe_existing_cache_dir_component(&next)? {
+                    existing = next;
+                } else {
+                    in_missing_tail = true;
+                    missing.push(seg.to_os_string());
+                }
+            }
+        }
+    }
+    if existing.as_os_str().is_empty() {
+        return Err(CacheIntegrityError::new(
+            "root",
+            format!("no existing ancestor for cache path {}", abs_root.display()),
+        ));
+    }
+    Ok((existing, missing))
+}
+
+fn probe_existing_cache_dir_component(path: &Path) -> Result<bool, CacheIntegrityError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CacheIntegrityError::new(
+                    "root",
+                    format!(
+                        "refusing symlink in cache directory path {}",
+                        path.display()
+                    ),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(CacheIntegrityError::new(
+                    "root",
+                    format!(
+                        "cache path component {} exists and is not a directory",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(CacheIntegrityError::new(
+            "root",
+            format!("failed to inspect cache path {}: {e}", path.display()),
+        )),
+    }
+}
+
+fn create_missing_dirs_no_symlinks(
+    existing_prefix: &Path,
+    missing_suffix: &[OsString],
 ) -> Result<(), CacheIntegrityError> {
-    if let Ok(meta) = fs::symlink_metadata(cache_root) {
-        if meta.file_type().is_symlink() {
-            return Err(CacheIntegrityError::new(
-                "root",
-                format!(
-                    "refusing symlink at cache directory {}",
-                    cache_root.display()
-                ),
-            ));
+    let mut cur = existing_prefix.to_path_buf();
+    for seg in missing_suffix {
+        cur.push(seg);
+        match fs::create_dir(&cur) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(CacheIntegrityError::new(
+                    "root",
+                    format!("failed to create cache directory {}: {e}", cur.display()),
+                ));
+            }
         }
-    }
-    let Some(rt_root) = runtime_bundle_root else {
-        return Ok(());
-    };
-    let mut probe = cache_root.to_path_buf();
-    let mut suffix = Vec::new();
-    while !probe.exists() {
-        let Some(name) = probe.file_name() else {
-            break;
-        };
-        suffix.push(name.to_os_string());
-        let Some(parent) = probe.parent() else {
-            break;
-        };
-        probe = parent.to_path_buf();
-    }
-    if let Ok(mut projected) = fs::canonicalize(&probe) {
-        for seg in suffix.into_iter().rev() {
-            projected.push(seg);
-        }
-        check_canonical_overlap(&projected, Some(rt_root))?;
+        ensure_real_directory(&cur, "root", false)?;
     }
     Ok(())
 }
@@ -400,17 +503,24 @@ fn check_canonical_overlap(
     let Some(rt_root) = runtime_bundle_root else {
         return Ok(());
     };
-    if let Ok(canon_rt) = fs::canonicalize(rt_root) {
-        if canon_cache.starts_with(&canon_rt) || canon_rt.starts_with(canon_cache) {
-            return Err(CacheIntegrityError::new(
-                "root",
-                format!(
-                    "cache directory {} overlaps with read-only frozen runtime bundle {}",
-                    canon_cache.display(),
-                    canon_rt.display()
-                ),
-            ));
-        }
+    let canon_rt = fs::canonicalize(rt_root).map_err(|e| {
+        CacheIntegrityError::new(
+            "root",
+            format!(
+                "failed to canonicalize frozen runtime bundle {} for overlap check: {e}",
+                rt_root.display()
+            ),
+        )
+    })?;
+    if canon_cache.starts_with(&canon_rt) || canon_rt.starts_with(canon_cache) {
+        return Err(CacheIntegrityError::new(
+            "root",
+            format!(
+                "cache directory {} overlaps with read-only frozen runtime bundle {}",
+                canon_cache.display(),
+                canon_rt.display()
+            ),
+        ));
     }
     Ok(())
 }
@@ -424,28 +534,8 @@ pub fn lookup_extract_cache(
     let Some(entry_dir) = resolve_existing_entry_dir(cache_root, "extract", key)? else {
         return Ok(ExtractCacheLookup::Miss);
     };
-    let manifest: ExtractCacheManifest = read_and_verify_manifest(
-        &entry_dir,
-        "extract",
-        key,
-        EXTRACT_CACHE_SCHEMA,
-        |m: &ExtractCacheManifest| (&m.schema, &m.cache_key),
-    )?;
-    if manifest.exit_code != 0 || manifest.timed_out {
-        return Err(CacheIntegrityError::new(
-            "extract",
-            "cached extract entry recorded non-zero exit or timeout",
-        ));
-    }
     let expected_crates = slots_to_meta(slots);
-    if manifest.crates != expected_crates {
-        return Err(CacheIntegrityError::new(
-            "extract",
-            "cached extract entry crate slot metadata does not match workspace closure",
-        ));
-    }
-
-    let verified_payloads = verify_and_read_payload_files(&entry_dir, "extract", &manifest.files)?;
+    let (manifest, verified_payloads) = verify_extract_entry(&entry_dir, key, &expected_crates)?;
     let slot_map: BTreeMap<&str, &Path> = slots
         .iter()
         .map(|s| (s.slot_id.as_str(), s.isolated_dir))
@@ -470,10 +560,11 @@ pub fn store_extract_cache(
     key: &str,
     slots: &[ExtractCrateSlot<'_>],
     extract_output: &CommandOutput,
-) -> Result<usize, CacheIntegrityError> {
+) -> Result<CacheStoreOutcome, CacheIntegrityError> {
     if extract_output.timed_out || extract_output.exit_code != 0 {
-        return Ok(0);
+        return Ok(CacheStoreOutcome::Skipped);
     }
+    validate_cache_key_hex(key, "extract")?;
     let (base_dir, staging_root) = prepare_layer_dirs(cache_root, "extract")?;
     let staging = create_staging_dir(&staging_root, key, "extract")?;
     let payload_root = staging.path().join(ENTRY_PAYLOAD_DIR);
@@ -497,10 +588,11 @@ pub fn store_extract_cache(
         }
     }
 
+    let expected_crates = slots_to_meta(slots);
     let manifest = ExtractCacheManifest {
         schema: EXTRACT_CACHE_SCHEMA.to_string(),
         cache_key: key.to_string(),
-        crates: slots_to_meta(slots),
+        crates: expected_crates.clone(),
         exit_code: extract_output.exit_code,
         timed_out: false,
         stdout: extract_output.stdout.clone(),
@@ -509,8 +601,9 @@ pub fn store_extract_cache(
     };
     write_manifest_and_sidecar(staging.path(), &manifest, "extract")?;
     let final_dir = base_dir.join(key);
-    publish_staging_atomically(staging, &final_dir, "extract", key, EXTRACT_CACHE_SCHEMA)?;
-    Ok(files.len())
+    publish_staging_atomically(staging, &final_dir, "extract", files.len(), |winner_dir| {
+        verify_extract_entry(winner_dir, key, &expected_crates).map(|(_, p)| p.len())
+    })
 }
 
 pub fn lookup_model_cache(
@@ -522,27 +615,7 @@ pub fn lookup_model_cache(
     let Some(entry_dir) = resolve_existing_entry_dir(cache_root, "model", key)? else {
         return Ok(ModelCacheLookup::Miss);
     };
-    let manifest: ModelCacheManifest = read_and_verify_manifest(
-        &entry_dir,
-        "model",
-        key,
-        MODEL_CACHE_SCHEMA,
-        |m: &ModelCacheManifest| (&m.schema, &m.cache_key),
-    )?;
-    if manifest.exit_code != 0 || manifest.timed_out {
-        return Err(CacheIntegrityError::new(
-            "model",
-            "cached model entry recorded non-zero exit or timeout",
-        ));
-    }
-    if !manifest.files.contains_key("Model.olean") {
-        return Err(CacheIntegrityError::new(
-            "model",
-            "cached model entry missing required `Model.olean` artifact",
-        ));
-    }
-
-    let verified_payloads = verify_and_read_payload_files(&entry_dir, "model", &manifest.files)?;
+    let (manifest, verified_payloads) = verify_model_entry(&entry_dir, key)?;
     let staged_writes: Vec<(PathBuf, Vec<u8>)> = verified_payloads
         .into_iter()
         .map(|(rel, bytes)| (out_dir.join(rel), bytes))
@@ -567,10 +640,11 @@ pub fn store_model_cache(
     key: &str,
     out_dir: &Path,
     model_output: &CommandOutput,
-) -> Result<usize, CacheIntegrityError> {
+) -> Result<CacheStoreOutcome, CacheIntegrityError> {
     if model_output.timed_out || model_output.exit_code != 0 {
-        return Ok(0);
+        return Ok(CacheStoreOutcome::Skipped);
     }
+    validate_cache_key_hex(key, "model")?;
     let (base_dir, staging_root) = prepare_layer_dirs(cache_root, "model")?;
     let staging = create_staging_dir(&staging_root, key, "model")?;
     let payload_root = staging.path().join(ENTRY_PAYLOAD_DIR);
@@ -597,8 +671,117 @@ pub fn store_model_cache(
     };
     write_manifest_and_sidecar(staging.path(), &manifest, "model")?;
     let final_dir = base_dir.join(key);
-    publish_staging_atomically(staging, &final_dir, "model", key, MODEL_CACHE_SCHEMA)?;
-    Ok(files.len())
+    publish_staging_atomically(staging, &final_dir, "model", files.len(), |winner_dir| {
+        verify_model_entry(winner_dir, key).map(|(_, p)| p.len())
+    })
+}
+
+fn is_allowed_model_artifact_rel(rel: &str) -> bool {
+    !rel.contains('/') && rel.starts_with("Model.") && rel.len() > "Model.".len()
+}
+
+fn is_allowed_extract_artifact_subpath(sub_rel: &str) -> bool {
+    sub_rel.ends_with(".lean") || sub_rel.ends_with(".llbc")
+}
+
+fn validate_extract_payload_rel<'a>(
+    rel: &'a str,
+    allowed_slots: &BTreeSet<&str>,
+) -> Result<(&'a str, &'a str), CacheIntegrityError> {
+    validate_rel_cache_path(rel, "extract")?;
+    let Some((slot_id, sub_rel)) = rel.split_once('/') else {
+        return Err(CacheIntegrityError::new(
+            "extract",
+            format!("invalid extract payload path `{rel}` (missing crate slot prefix)"),
+        ));
+    };
+    if !allowed_slots.contains(slot_id) {
+        return Err(CacheIntegrityError::new(
+            "extract",
+            format!("unknown crate slot `{slot_id}` in cached extract payload `{rel}`"),
+        ));
+    }
+    validate_rel_cache_path(sub_rel, "extract")?;
+    if !is_allowed_extract_artifact_subpath(sub_rel) {
+        return Err(CacheIntegrityError::new(
+            "extract",
+            format!(
+                "disallowed extract artifact `{rel}` (only `.lean` and `.llbc` files are permitted)"
+            ),
+        ));
+    }
+    Ok((slot_id, sub_rel))
+}
+
+type PayloadEntries = Vec<(String, Vec<u8>)>;
+
+fn verify_extract_entry(
+    entry_dir: &Path,
+    key: &str,
+    expected_crates: &[CachedCrateMeta],
+) -> Result<(ExtractCacheManifest, PayloadEntries), CacheIntegrityError> {
+    let manifest: ExtractCacheManifest = read_and_verify_manifest(
+        entry_dir,
+        "extract",
+        key,
+        EXTRACT_CACHE_SCHEMA,
+        |m: &ExtractCacheManifest| (&m.schema, &m.cache_key),
+    )?;
+    if manifest.exit_code != 0 || manifest.timed_out {
+        return Err(CacheIntegrityError::new(
+            "extract",
+            "cached extract entry recorded non-zero exit or timeout",
+        ));
+    }
+    if manifest.crates != expected_crates {
+        return Err(CacheIntegrityError::new(
+            "extract",
+            "cached extract entry crate slot metadata does not match workspace closure",
+        ));
+    }
+    let allowed_slots: BTreeSet<&str> =
+        expected_crates.iter().map(|c| c.slot_id.as_str()).collect();
+    for rel in manifest.files.keys() {
+        validate_extract_payload_rel(rel, &allowed_slots)?;
+    }
+    let verified_payloads = verify_and_read_payload_files(entry_dir, "extract", &manifest.files)?;
+    Ok((manifest, verified_payloads))
+}
+
+fn verify_model_entry(
+    entry_dir: &Path,
+    key: &str,
+) -> Result<(ModelCacheManifest, PayloadEntries), CacheIntegrityError> {
+    let manifest: ModelCacheManifest = read_and_verify_manifest(
+        entry_dir,
+        "model",
+        key,
+        MODEL_CACHE_SCHEMA,
+        |m: &ModelCacheManifest| (&m.schema, &m.cache_key),
+    )?;
+    if manifest.exit_code != 0 || manifest.timed_out {
+        return Err(CacheIntegrityError::new(
+            "model",
+            "cached model entry recorded non-zero exit or timeout",
+        ));
+    }
+    if !manifest.files.contains_key("Model.olean") {
+        return Err(CacheIntegrityError::new(
+            "model",
+            "cached model entry missing required `Model.olean` artifact",
+        ));
+    }
+    for rel in manifest.files.keys() {
+        validate_rel_cache_path(rel, "model")?;
+        if !is_allowed_model_artifact_rel(rel) {
+            return Err(CacheIntegrityError::new(
+                "model",
+                format!("disallowed model cache artifact `{rel}` (only `Model.*` files permitted)"),
+            ));
+        }
+    }
+    let verified_payloads = verify_and_read_payload_files(entry_dir, "model", &manifest.files)?;
+    Ok((manifest, verified_payloads))
 }
 
 fn copy_model_outputs_and_hash(
@@ -616,8 +799,8 @@ fn copy_model_outputs_and_hash(
         let entry = entry.map_err(|e| {
             CacheIntegrityError::new("model", format!("read model out_dir entry: {e}"))
         })?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("Model.") {
+        let name = os_name_strict(entry.file_name().as_os_str(), "model")?;
+        if !is_allowed_model_artifact_rel(&name) {
             continue;
         }
         let src = entry.path();
@@ -635,7 +818,12 @@ fn copy_model_outputs_and_hash(
         })?;
         fs::write(payload_root.join(&name), &bytes)
             .map_err(|e| CacheIntegrityError::new("model", format!("stage {}: {e}", name)))?;
-        files.insert(name, sha256_bytes(&bytes));
+        if files.insert(name.clone(), sha256_bytes(&bytes)).is_some() {
+            return Err(CacheIntegrityError::new(
+                "model",
+                format!("duplicate model artifact key `{name}`"),
+            ));
+        }
     }
     Ok(files)
 }
@@ -897,7 +1085,7 @@ fn verify_entry_root_layout(
         let entry = entry.map_err(|e| {
             CacheIntegrityError::new(layer, format!("failed to inspect cache entry child: {e}"))
         })?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = os_name_strict(entry.file_name().as_os_str(), layer)?;
         let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
             CacheIntegrityError::new(layer, format!("stat {}: {e}", entry.path().display()))
         })?;
@@ -910,7 +1098,12 @@ fn verify_entry_root_layout(
                 ),
             ));
         }
-        names.insert(name);
+        if !names.insert(name.clone()) {
+            return Err(CacheIntegrityError::new(
+                layer,
+                format!("duplicate entry root name `{name}` in cache entry"),
+            ));
+        }
     }
     let expected: BTreeSet<String> = [ENTRY_MANIFEST_NAME, ENTRY_SIDECAR_NAME, ENTRY_PAYLOAD_DIR]
         .into_iter()
@@ -987,6 +1180,7 @@ fn collect_regular_rel_paths(
     for entry in entries {
         let entry = entry
             .map_err(|e| CacheIntegrityError::new(layer, format!("read payload entry: {e}")))?;
+        let _ = os_name_strict(entry.file_name().as_os_str(), layer)?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path).map_err(|e| {
             CacheIntegrityError::new(layer, format!("stat payload {}: {e}", path.display()))
@@ -1000,12 +1194,13 @@ fn collect_regular_rel_paths(
         if meta.file_type().is_dir() {
             collect_regular_rel_paths(root, &path, layer, out)?;
         } else if meta.file_type().is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|_| CacheIntegrityError::new(layer, "payload strip_prefix failed"))?
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.insert(rel);
+            let rel = rel_path_strict(root, &path, layer)?;
+            if !out.insert(rel.clone()) {
+                return Err(CacheIntegrityError::new(
+                    layer,
+                    format!("duplicate normalized payload path `{rel}`"),
+                ));
+            }
         } else {
             return Err(CacheIntegrityError::new(
                 layer,
@@ -1049,12 +1244,10 @@ fn copy_dir_and_hash(
         if meta.file_type().is_dir() {
             copy_dir_and_hash(src_root, &path, dst_root, slot_prefix, layer, files)?;
         } else if meta.file_type().is_file() {
-            let rel = path
-                .strip_prefix(src_root)
-                .map_err(|_| CacheIntegrityError::new(layer, "extract strip_prefix failed"))?
-                .to_string_lossy()
-                .replace('\\', "/");
-            validate_rel_cache_path(&rel, layer)?;
+            let rel = rel_path_strict(src_root, &path, layer)?;
+            if !is_allowed_extract_artifact_subpath(&rel) {
+                continue;
+            }
             let bytes = fs::read(&path).map_err(|e| {
                 CacheIntegrityError::new(layer, format!("read {}: {e}", path.display()))
             })?;
@@ -1070,7 +1263,16 @@ fn copy_dir_and_hash(
                     format!("write staging file {}: {e}", dst.display()),
                 )
             })?;
-            files.insert(format!("{slot_prefix}/{rel}"), sha256_bytes(&bytes));
+            let full_key = format!("{slot_prefix}/{rel}");
+            if files
+                .insert(full_key.clone(), sha256_bytes(&bytes))
+                .is_some()
+            {
+                return Err(CacheIntegrityError::new(
+                    layer,
+                    format!("duplicate extract payload key `{full_key}`"),
+                ));
+            }
         } else {
             return Err(CacheIntegrityError::new(
                 layer,
@@ -1115,25 +1317,35 @@ fn write_manifest_and_sidecar<T: Serialize>(
     Ok(())
 }
 
-fn publish_staging_atomically(
+fn publish_staging_atomically<F>(
     staging: tempfile::TempDir,
     final_dir: &Path,
     layer: &'static str,
-    key: &str,
-    expected_schema: &str,
-) -> Result<(), CacheIntegrityError> {
+    staged_files: usize,
+    verify_winner: F,
+) -> Result<CacheStoreOutcome, CacheIntegrityError>
+where
+    F: FnOnce(&Path) -> Result<usize, CacheIntegrityError>,
+{
     if check_existing_dir_no_symlink(final_dir, layer)? {
-        verify_published_winner(final_dir, layer, key, expected_schema)?;
-        return Ok(());
+        drop(staging);
+        let winner_files = verify_winner(final_dir)?;
+        return Ok(CacheStoreOutcome::VerifiedConcurrentWinner {
+            verified_files: winner_files,
+        });
     }
     let staging_path = staging.keep();
     match fs::rename(&staging_path, final_dir) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(CacheStoreOutcome::Published {
+            verified_files: staged_files,
+        }),
         Err(err) => {
             let _ = fs::remove_dir_all(&staging_path);
             if check_existing_dir_no_symlink(final_dir, layer)? {
-                verify_published_winner(final_dir, layer, key, expected_schema)?;
-                return Ok(());
+                let winner_files = verify_winner(final_dir)?;
+                return Ok(CacheStoreOutcome::VerifiedConcurrentWinner {
+                    verified_files: winner_files,
+                });
             }
             Err(CacheIntegrityError::new(
                 layer,
@@ -1146,32 +1358,55 @@ fn publish_staging_atomically(
     }
 }
 
-fn verify_published_winner(
-    final_dir: &Path,
-    layer: &'static str,
-    key: &str,
-    expected_schema: &str,
-) -> Result<(), CacheIntegrityError> {
-    if expected_schema == EXTRACT_CACHE_SCHEMA {
-        let m: ExtractCacheManifest = read_and_verify_manifest(
-            final_dir,
+fn os_name_strict(name: &OsStr, layer: &'static str) -> Result<String, CacheIntegrityError> {
+    let Some(s) = name.to_str() else {
+        return Err(CacheIntegrityError::new(
             layer,
-            key,
-            expected_schema,
-            |m: &ExtractCacheManifest| (&m.schema, &m.cache_key),
-        )?;
-        let _ = verify_and_read_payload_files(final_dir, layer, &m.files)?;
-    } else {
-        let m: ModelCacheManifest = read_and_verify_manifest(
-            final_dir,
+            "non-UTF-8 file name forbidden in cache",
+        ));
+    };
+    if s.is_empty()
+        || s == "."
+        || s == ".."
+        || s.contains('/')
+        || s.contains('\\')
+        || s.contains('\0')
+    {
+        return Err(CacheIntegrityError::new(
             layer,
-            key,
-            expected_schema,
-            |m: &ModelCacheManifest| (&m.schema, &m.cache_key),
-        )?;
-        let _ = verify_and_read_payload_files(final_dir, layer, &m.files)?;
+            format!("invalid cache path segment `{s}`"),
+        ));
     }
-    Ok(())
+    Ok(s.to_string())
+}
+
+fn rel_path_strict(
+    root: &Path,
+    path: &Path,
+    layer: &'static str,
+) -> Result<String, CacheIntegrityError> {
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| CacheIntegrityError::new(layer, "cache payload strip_prefix failed"))?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(CacheIntegrityError::new(
+                layer,
+                format!("unsafe path component in cache path {}", path.display()),
+            ));
+        };
+        parts.push(os_name_strict(seg, layer)?);
+    }
+    if parts.is_empty() {
+        return Err(CacheIntegrityError::new(
+            layer,
+            format!("empty relative cache path for {}", path.display()),
+        ));
+    }
+    let joined = parts.join("/");
+    validate_rel_cache_path(&joined, layer)?;
+    Ok(joined)
 }
 
 fn validate_rel_cache_path(rel: &str, layer: &'static str) -> Result<(), CacheIntegrityError> {
@@ -1179,12 +1414,21 @@ fn validate_rel_cache_path(rel: &str, layer: &'static str) -> Result<(), CacheIn
         || rel.contains('\0')
         || rel.contains('\\')
         || rel.starts_with('/')
+        || rel.ends_with('/')
         || rel.contains("//")
     {
         return Err(CacheIntegrityError::new(
             layer,
             format!("invalid relative cache payload path `{rel}`"),
         ));
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(CacheIntegrityError::new(
+                layer,
+                format!("unsafe path segment `{seg}` in cache payload path `{rel}`"),
+            ));
+        }
     }
     for comp in Path::new(rel).components() {
         match comp {

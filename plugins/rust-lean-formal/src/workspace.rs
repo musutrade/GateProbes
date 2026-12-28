@@ -1,5 +1,5 @@
 use crate::diagnostics::RootCauseCategory;
-use crate::process::run_with_timeout;
+use crate::process::{build_isolated_cargo_env, run_with_clean_env_timeout};
 use crate::runtime::sha256_bytes;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -351,7 +351,7 @@ pub fn prepare_isolated_workspace(
     let mut extra_files_by_dir = static_res.extra_files_by_dir;
     refine_extra_files_with_metadata_targets(&located, &all_pkgs, &mut extra_files_by_dir)?;
 
-    copy_closure_into_dest(&located, &all_pkgs, &ws_dest)?;
+    copy_closure_into_dest(&located, &all_pkgs, &extra_files_by_dir, &ws_dest)?;
     let rust_sources_sha256 =
         collect_closure_digests(&located, &all_pkgs, &extra_files_by_dir, &ws_dest)?;
     let pkg_copies = build_package_copies(&all_pkgs, &extract_dep_ids, &target_id, &ws_dest)?;
@@ -2988,14 +2988,12 @@ fn run_offline_metadata(
         args.push(opts.features.join(","));
     }
 
-    let mut env = base_env.clone();
-    env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
-    env.insert(
-        "CARGO_TARGET_DIR".to_string(),
-        target_dir.to_string_lossy().into_owned(),
-    );
+    let env = build_isolated_cargo_env(base_env, temp_root, target_dir, &[]).map_err(|e| {
+        let msg = format!("failed to prepare isolated metadata env: {e}");
+        WorkspacePrepError::resolution(None, msg.clone(), msg)
+    })?;
 
-    let out = run_with_timeout(
+    let out = run_with_clean_env_timeout(
         cargo_bin,
         &args,
         Some(&meta_base_root),
@@ -3037,7 +3035,7 @@ fn stage_lockless_workspace(
             WorkspacePrepError::escape(dir.display().to_string(), "crate escapes workspace root")
         })?;
         let dst = stage_root.join(rel);
-        copy_crate_dir_safe(dir, &dst, &located.ws_root)?;
+        copy_crate_dir_safe(dir, dir, &dst, &located.ws_root, None)?;
         let rel_s = rel.to_string_lossy().replace('\\', "/");
         if !rel_s.is_empty() {
             member_rels.push(rel_s);
@@ -4291,6 +4289,7 @@ fn kahn_topo_sort(
 fn copy_closure_into_dest(
     located: &LocatedWorkspace,
     pkgs: &[MetadataPackage],
+    extra_files_by_dir: &BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     ws_dest: &Path,
 ) -> Result<(), WorkspacePrepError> {
     fs::create_dir_all(ws_dest).map_err(|e| {
@@ -4303,7 +4302,14 @@ fn copy_closure_into_dest(
         } else {
             ws_dest.join(&pkg.rel_dir)
         };
-        copy_crate_dir_safe(&pkg.crate_dir, &dst, &located.ws_root)?;
+        let extra = extra_files_by_dir.get(&pkg.crate_dir);
+        copy_crate_dir_safe(
+            &pkg.crate_dir,
+            &pkg.crate_dir,
+            &dst,
+            &located.ws_root,
+            extra,
+        )?;
     }
     if located.is_workspace {
         let mut member_rels: Vec<String> = pkgs
@@ -4328,8 +4334,9 @@ fn copy_closure_into_dest(
         )?;
         for optional in ["Cargo.lock", "rust-toolchain.toml", "rust-toolchain"] {
             let src = located.ws_root.join(optional);
-            if src.is_file() {
-                fs::copy(&src, ws_dest.join(optional)).map_err(|e| {
+            if fs::symlink_metadata(&src).is_ok() {
+                let safe_src = validate_existing_file_inside(&src, &located.ws_root, optional)?;
+                fs::copy(&safe_src, ws_dest.join(optional)).map_err(|e| {
                     let msg = format!("failed to copy workspace file {optional}: {e}");
                     WorkspacePrepError::resolution(Some(optional.to_string()), msg.clone(), msg)
                 })?;
@@ -4632,51 +4639,20 @@ fn collect_closure_digests(
     extra_files_by_dir: &BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     ws_dest: &Path,
 ) -> Result<BTreeMap<String, String>, WorkspacePrepError> {
+    let _ = located;
     let mut map = BTreeMap::new();
-    if !located.is_workspace && pkgs.len() == 1 {
-        collect_rs_under(ws_dest, ws_dest, &mut map)?;
-        collect_extra_files_for_pkg(&pkgs[0], extra_files_by_dir, ws_dest, &mut map)?;
-        return Ok(map);
-    }
-    let orig_root_toml = located.ws_root.join("Cargo.toml");
-    let root_bytes = fs::read(&orig_root_toml).map_err(|e| {
-        let msg = format!(
-            "failed to read workspace manifest {} for closure digest: {e}",
-            orig_root_toml.display()
-        );
-        WorkspacePrepError::resolution(Some(orig_root_toml.display().to_string()), msg.clone(), msg)
-    })?;
-    map.insert("Cargo.toml".to_string(), sha256_bytes(&root_bytes));
+    collect_all_regular_files_under(ws_dest, ws_dest, &mut map)?;
     for pkg in pkgs {
-        let m_bytes = fs::read(&pkg.manifest_path).map_err(|e| {
-            let msg = format!(
-                "failed to read package manifest {} for closure digest: {e}",
-                pkg.manifest_path.display()
-            );
-            WorkspacePrepError::resolution(
-                Some(pkg.manifest_path.display().to_string()),
-                msg.clone(),
-                msg,
-            )
-        })?;
-        let rel_m = rel_slash(&located.ws_root, &pkg.manifest_path);
-        map.insert(rel_m, sha256_bytes(&m_bytes));
-        let iso_dir = if pkg.rel_dir.is_empty() {
-            ws_dest.to_path_buf()
-        } else {
-            ws_dest.join(&pkg.rel_dir)
-        };
-        collect_rs_under(ws_dest, &iso_dir, &mut map)?;
-        collect_extra_files_for_pkg(pkg, extra_files_by_dir, ws_dest, &mut map)?;
+        verify_extra_files_present_in_digest(pkg, extra_files_by_dir, ws_dest, &map)?;
     }
     Ok(map)
 }
 
-fn collect_extra_files_for_pkg(
+fn verify_extra_files_present_in_digest(
     pkg: &MetadataPackage,
     extra_files_by_dir: &BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     ws_dest: &Path,
-    out: &mut BTreeMap<String, String>,
+    digests: &BTreeMap<String, String>,
 ) -> Result<(), WorkspacePrepError> {
     let Some(extra_files) = extra_files_by_dir.get(&pkg.crate_dir) else {
         return Ok(());
@@ -4692,22 +4668,21 @@ fn collect_extra_files_for_pkg(
         };
         let iso_file = iso_dir.join(rel_in_crate);
         let rel_key = rel_slash(ws_dest, &iso_file);
-        if out.contains_key(&rel_key) {
-            continue;
-        }
-        let bytes = fs::read(&iso_file).map_err(|e| {
+        if !digests.contains_key(&rel_key) {
             let msg = format!(
-                "failed to read build/module file {} for closure digest: {e}",
-                iso_file.display()
+                "build/module file `{rel_key}` missing from isolated workspace closure digest"
             );
-            WorkspacePrepError::resolution(Some(iso_file.display().to_string()), msg.clone(), msg)
-        })?;
-        out.insert(rel_key, sha256_bytes(&bytes));
+            return Err(WorkspacePrepError::resolution(
+                Some(iso_file.display().to_string()),
+                msg.clone(),
+                msg,
+            ));
+        }
     }
     Ok(())
 }
 
-fn collect_rs_under(
+fn collect_all_regular_files_under(
     root: &Path,
     cur: &Path,
     out: &mut BTreeMap<String, String>,
@@ -4728,36 +4703,107 @@ fn collect_rs_under(
             WorkspacePrepError::resolution(Some(cur.display().to_string()), msg.clone(), msg)
         })?;
         let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let ft = entry.file_type().map_err(|e| {
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
             let msg = format!(
                 "failed to inspect {} for closure digest: {e}",
                 path.display()
             );
             WorkspacePrepError::resolution(Some(path.display().to_string()), msg.clone(), msg)
         })?;
-        if ft.is_dir() {
-            if should_skip_dir(&name_str, &path) {
-                continue;
-            }
-            collect_rs_under(root, &path, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        if meta.file_type().is_symlink() {
+            let msg = format!(
+                "unexpected symlink `{}` inside isolated extraction workspace",
+                path.display()
+            );
+            return Err(WorkspacePrepError::escape(path.display().to_string(), msg));
+        }
+        if meta.file_type().is_dir() {
+            collect_all_regular_files_under(root, &path, out)?;
+        } else if meta.file_type().is_file() {
             let bytes = fs::read(&path).map_err(|e| {
                 let msg = format!(
-                    "failed to read Rust source {} for closure digest: {e}",
+                    "failed to read isolated workspace input {} for closure digest: {e}",
                     path.display()
                 );
                 WorkspacePrepError::resolution(Some(path.display().to_string()), msg.clone(), msg)
             })?;
-            let rel = rel_slash(root, &path);
-            out.insert(rel, sha256_bytes(&bytes));
+            let rel = strict_rel_slash(root, &path)?;
+            if out.insert(rel.clone(), sha256_bytes(&bytes)).is_some() {
+                let msg = format!("duplicate normalized file key `{rel}` in isolated workspace");
+                return Err(WorkspacePrepError::resolution(
+                    Some(path.display().to_string()),
+                    msg.clone(),
+                    msg,
+                ));
+            }
+        } else {
+            let msg = format!(
+                "unsupported non-regular file `{}` inside isolated extraction workspace",
+                path.display()
+            );
+            return Err(WorkspacePrepError::resolution(
+                Some(path.display().to_string()),
+                msg.clone(),
+                msg,
+            ));
         }
     }
     Ok(())
 }
 
-fn copy_crate_dir_safe(src: &Path, dst: &Path, ws_root: &Path) -> Result<(), WorkspacePrepError> {
+fn strict_rel_slash(root: &Path, path: &Path) -> Result<String, WorkspacePrepError> {
+    let rel = path.strip_prefix(root).map_err(|_| {
+        let msg = format!("file {} escaped isolated workspace root", path.display());
+        WorkspacePrepError::escape(path.display().to_string(), msg)
+    })?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            let msg = format!("unsafe path component in {}", path.display());
+            return Err(WorkspacePrepError::escape(path.display().to_string(), msg));
+        };
+        let Some(s) = seg.to_str() else {
+            let msg = format!(
+                "non-UTF-8 path segment forbidden in isolated workspace: {}",
+                path.display()
+            );
+            return Err(WorkspacePrepError::resolution(
+                Some(path.display().to_string()),
+                msg.clone(),
+                msg,
+            ));
+        };
+        if s.is_empty() || s.contains('/') || s.contains('\\') || s.contains('\0') {
+            let msg = format!("invalid path segment `{s}` in isolated workspace");
+            return Err(WorkspacePrepError::resolution(
+                Some(path.display().to_string()),
+                msg.clone(),
+                msg,
+            ));
+        }
+        parts.push(s);
+    }
+    if parts.is_empty() {
+        let msg = format!(
+            "empty relative path in isolated workspace: {}",
+            path.display()
+        );
+        return Err(WorkspacePrepError::resolution(
+            Some(path.display().to_string()),
+            msg.clone(),
+            msg,
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
+fn copy_crate_dir_safe(
+    crate_root: &Path,
+    src: &Path,
+    dst: &Path,
+    ws_root: &Path,
+    extra_files: Option<&BTreeSet<PathBuf>>,
+) -> Result<(), WorkspacePrepError> {
     fs::create_dir_all(dst).map_err(|e| {
         let msg = format!("failed to create directory {}: {e}", dst.display());
         WorkspacePrepError::resolution(Some(dst.display().to_string()), msg.clone(), msg)
@@ -4775,36 +4821,22 @@ fn copy_crate_dir_safe(src: &Path, dst: &Path, ws_root: &Path) -> Result<(), Wor
         let name_str = name.to_string_lossy();
         let src_path = entry.path();
         let dst_path = dst.join(&name);
+        let rel_in_crate = src_path.strip_prefix(crate_root).unwrap_or(&src_path);
         let ft = entry.file_type().map_err(|e| {
             let msg = format!("failed to stat {}: {e}", src_path.display());
             WorkspacePrepError::resolution(Some(src_path.display().to_string()), msg.clone(), msg)
         })?;
         if ft.is_symlink() {
-            let target =
-                validate_symlink_stays_inside(&src_path, ws_root, &src_path.display().to_string())?;
-            if target.is_dir() {
-                return Err(WorkspacePrepError::escape(
-                    src_path.display().to_string(),
-                    format!(
-                        "directory symlink `{}` inside workspace crate is disallowed",
-                        src_path.display()
-                    ),
-                ));
-            }
-            fs::copy(&target, &dst_path).map_err(|e| {
-                let msg = format!("failed to copy symlink target {}: {e}", src_path.display());
-                WorkspacePrepError::resolution(
-                    Some(src_path.display().to_string()),
-                    msg.clone(),
-                    msg,
-                )
-            })?;
+            copy_crate_symlink_safe(&src_path, &dst_path, rel_in_crate, ws_root, extra_files)?;
         } else if ft.is_dir() {
             if should_skip_dir(&name_str, &src_path) {
                 continue;
             }
-            copy_crate_dir_safe(&src_path, &dst_path, ws_root)?;
+            copy_crate_dir_safe(crate_root, &src_path, &dst_path, ws_root, extra_files)?;
         } else if ft.is_file() {
+            if should_skip_copied_file(rel_in_crate, &src_path, extra_files) {
+                continue;
+            }
             fs::copy(&src_path, &dst_path).map_err(|e| {
                 let msg = format!("failed to copy {}: {e}", src_path.display());
                 WorkspacePrepError::resolution(
@@ -4816,6 +4848,63 @@ fn copy_crate_dir_safe(src: &Path, dst: &Path, ws_root: &Path) -> Result<(), Wor
         }
     }
     Ok(())
+}
+
+fn copy_crate_symlink_safe(
+    src_path: &Path,
+    dst_path: &Path,
+    rel_in_crate: &Path,
+    ws_root: &Path,
+    extra_files: Option<&BTreeSet<PathBuf>>,
+) -> Result<(), WorkspacePrepError> {
+    let target = validate_symlink_stays_inside(src_path, ws_root, &src_path.display().to_string())?;
+    if target.is_dir() {
+        return Err(WorkspacePrepError::escape(
+            src_path.display().to_string(),
+            format!(
+                "directory symlink `{}` inside workspace crate is disallowed",
+                src_path.display()
+            ),
+        ));
+    }
+    if should_skip_copied_file(rel_in_crate, src_path, extra_files) {
+        return Ok(());
+    }
+    fs::copy(&target, dst_path).map_err(|e| {
+        let msg = format!("failed to copy symlink target {}: {e}", src_path.display());
+        WorkspacePrepError::resolution(Some(src_path.display().to_string()), msg.clone(), msg)
+    })?;
+    Ok(())
+}
+
+/// Skip pure GateProbes proof/contract metadata files under `proofs/` (`*.lean`,
+/// `formal-contract.toml`, `tool-lock.json`) from being copied into the isolated Rust
+/// extraction workspace unless explicitly referenced by a Rust `#[path]` module.
+/// This keeps the set of copied build inputs strictly equal to `rust_sources_closure_sha256`
+/// while preserving Layer 1 extract cache reuse on Lean-only helper/spec edits and strict/critical
+/// `rust_sources_closure_sha256` parity.
+fn should_skip_copied_file(
+    rel_in_crate: &Path,
+    orig_path: &Path,
+    extra_files: Option<&BTreeSet<PathBuf>>,
+) -> bool {
+    if extra_files.is_some_and(|set| set.contains(orig_path)) {
+        return false;
+    }
+    let under_proofs = matches!(
+        rel_in_crate.components().next(),
+        Some(Component::Normal(seg)) if seg == "proofs"
+    );
+    if !under_proofs {
+        return false;
+    }
+    if rel_in_crate.extension().and_then(|e| e.to_str()) == Some("lean") {
+        return true;
+    }
+    matches!(
+        rel_in_crate.file_name().and_then(|n| n.to_str()),
+        Some("formal-contract.toml" | "tool-lock.json")
+    )
 }
 
 fn should_skip_dir(name: &str, full_path: &Path) -> bool {

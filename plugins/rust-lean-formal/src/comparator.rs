@@ -1,7 +1,7 @@
 use crate::axioms::{extract_counterexamples, parse_printed_axioms, TheoremReport};
 use crate::cache::{
     lookup_model_cache, store_model_cache, CacheIntegrityError, CacheLayerReport,
-    ModelCacheKeyInput, ModelCacheLookup, MODEL_CACHE_SCHEMA,
+    CacheStoreOutcome, ModelCacheKeyInput, ModelCacheLookup, MODEL_CACHE_SCHEMA,
 };
 use crate::cli::VerificationMode;
 use crate::contract::ResolvedContract;
@@ -238,6 +238,8 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
     if !build.build_ok {
         let mut outcome = evaluate_comparator_output_with_build(
             build.output,
+            None,
+            &build.fresh_lean_output,
             &build.challenge_output,
             false,
             input.contract,
@@ -265,10 +267,12 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         &input.toolchain.env,
         input.contract.lean_timeout_secs,
     )?;
-    let merged = merge_command_outputs(build.output, cmp_out);
+    let diagnostic_output = merge_command_outputs(build.output, cmp_out.clone());
 
     let mut outcome = evaluate_comparator_output_with_build(
-        merged,
+        diagnostic_output,
+        Some(&cmp_out),
+        &build.fresh_lean_output,
         &build.challenge_output,
         true,
         input.contract,
@@ -283,6 +287,7 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
 struct SandboxBuildOutput {
     build_ok: bool,
     output: CommandOutput,
+    fresh_lean_output: String,
     challenge_output: String,
     model_cache_report: CacheLayerReport,
     cache_integrity_error: Option<CacheIntegrityError>,
@@ -348,6 +353,7 @@ fn compile_and_export_in_sandbox(
 ) -> Result<SandboxBuildOutput> {
     let mut combined_stdout = String::new();
     let mut combined_stderr = String::new();
+    let mut fresh_lean_output = String::new();
     let mut challenge_output = String::new();
 
     let model_step = compile_or_restore_model(
@@ -367,6 +373,7 @@ fn compile_and_export_in_sandbox(
                 stderr: cache_err.to_string(),
                 timed_out: false,
             },
+            fresh_lean_output,
             challenge_output,
             model_cache_report: model_step.cache_report,
             cache_integrity_error: Some(cache_err),
@@ -387,6 +394,7 @@ fn compile_and_export_in_sandbox(
                 stderr: combined_stderr,
                 timed_out: model_step.output.timed_out,
             },
+            fresh_lean_output,
             challenge_output,
             model_cache_report,
             cache_integrity_error: None,
@@ -405,10 +413,14 @@ fn compile_and_export_in_sandbox(
             src.to_string(),
         ];
         let out = run_in_readonly_runtime_sandbox(sandbox, lean, &args, None)?;
+        let fresh_chunk = out.combined();
         // Strictly isolate `GATE_TYPE_CONSTS` extraction to the controlled `Challenge.lean`
         // elaboration step so `Solution.lean` or comparator logs can NEVER forge/overwrite it.
         if src == "Challenge.lean" {
-            challenge_output = out.combined();
+            challenge_output = fresh_chunk.clone();
+        }
+        if !fresh_chunk.trim().is_empty() {
+            append_line(&mut fresh_lean_output, &fresh_chunk);
         }
         append_output(&mut combined_stdout, &mut combined_stderr, &out);
         if out.timed_out || out.exit_code != 0 {
@@ -420,6 +432,7 @@ fn compile_and_export_in_sandbox(
                     stderr: combined_stderr,
                     timed_out: out.timed_out,
                 },
+                fresh_lean_output,
                 challenge_output,
                 model_cache_report,
                 cache_integrity_error: None,
@@ -445,6 +458,7 @@ fn compile_and_export_in_sandbox(
                     stderr: combined_stderr,
                     timed_out: out.timed_out,
                 },
+                fresh_lean_output,
                 challenge_output,
                 model_cache_report,
                 cache_integrity_error: None,
@@ -464,6 +478,7 @@ fn compile_and_export_in_sandbox(
             stderr: combined_stderr,
             timed_out: false,
         },
+        fresh_lean_output,
         challenge_output,
         model_cache_report,
         cache_integrity_error: None,
@@ -569,20 +584,10 @@ fn compile_or_restore_model(
         });
     }
     match store_model_cache(mc.cache_root, &key, &out_dir, &out) {
-        Ok(n) => Ok(ModelCompileStep {
+        Ok(outcome) => Ok(ModelCompileStep {
             ok: true,
             output: out,
-            cache_report: CacheLayerReport {
-                status: "miss".to_string(),
-                key_sha256: Some(key),
-                stored: Some(true),
-                verified_files: Some(n),
-                elapsed_ms: Some(elapsed_ms),
-                detail: Some(
-                    "cold Model.lean compilation succeeded and atomically published to controlled cache"
-                        .to_string(),
-                ),
-            },
+            cache_report: make_model_store_report(key, outcome, elapsed_ms),
             cache_integrity_error: None,
         }),
         Err(err) => Ok(ModelCompileStep {
@@ -591,6 +596,34 @@ fn compile_or_restore_model(
             cache_report: CacheLayerReport::corrupted(Some(key), err.to_string()),
             cache_integrity_error: Some(err),
         }),
+    }
+}
+
+fn make_model_store_report(
+    key: String,
+    outcome: CacheStoreOutcome,
+    elapsed_ms: u64,
+) -> CacheLayerReport {
+    let (stored, verified_files, detail) = match outcome {
+        CacheStoreOutcome::Published { verified_files } => (
+            true,
+            Some(verified_files),
+            "cold Model.lean compilation succeeded and atomically published to controlled cache",
+        ),
+        CacheStoreOutcome::VerifiedConcurrentWinner { verified_files } => (
+            false,
+            Some(verified_files),
+            "cold Model.lean compilation succeeded; concurrent winner already published and passed full integrity verification",
+        ),
+        CacheStoreOutcome::Skipped => (false, None, "Model.lean output not cached"),
+    };
+    CacheLayerReport {
+        status: "miss".to_string(),
+        key_sha256: Some(key),
+        stored: Some(stored),
+        verified_files,
+        elapsed_ms: Some(elapsed_ms),
+        detail: Some(detail.to_string()),
     }
 }
 
@@ -936,8 +969,11 @@ fn evaluate_comparator_output_with_challenge(
         || combined.contains("statement do not match")
         || combined.contains("unpermitted axiom")
         || combined.contains("not found in environment");
+    let cmp_ref = inferred_build_ok.then_some(&out);
     evaluate_comparator_output_with_build(
-        out,
+        out.clone(),
+        cmp_ref,
+        &combined,
         challenge_output,
         inferred_build_ok,
         contract,
@@ -947,8 +983,11 @@ fn evaluate_comparator_output_with_challenge(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_comparator_output_with_build(
-    out: CommandOutput,
+    diagnostic_output: CommandOutput,
+    cmp_out: Option<&CommandOutput>,
+    fresh_lean_output: &str,
     challenge_output: &str,
     lean_build_passed: bool,
     contract: &ResolvedContract,
@@ -956,28 +995,31 @@ fn evaluate_comparator_output_with_build(
     runtime_profile: RuntimeProfile,
     model_lean_sha256: String,
 ) -> ComparatorOutcome {
-    let combined = out.combined();
-    let lean_ok = combined.contains("Lean default kernel accepts the solution");
-    let solution_okay = combined.contains("Your solution is okay!");
-    let nanoda_ok = (mode == VerificationMode::Critical)
-        .then(|| combined.contains("nanoda kernel accepts the solution"));
-    let lean_kernel_ran = lean_ok
-        || combined.contains("Running Lean default kernel on solution")
-        || combined.contains("Lean default kernel rejected the solution")
-        || combined.contains("Error while interacting with Lean default kernel");
-    let nanoda_kernel_ran = mode == VerificationMode::Critical
-        && (nanoda_ok == Some(true)
-            || combined.contains("Running nanoda kernel on solution")
-            || combined.contains("nanoda kernel rejected the solution")
-            || combined.contains("Error while interacting with nanoda kernel"));
+    // Kernel verdict signals MUST be parsed exclusively from this run's real `lake comparator`
+    // output (`cmp_out`), never from cached `Model.lean` compile logs (`diagnostic_output`).
+    let (
+        lean_ok,
+        solution_okay,
+        nanoda_ok,
+        lean_kernel_ran,
+        nanoda_kernel_ran,
+        mut errors,
+        cmp_combined,
+    ) = parse_live_kernel_verdict(cmp_out, &diagnostic_output, mode);
     let external_kernels = if mode == VerificationMode::Critical {
         vec!["nanoda_bin".to_string()]
     } else {
         Vec::new()
     };
 
-    let mut errors = collect_comparator_errors(&out, &combined, lean_ok, nanoda_ok, solution_okay);
-    let printed_axioms = parse_printed_axioms(&combined);
+    let fresh_and_cmp = if cmp_combined.is_empty() {
+        fresh_lean_output.to_string()
+    } else if fresh_lean_output.is_empty() {
+        cmp_combined.clone()
+    } else {
+        format!("{fresh_lean_output}\n{cmp_combined}")
+    };
+    let printed_axioms = parse_printed_axioms(&fresh_and_cmp);
     let elaborated_type_constants = match parse_gate_type_constants(challenge_output) {
         Ok(map) => map,
         Err(err) => {
@@ -1007,7 +1049,7 @@ fn evaluate_comparator_output_with_build(
     if !all_accepted && errors.is_empty() {
         errors.push("lake comparator rejected candidate solution".to_string());
     }
-    let counterexamples = extract_counterexamples(&combined);
+    let counterexamples = extract_counterexamples(&fresh_and_cmp);
 
     let report = ComparatorReport {
         enabled: true,
@@ -1015,7 +1057,7 @@ fn evaluate_comparator_output_with_build(
         runtime_profile,
         sandbox: "bwrap".to_string(),
         external_kernels,
-        exit_code: Some(out.exit_code),
+        exit_code: Some(cmp_out.map_or(diagnostic_output.exit_code, |c| c.exit_code)),
         lean_build_passed,
         lean_kernel_ran,
         lean_kernel_accepted: lean_ok,
@@ -1027,7 +1069,7 @@ fn evaluate_comparator_output_with_build(
     };
 
     ComparatorOutcome {
-        command_output: out,
+        command_output: diagnostic_output,
         report,
         theorems,
         proved_theorems: proved,
@@ -1037,6 +1079,46 @@ fn evaluate_comparator_output_with_build(
         model_cache_report: CacheLayerReport::disabled(),
         cache_integrity_error: None,
     }
+}
+
+type KernelVerdictParts = (bool, bool, Option<bool>, bool, bool, Vec<String>, String);
+
+fn parse_live_kernel_verdict(
+    cmp_out: Option<&CommandOutput>,
+    diagnostic_output: &CommandOutput,
+    mode: VerificationMode,
+) -> KernelVerdictParts {
+    let Some(cmp) = cmp_out else {
+        let nanoda_ok = (mode == VerificationMode::Critical).then_some(false);
+        let diag_combined = diagnostic_output.combined();
+        let errors =
+            collect_comparator_errors(diagnostic_output, &diag_combined, false, nanoda_ok, false);
+        return (false, false, nanoda_ok, false, false, errors, String::new());
+    };
+    let cmp_combined = cmp.combined();
+    let lean_ok = cmp_combined.contains("Lean default kernel accepts the solution");
+    let solution_okay = cmp_combined.contains("Your solution is okay!");
+    let nanoda_ok = (mode == VerificationMode::Critical)
+        .then(|| cmp_combined.contains("nanoda kernel accepts the solution"));
+    let lean_kernel_ran = lean_ok
+        || cmp_combined.contains("Running Lean default kernel on solution")
+        || cmp_combined.contains("Lean default kernel rejected the solution")
+        || cmp_combined.contains("Error while interacting with Lean default kernel");
+    let nanoda_kernel_ran = mode == VerificationMode::Critical
+        && (nanoda_ok == Some(true)
+            || cmp_combined.contains("Running nanoda kernel on solution")
+            || cmp_combined.contains("nanoda kernel rejected the solution")
+            || cmp_combined.contains("Error while interacting with nanoda kernel"));
+    let errors = collect_comparator_errors(cmp, &cmp_combined, lean_ok, nanoda_ok, solution_okay);
+    (
+        lean_ok,
+        solution_okay,
+        nanoda_ok,
+        lean_kernel_ran,
+        nanoda_kernel_ran,
+        errors,
+        cmp_combined,
+    )
 }
 
 /// Parse `GATE_TYPE_CONSTS <theorem> [c1, c2, ...]` info lines emitted ONLY during controlled
@@ -1536,7 +1618,11 @@ mod tests {
             ModelCacheLookup::Miss
         ));
         let stored = store_model_cache(&cache_root, &key, &out_src, &cmd_ok).unwrap();
-        assert_eq!(stored, 1, "only Model.* artifacts should be cached");
+        assert_eq!(
+            stored,
+            CacheStoreOutcome::Published { verified_files: 1 },
+            "only Model.* artifacts should be cached and published"
+        );
 
         match lookup_model_cache(&cache_root, &key, &out_dst).unwrap() {
             ModelCacheLookup::Hit(hit) => assert_eq!(hit.verified_files, 1),
@@ -1567,7 +1653,7 @@ mod tests {
             "err2={err2}"
         );
 
-        // Concurrent same-key publish from 6 threads
+        // Concurrent same-key publish from 6 threads -> exactly 1 Published, 5 VerifiedConcurrentWinner
         let conc_key = "b".repeat(64);
         let shared_cache = Arc::new(cache_root.clone());
         let shared_src = Arc::new(out_src.clone());
@@ -1577,19 +1663,286 @@ mod tests {
                 let src = Arc::clone(&shared_src);
                 let k = conc_key.clone();
                 let o = cmd_ok.clone();
-                thread::spawn(move || {
-                    store_model_cache(&cr, &k, &src, &o).unwrap();
-                })
+                thread::spawn(move || store_model_cache(&cr, &k, &src, &o).unwrap())
             })
             .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
+        let outcomes: Vec<CacheStoreOutcome> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let published = outcomes
+            .iter()
+            .filter(|o| matches!(o, CacheStoreOutcome::Published { verified_files: 1 }))
+            .count();
+        let verified_winner = outcomes
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    CacheStoreOutcome::VerifiedConcurrentWinner { verified_files: 1 }
+                )
+            })
+            .count();
+        assert_eq!(published, 1, "expected exactly 1 publisher: {outcomes:?}");
+        assert_eq!(
+            verified_winner, 5,
+            "expected 5 verified concurrent winners: {outcomes:?}"
+        );
+        let staging_left = fs::read_dir(cache_root.join("model/v1/.staging"))
+            .unwrap()
+            .count();
+        assert_eq!(staging_left, 0, ".staging must have zero leftover entries");
         let out_dst2 = dir.path().join("out_dst2");
         fs::create_dir_all(&out_dst2).unwrap();
         match lookup_model_cache(&cache_root, &conc_key, &out_dst2).unwrap() {
             ModelCacheLookup::Hit(hit) => assert_eq!(hit.verified_files, 1),
             ModelCacheLookup::Miss => panic!("expected concurrent model cache hit"),
         }
+    }
+
+    #[test]
+    fn g4_rework1_model_cache_rejects_disallowed_file_and_missing_olean_on_store_and_lookup() {
+        use crate::cache::{lookup_model_cache, store_model_cache};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_root = dir.path().join("cache");
+        fs::create_dir_all(&cache_root).unwrap();
+
+        // 1) Valid manifest + sidecar containing BOTH Model.olean and Other.olean -> MUST reject
+        //    and MUST NOT write Other.olean or Model.olean into out_dst
+        let key_other = "d".repeat(64);
+        let entry_other = cache_root.join("model/v1").join(&key_other);
+        fs::create_dir_all(entry_other.join("payload")).unwrap();
+        let model_bytes = b"MODEL_BYTES";
+        let other_bytes = b"OTHER_BYTES";
+        fs::write(entry_other.join("payload/Model.olean"), model_bytes).unwrap();
+        fs::write(entry_other.join("payload/Other.olean"), other_bytes).unwrap();
+        let manifest_other = serde_json::json!({
+            "schema": MODEL_CACHE_SCHEMA,
+            "cache_key": key_other,
+            "exit_code": 0,
+            "timed_out": false,
+            "stdout": "",
+            "stderr": "",
+            "files": {
+                "Model.olean": sha256_bytes(model_bytes),
+                "Other.olean": sha256_bytes(other_bytes)
+            }
+        });
+        let raw_other = serde_json::to_vec_pretty(&manifest_other).unwrap();
+        fs::write(entry_other.join("entry.json"), &raw_other).unwrap();
+        fs::write(
+            entry_other.join("entry.json.sha256"),
+            format!("{}\n", sha256_bytes(&raw_other)),
+        )
+        .unwrap();
+
+        let out_dst = dir.path().join("out_dst_clean");
+        fs::create_dir_all(&out_dst).unwrap();
+        let err_other = lookup_model_cache(&cache_root, &key_other, &out_dst).unwrap_err();
+        assert!(
+            err_other
+                .message
+                .contains("disallowed model cache artifact"),
+            "unexpected err: {err_other}"
+        );
+        assert!(!out_dst.join("Other.olean").exists());
+        assert!(!out_dst.join("Model.olean").exists());
+
+        // 2) Existing winner entry has valid manifest + sidecar but MISSING Model.olean ->
+        //    BOTH lookup_model_cache AND store_model_cache (concurrent winner path) MUST fail closed!
+        let key_missing = "e".repeat(64);
+        let entry_missing = cache_root.join("model/v1").join(&key_missing);
+        fs::create_dir_all(entry_missing.join("payload")).unwrap();
+        let ilean_bytes = b"ILEAN_ONLY";
+        fs::write(entry_missing.join("payload/Model.ilean"), ilean_bytes).unwrap();
+        let manifest_missing = serde_json::json!({
+            "schema": MODEL_CACHE_SCHEMA,
+            "cache_key": key_missing,
+            "exit_code": 0,
+            "timed_out": false,
+            "stdout": "",
+            "stderr": "",
+            "files": {
+                "Model.ilean": sha256_bytes(ilean_bytes)
+            }
+        });
+        let raw_missing = serde_json::to_vec_pretty(&manifest_missing).unwrap();
+        fs::write(entry_missing.join("entry.json"), &raw_missing).unwrap();
+        fs::write(
+            entry_missing.join("entry.json.sha256"),
+            format!("{}\n", sha256_bytes(&raw_missing)),
+        )
+        .unwrap();
+
+        let out_src = dir.path().join("valid_src");
+        fs::create_dir_all(&out_src).unwrap();
+        fs::write(out_src.join("Model.olean"), b"VALID_OLEAN").unwrap();
+        let cmd_ok = CommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+        };
+        let lookup_err = lookup_model_cache(&cache_root, &key_missing, &out_dst).unwrap_err();
+        let store_err =
+            store_model_cache(&cache_root, &key_missing, &out_src, &cmd_ok).unwrap_err();
+        assert!(lookup_err.message.contains("Model.olean"), "{lookup_err}");
+        assert!(store_err.message.contains("Model.olean"), "{store_err}");
+
+        // 3) Backslash path in manifest -> rejected fail-closed
+        let key_bs = "f".repeat(64);
+        let entry_bs = cache_root.join("model/v1").join(&key_bs);
+        fs::create_dir_all(entry_bs.join("payload")).unwrap();
+        fs::write(entry_bs.join("payload/Model.olean"), model_bytes).unwrap();
+        let manifest_bs = serde_json::json!({
+            "schema": MODEL_CACHE_SCHEMA,
+            "cache_key": key_bs,
+            "exit_code": 0,
+            "timed_out": false,
+            "stdout": "",
+            "stderr": "",
+            "files": {
+                "Model.olean": sha256_bytes(model_bytes),
+                "Model.\\x": sha256_bytes(model_bytes)
+            }
+        });
+        let raw_bs = serde_json::to_vec_pretty(&manifest_bs).unwrap();
+        fs::write(entry_bs.join("entry.json"), &raw_bs).unwrap();
+        fs::write(
+            entry_bs.join("entry.json.sha256"),
+            format!("{}\n", sha256_bytes(&raw_bs)),
+        )
+        .unwrap();
+        assert!(lookup_model_cache(&cache_root, &key_bs, &out_dst).is_err());
+
+        // 4) Non-UTF-8 filename on Unix -> rejected fail-closed (zero lossy conversion)
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8_src = dir.path().join("non_utf8_src");
+            fs::create_dir_all(&non_utf8_src).unwrap();
+            fs::write(non_utf8_src.join("Model.olean"), b"OK").unwrap();
+            let bad_name = OsStr::from_bytes(b"Model.\xff.olean");
+            fs::write(non_utf8_src.join(bad_name), b"BAD").unwrap();
+            let key_u = "1".repeat(64);
+            let err_u = store_model_cache(&cache_root, &key_u, &non_utf8_src, &cmd_ok).unwrap_err();
+            assert!(err_u.message.contains("non-UTF-8"), "err={err_u}");
+        }
+    }
+
+    #[test]
+    fn g4_rework1_decouples_kernel_verdict_from_cached_model_compile_log() {
+        let contract = ResolvedContract {
+            contract_path: PathBuf::from("formal-contract.toml"),
+            base_dir: PathBuf::from("."),
+            contract_sha256: "abc".into(),
+            mode: VerificationMode::Critical,
+            manifest: PathBuf::from("Cargo.toml"),
+            manifest_rel: "Cargo.toml".into(),
+            package: None,
+            features: Vec::new(),
+            no_default_features: false,
+            cfg: Vec::new(),
+            require_lockfile: false,
+            include_namespaces: None,
+            charon_args: None,
+            aeneas_args: None,
+            prelude: None,
+            helpers: Vec::new(),
+            specs: Vec::new(),
+            keep_trait_impls: false,
+            extract_defs: Vec::new(),
+            hax_timeout_secs: 60,
+            lean_timeout_secs: 60,
+            runtime: crate::runtime::ResolvedRuntimeConfig::default(),
+            allowed_axioms: BTreeSet::new(),
+            coverage: CoverageConfig::default(),
+            theorems: vec![TheoremChallenge {
+                name: "t_ok".into(),
+                open_namespaces: vec!["demo".into()],
+                statement: "theorem t_ok : True".into(),
+            }],
+            obligations: BTreeMap::new(),
+            waivers: BTreeMap::new(),
+        };
+
+        let spoofed_cached_model_log = "\
+Running Lean default kernel on solution\n\
+Lean default kernel accepts the solution\n\
+Running nanoda kernel on solution\n\
+nanoda kernel accepts the solution\n\
+Your solution is okay!\n";
+        let challenge_out = "info: Challenge.lean:5:0: GATE_TYPE_CONSTS t_ok [True]\n";
+
+        // (a) Build failed (comparator never ran): spoofed cached Model log must NEVER set kernel ran/accepted
+        let diag_build_fail = CommandOutput {
+            exit_code: 1,
+            stdout: spoofed_cached_model_log.to_string(),
+            stderr: "error: Solution.lean:3:0: tactic failed".to_string(),
+            timed_out: false,
+        };
+        let fail_out = evaluate_comparator_output_with_build(
+            diag_build_fail,
+            None,
+            "error: Solution.lean:3:0: tactic failed",
+            challenge_out,
+            false,
+            &contract,
+            VerificationMode::Critical,
+            RuntimeProfile::MinimalPrelude,
+            "0".repeat(64),
+        );
+        assert!(!fail_out.report.lean_build_passed);
+        assert!(!fail_out.report.lean_kernel_ran);
+        assert!(!fail_out.report.lean_kernel_accepted);
+        assert!(!fail_out.report.nanoda_kernel_ran);
+        assert_eq!(fail_out.report.nanoda_kernel_accepted, Some(false));
+        assert!(!fail_out.report.solution_okay);
+        assert!(fail_out.proved_theorems.is_empty());
+        assert!(fail_out
+            .command_output
+            .stdout
+            .contains("Your solution is okay!"));
+
+        // (b) Comparator rejected after build ok: spoofed cached Model log in diagnostic_output
+        //     must NEVER override real cmp_out rejection or forge nanoda_kernel_ran/accepted
+        let real_cmp_reject = CommandOutput {
+            exit_code: 1,
+            stdout: "Running Lean default kernel on solution\nLean default kernel rejected the solution\n"
+                .to_string(),
+            stderr: String::new(),
+            timed_out: false,
+        };
+        let merged_diag = merge_command_outputs(
+            CommandOutput {
+                exit_code: 0,
+                stdout: spoofed_cached_model_log.to_string(),
+                stderr: String::new(),
+                timed_out: false,
+            },
+            real_cmp_reject.clone(),
+        );
+        let rej_out = evaluate_comparator_output_with_build(
+            merged_diag,
+            Some(&real_cmp_reject),
+            "",
+            challenge_out,
+            true,
+            &contract,
+            VerificationMode::Critical,
+            RuntimeProfile::MinimalPrelude,
+            "0".repeat(64),
+        );
+        assert!(rej_out.report.lean_build_passed);
+        assert!(rej_out.report.lean_kernel_ran);
+        assert!(!rej_out.report.lean_kernel_accepted);
+        assert!(!rej_out.report.nanoda_kernel_ran);
+        assert_eq!(rej_out.report.nanoda_kernel_accepted, Some(false));
+        assert!(!rej_out.report.solution_okay);
+        assert!(rej_out.proved_theorems.is_empty());
+        assert!(rej_out
+            .command_output
+            .stdout
+            .contains("nanoda kernel accepts the solution"));
     }
 }

@@ -200,6 +200,20 @@ fn build_process_env(
             cache_home.to_string_lossy().into_owned(),
         );
     }
+    insert_xdg_data_and_rustup_env(args, &mut map);
+    if let Some(bwrap_path) = bwrap {
+        if args.bwrap.is_some() {
+            map.insert(
+                "COMPARATOR_BWRAP".to_string(),
+                bwrap_path.to_string_lossy().into_owned(),
+            );
+        }
+    }
+    map.insert("CARGO_BUILD_JOBS".to_string(), "2".to_string());
+    map
+}
+
+fn insert_xdg_data_and_rustup_env(args: &ToolchainArgs, map: &mut BTreeMap<String, String>) {
     if let Some(root) = &args.tools_dir {
         let data = root.join("data");
         if data.is_dir() && env::var_os("XDG_DATA_HOME").is_none() {
@@ -209,18 +223,44 @@ fn build_process_env(
             );
         }
     }
-    if let Some(bwrap_path) = bwrap {
-        if args.bwrap.is_some() {
-            map.insert(
-                "COMPARATOR_BWRAP".to_string(),
-                bwrap_path.to_string_lossy().into_owned(),
-            );
+    if let Some(s) = env::var_os("XDG_DATA_HOME").and_then(|v| v.into_string().ok()) {
+        map.entry("XDG_DATA_HOME".to_string()).or_insert(s);
+    }
+    if let Some(home) = env::var_os("HOME").and_then(|v| v.into_string().ok()) {
+        if !home.is_empty() {
+            map.insert("HOME".to_string(), home);
         }
     }
-    if env::var_os("CARGO_BUILD_JOBS").is_none() {
-        map.insert("CARGO_BUILD_JOBS".to_string(), "2".to_string());
+    if let Some(rustup_home) = resolve_rustup_home(args) {
+        map.insert(
+            "RUSTUP_HOME".to_string(),
+            rustup_home.to_string_lossy().into_owned(),
+        );
     }
-    map
+    if let Ok(tc) = env::var("RUSTUP_TOOLCHAIN") {
+        if !tc.is_empty() {
+            map.insert("RUSTUP_TOOLCHAIN".to_string(), tc);
+        }
+    }
+}
+
+fn resolve_rustup_home(args: &ToolchainArgs) -> Option<PathBuf> {
+    if let Some(val) = env::var_os("RUSTUP_HOME") {
+        let p = PathBuf::from(val);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    if let Some(root) = &args.tools_dir {
+        let bundled = root.join("rustup");
+        if bundled.is_dir() {
+            return Some(bundled);
+        }
+    }
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join(".rustup"))
+        .filter(|p| p.is_dir())
 }
 
 fn resolve_xdg_cache_home(args: &ToolchainArgs, cargo_hax: Option<&Path>) -> Option<PathBuf> {

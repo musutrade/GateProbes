@@ -2665,6 +2665,8 @@ fn live_g4_controlled_cache_equivalence_invalidation_tamper_and_concurrency() {
             .expect("spawn concurrent verify");
         children.push(child);
     }
+    let mut ext_stored_count = 0usize;
+    let mut mod_stored_count = 0usize;
     for child in children {
         let out = child.wait_with_output().expect("wait concurrent verify");
         assert!(
@@ -2679,5 +2681,37 @@ fn live_g4_controlled_cache_equivalence_invalidation_tamper_and_concurrency() {
         assert_eq!(rep["summary"]["verified_theorems"], 1);
         assert_eq!(rep["stages"]["lean_kernel"]["status"], "passed");
         assert_eq!(rep["stages"]["nanoda_kernel"]["status"], "passed");
+        if rep["cache"]["extract"]["stored"] == true {
+            ext_stored_count += 1;
+        }
+        if rep["cache"]["model"]["stored"] == true {
+            mod_stored_count += 1;
+        }
     }
+    assert_eq!(
+        ext_stored_count, 1,
+        "exactly one concurrent worker must publish extract cache"
+    );
+    assert_eq!(
+        mod_stored_count, 1,
+        "exactly one concurrent worker must publish model cache"
+    );
+    for layer in ["extract", "model"] {
+        let staging_dir = conc_cache.join(layer).join("v1/.staging");
+        if staging_dir.exists() {
+            assert_eq!(
+                fs::read_dir(&staging_dir).unwrap().count(),
+                0,
+                "{layer} .staging must have zero leftovers"
+            );
+        }
+    }
+    // Follow-up warm read after concurrency must hit BOTH layers
+    let conc_warm_out = run_verify(&ws, &conc_cache);
+    assert!(conc_warm_out.status.success());
+    let conc_warm: Value = serde_json::from_slice(&conc_warm_out.stdout).unwrap();
+    assert_eq!(conc_warm["passed"], true);
+    assert_eq!(conc_warm["cache"]["extract"]["status"], "hit");
+    assert_eq!(conc_warm["cache"]["model"]["status"], "hit");
+    assert_eq!(conc_warm["cache"]["verdicts_cached"], false);
 }
