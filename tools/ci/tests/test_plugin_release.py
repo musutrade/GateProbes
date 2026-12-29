@@ -26,7 +26,7 @@ class PluginIdentityTests(unittest.TestCase):
             row = plugin_release.resolve(name)
             self.assertEqual(plugin_release.resolve_tag(row["tag"]), row)
             self.assertIn(row["version"], row["archive"])
-        self.assertEqual(plugin_release.resolve("rust-measure")["version"], "0.4.0")
+        self.assertEqual(plugin_release.resolve("rust-source-risk")["version"], "0.4.0")
 
     def test_unknown_stale_or_malformed_tags_fail(self):
         for tag in ("v0.4.8", "rust-collector-v0.1.0-rc.8", "typescript-risk-v0.0.1",
@@ -65,7 +65,7 @@ class PluginIdentityTests(unittest.TestCase):
 
     @patch.dict(os.environ, {"GH_TOKEN": "test-token"})
     def test_ineligible_ci_is_never_reclassified_as_success(self):
-        tag = plugin_release.resolve("rust-measure")["tag"]
+        tag = plugin_release.resolve("rust-source-risk")["tag"]
         with patch.object(policy, "verify_git_state", return_value="a" * 40), \
                 patch.object(policy, "verify_ci_run", side_effect=policy.PolicyError("failed CI")), \
                 self.assertRaisesRegex(policy.PolicyError, "failed CI"):

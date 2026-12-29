@@ -1,21 +1,39 @@
 """Pinned Linux musl build inputs and static-PIE verification."""
+import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import struct
 import subprocess
+import tarfile
 
 TARGET = 'x86_64-unknown-linux-musl'
 HOST = 'x86_64-unknown-linux-gnu'
 TOOLCHAIN = '1.99.1'
 
 
+def archive_bytes(prefix, files, binary):
+    result = io.BytesIO()
+    with gzip.GzipFile(fileobj=result, mode='wb', filename='', mtime=0) as zipped:
+        with tarfile.open(fileobj=zipped, mode='w', format=tarfile.USTAR_FORMAT) as archive:
+            for name, data in sorted(files.items()):
+                if '/' in name or name in ('', '.', '..') or not data:
+                    raise RuntimeError('invalid runtime package member')
+                info = tarfile.TarInfo(prefix + '/' + name)
+                info.size = len(data)
+                info.mode = 0o755 if name == binary else 0o644
+                info.mtime = 0
+                archive.addfile(info, io.BytesIO(data))
+    return result.getvalue()
+
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def verify_inputs(root, product="docker-runtime"):
+def verify_inputs(root, product):
     lock = json.loads((root / f'plugins/{product}/native/build-inputs.json').read_text())
     if (lock['schema'], lock['target'], lock['toolchain']) != ('gateprobes-runtime-build/v1', TARGET, TOOLCHAIN):
         raise RuntimeError('unsupported runtime build identity')

@@ -167,8 +167,6 @@ def classify(paths: list[str], registry: dict) -> dict:
         if row.get("dedicated_ci"):
             if (name, row["dedicated_ci"]) not in {
                 ("runtime-importer", "runtime-importer"),
-                ("docker-readiness", "runtime-wire"),
-                ("docker-runtime", "runtime-wire"),
             }:
                 raise ValueError("unknown dedicated plugin CI route")
             continue

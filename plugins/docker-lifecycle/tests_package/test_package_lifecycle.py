@@ -10,7 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools/release'))
 import package_lifecycle as package
-import package_runtime
+import runtime_build
 import lifecycle_core
 import plugin_release
 
@@ -18,7 +18,7 @@ import plugin_release
 class PackageTests(unittest.TestCase):
     def archive(self, change=None):
         files = {n: b'fixture' for n in package.MEMBERS}
-        data = package_runtime.archive_bytes('product', files, package.BINARY)
+        data = runtime_build.archive_bytes('product', files, package.BINARY)
         if change is None:
             return data
         out = io.BytesIO()
@@ -110,7 +110,7 @@ class PackageTests(unittest.TestCase):
     def test_extra_member(self):
         files = {n: b'fixture' for n in package.MEMBERS} | {'docker': b'no'}
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
-            package.extract(package_runtime.archive_bytes('product', files, package.BINARY), Path(tmp), 'product')
+            package.extract(runtime_build.archive_bytes('product', files, package.BINARY), Path(tmp), 'product')
 
     def test_wrong_prefix(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
@@ -124,11 +124,10 @@ class PackageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'digest mismatch'):
                 lifecycle_core.verify(root, ROOT)
 
-    def test_historical_profiles_are_not_redefined(self):
-        self.assertEqual(package_runtime.product_profile('docker-readiness')[2], ['0.9.0'])
-        self.assertEqual(package_runtime.product_profile('docker-runtime')[2], ['0.7.1'])
-        with self.assertRaises(RuntimeError):
-            package_runtime.product_profile('docker-lifecycle')
+    def test_archive_bytes_rejects_unsafe_or_empty_members(self):
+        for bad in ({'../escape': b'x'}, {'a/b': b'x'}, {'empty': b''}):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                runtime_build.archive_bytes('product', bad, package.BINARY)
 
     def test_manifest_mutation_is_rejected(self):
         from unittest.mock import patch

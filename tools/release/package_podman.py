@@ -11,7 +11,6 @@ import tempfile
 import tomllib
 
 import podman_core
-import package_runtime
 import package_workload
 import plugin_release
 import runtime_build
@@ -135,7 +134,7 @@ def build(root, output):
             files[name] = package_workload.checked_file(root, f'plugins/{PRODUCT}/{location}')
         metadata = json.loads(run('cargo', '+' + runtime_build.TOOLCHAIN, 'metadata', '--locked', '--format-version', '1', '--filter-platform', runtime_build.TARGET,
             '--manifest-path', str(native / 'Cargo.toml'), env=env, echo=False))
-        spec = importlib.util.spec_from_file_location('lifecycle_notices', root / 'plugins/rust-native-plugin/locked_notices.py')
+        spec = importlib.util.spec_from_file_location('lifecycle_notices', root / 'tools/release/locked_notices.py')
         notices = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(notices)
         locked = {(p['name'], p['version'], p.get('source')): p for p in lock['package']}
@@ -147,7 +146,7 @@ def build(root, output):
         texts.append((sysroot / 'share/doc/rust/COPYRIGHT-library.html').read_text())
         files['THIRD_PARTY_NOTICES.txt'] = '\n\n'.join(texts).encode()
         prefix = identity['archive'].removesuffix('.tar.gz')
-        data = package_runtime.archive_bytes(prefix, files, BINARY)
+        data = runtime_build.archive_bytes(prefix, files, BINARY)
         directory = extract(data, stage / 'extracted', prefix, layout)
         for name, expected in files.items():
             if (directory / name).read_bytes() != expected:

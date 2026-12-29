@@ -53,38 +53,15 @@ Core main has the installed entry; released Core0.7.1 does not.
 
 ## Validation scope
 
-The lightweight gate discovers exactly 39 tests and runs 37 offline tests with
-zero failures, skips or expected failures. The same two tests remain excluded:
-`test_joint_core_main_capabilities_with_published_assets` runs in a separate
-required Ubuntu24 job, and `test_published_assets_smoke_if_supplied` remains
-local-only. The historical installed-host job uses
-Core source a4e6dba7b2d6ad06336c67e79d1132eb96a5bab7 built with --locked, and four
-immutable docker-runtime-v0.1.1 release assets. Missing inputs fail. Only the
-additional published-assets smoke remains local-only. Core0.7.1 cannot supply
-the installed entry; this is source-built Core acceptance, not a released-Core claim.
-
-release-pin.json records independently reviewed batch60 release identities
-(source29c619b, release run39538813308, archive/SBOM/inventory/binary and checksum
-file). It is checked in separately from downloads; CI does not derive authority
-from their contents or use an asset cache. Signatures/provenance were reviewed at
-release time; this job checks fixed hashes, not fresh publisher authentication.
-The build logs record Core lockfile and binary SHA256. Protected HOME fixtures
-exercise offline installation, exact capabilities and no fake-socket connections,
-plus descriptor/executable/pin tamper rejection. No real daemon is contacted;
-rejection/no output is not presented as OS-level process or network containment.
-
-### Staged readiness profile
-
-The offline validator and installer also recognize the explicit trusted tag
-`docker-readiness-v0.2.0`. That profile requires the dedicated
-`gateprobes-docker-readiness` member, `docker-readiness` manifest/SBOM identity,
-and `gate-runtime/v3`. The archive cannot choose its own profile. Installation
-preserves the protected destination, exact modes, and no-overwrite boundary.
-
-The published importer 0.2.0 profile uses independently reviewed readiness0.2
-assets and Core0.9. Its release pins and artifacts remain immutable. Required CI
-retains a historical readiness fixture and runs its extracted installation against
-downloaded Core0.9; current importer0.3 publication selects the lifecycle profile.
+The lightweight gate discovers 38 tests in `tools/runtime_import/tests/` and
+runs 37 offline tests with zero failures, skips or expected failures; only
+`test_published_assets_smoke_if_supplied` remains local-only. Active CI
+acceptance runs `runtime-import-lifecycle` (Core 0.10.0 + `docker-lifecycle-v0.1.0`)
+and `runtime-import-podman` (Core 0.14.1 + `podman-lifecycle-v0.3.0`), plus the
+offline `plugins/runtime-importer/tests_package` suite. Historical `0.1.0`
+(`docker-runtime-v0.1.1`) and `0.2.0` (`docker-readiness-v0.2.0`) pin files and
+source-built joint jobs have been retired from this repository; `preflight.py`
+retains its profile validation logic covered by the synthetic offline tests.
 
 ### Lifecycle profile (importer 0.3)
 

@@ -39,61 +39,47 @@ REGISTRY = {
 
 
 class ClassifyTests(unittest.TestCase):
-    def test_readiness_real_registry_uses_required_wire_route(self):
+    def test_runtime_importer_real_registry_uses_dedicated_ci_route(self):
         root = Path(__file__).resolve().parents[3]
         registry = classify.load_registry(root)
-        result = classify.classify(["plugins/docker-readiness/accept.py"], registry)
-        self.assertEqual(result["plugins"], ["docker-readiness"])
+        result = classify.classify(["plugins/runtime-importer/plugin.json"], registry)
+        self.assertEqual(result["plugins"], ["runtime-importer"])
         self.assertEqual(result["matrix"], {"include": []})
         self.assertTrue(result["selection"]["run_light"])
-        registry["plugins"]["docker-readiness"]["dedicated_ci"] = "runtime-importer"
+        self.assertFalse(result["selection"]["run_plugins"])
+        registry["plugins"]["runtime-importer"]["dedicated_ci"] = "unknown-route"
         with self.assertRaisesRegex(ValueError, "unknown dedicated"):
-            classify.classify(["plugins/docker-readiness/accept.py"], registry)
+            classify.classify(["plugins/runtime-importer/plugin.json"], registry)
 
-
-    def test_historical_runtime_has_no_current_source_package_dispatch(self):
+    def test_active_registry_excludes_retired_plugins(self):
         root = Path(__file__).resolve().parents[3]
         registry = classify.load_registry(root)
-        runtime = registry["plugins"]["docker-runtime"]
-        self.assertEqual(runtime["dedicated_ci"], "runtime-wire")
-        self.assertNotIn("package_plugin.py", runtime["entries"]["package"])
-        self.assertIn("current-source packaging is retired", runtime["entries"]["package"])
-        for paths in (["plugins/docker-runtime/native/src/main.rs"],
-                      ["tools/release/package_runtime.py"], [], ["unknown-file"]):
-            with self.subTest(paths=paths):
-                result = classify.classify(paths, registry)
-                self.assertIn("docker-runtime", result["plugins"])
-                self.assertTrue(result["selection"]["run_light"])
-                self.assertNotIn("docker-runtime", [row["plugin"] for row in result["matrix"]["include"]])
-                for row in result["matrix"]["include"]:
-                    self.assertNotIn("--plugin docker-runtime", row["entries"]["package"])
-        workflow = (root / ".github/workflows/ci.yml").read_text()
-        self.assertNotIn("package_plugin.py --plugin docker-runtime", workflow)
-        self.assertIn("package_plugin.py --plugin docker-readiness", workflow)
-        self.assertIn("working-directory: tests/runtime-v2-wire", workflow)
-        self.assertIn("./tests/runtime-native-host/scripts/run-native-tests.sh", workflow)
-        self.assertIn("./tests/runtime-native-host/scripts/run-acceptance.sh", workflow)
-        registry["plugins"]["docker-runtime"]["dedicated_ci"] = "runtime-importer"
-        with self.assertRaisesRegex(ValueError, "unknown dedicated"):
-            classify.classify(["plugins/docker-runtime/native/src/main.rs"], registry)
+        self.assertEqual(set(registry["plugins"]), {
+            "typescript-risk", "http-json-contract", "rust-source-risk",
+            "postgres-service", "github-check", "onboarding-presets",
+            "github-actions", "operator-lifecycle", "runtime-importer",
+            "docker-lifecycle", "podman-lifecycle", "rust-lean-formal",
+        })
+        for retired in ("rust-native-plugin", "rust-native-driver", "rust-measure",
+                        "docker-runtime", "docker-readiness"):
+            self.assertNotIn(retired, registry["plugins"])
 
     def test_companion_and_nested_plugin_parent_classify_to_their_plugins(self):
-        root = Path(__file__).resolve().parents[3]
-        registry = classify.load_registry(root)
+        sample = json.loads(json.dumps(REGISTRY))
+        sample["plugins"]["sample-rust"]["path"] = "plugins/sample-rust/native"
+        sample["plugins"]["sample-rust"]["companions"] = ["plugins/sample-companion"]
 
-        driver = classify.classify(["plugins/rust-native-driver/src/main.rs"], registry)
-        self.assertEqual(driver["classes"],
+        companion = classify.classify(["plugins/sample-companion/src/main.rs"], sample)
+        self.assertEqual(companion["classes"],
                          {"docs": False, "plugin": True, "shared": False, "unknown": False})
-        self.assertEqual(driver["plugins"], ["rust-native-plugin"])
-        self.assertTrue(driver["selection"]["run_plugins"])
+        self.assertEqual(companion["plugins"], ["sample-rust"])
+        self.assertTrue(companion["selection"]["run_plugins"])
 
-        for path in ("plugins/docker-runtime/accept.py", "plugins/docker-runtime/plugin.json"):
-            with self.subTest(path=path):
-                runtime = classify.classify([path], registry)
-                self.assertEqual(runtime["classes"],
-                                 {"docs": False, "plugin": True, "shared": False, "unknown": False})
-                self.assertEqual(runtime["plugins"], ["docker-runtime"])
-                self.assertEqual(runtime["matrix"], {"include": []})
+        parent = classify.classify(["plugins/sample-rust/plugin.json"], sample)
+        self.assertEqual(parent["classes"],
+                         {"docs": False, "plugin": True, "shared": False, "unknown": False})
+        self.assertEqual(parent["plugins"], ["sample-rust"])
+        self.assertTrue(parent["selection"]["run_plugins"])
 
     def test_pure_documentation_runs_light_checks_only(self):
         result = classify.classify(["docs/README.md", "README.md"], REGISTRY)

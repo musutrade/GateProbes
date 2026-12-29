@@ -7,19 +7,29 @@ routing contract and the measured timings observed so far.
 ## Contract
 
 - Selection comes from [`tools/ci/classify.py`](../tools/ci/classify.py) and is
-  derived from [`plugins/registry.json`](../plugins/registry.json): each plugin
-  declares its directory, language, platforms, install/test/contract/package
-  entries and the shared protocols it depends on.
-- Lightweight declaration, link and forbidden-artifact checks always run.
-- Plugin checks run only for the affected plugins in the matrix. The plugin job
-  unconditionally requires an implemented executor for the selected language and
-  fails explicitly for a language whose executor has not landed yet.
+  derived from [`plugins/registry.json`](../plugins/registry.json): each of the
+  12 active plugins declares its directory, language, platforms,
+  install/test/contract/package entries and the shared protocols it depends on.
+- Lightweight declaration, link, forbidden-artifact checks, 37 offline
+  runtime-import tests, runtime-importer package tests, and the dedicated
+  `runtime-import-lifecycle` / `runtime-import-podman` acceptance jobs always run.
+- `runtime-importer` uses the single allowed `dedicated_ci` route
+  (`runtime-importer`), so it is excluded from the generic plugin matrix and
+  gated directly by the required importer acceptance jobs.
+- Plugin checks run only for the affected plugins in the matrix, alongside the
+  `source-risk-candidate` (0.4.0), `source-risk-published03` (0.3.0),
+  `source-risk-core-acceptance` (0.2.0), `presets`, and `compatibility` jobs.
+  The plugin job unconditionally requires an implemented executor for the
+  selected language and fails explicitly for a language whose executor has not
+  landed yet.
 - A registered shared protocol change affects only the plugins that declare it;
   other shared paths stay conservative and select every plugin. Unknown paths,
   an empty diff or a classification failure also select the conservative full
   set, and the aggregate fails closed on missing or invalid selections.
-- The aggregate rejects a failed classification, a selected task that did not
-  succeed, a missing or invalid selection, and a missing lightweight run.
+- The aggregate (`tools/ci/aggregate.py` and `required_aggregate` in
+  `.github/workflows/ci.yml`) rejects a failed classification, any selected task
+  that did not succeed, a missing or invalid selection, and a missing
+  lightweight or required importer acceptance run.
 
 ## Measured runs
 
