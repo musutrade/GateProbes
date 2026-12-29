@@ -77,3 +77,11 @@ Validation covers the source-built Core 0.15.0 candidate and downloaded Core
 0.14.1 predecessor separately. Downloaded Core 0.15.0 acceptance remains
 pending until Core v0.15.0 is published. All prior releases and pins remain
 immutable.
+
+Version 1.0.12 retains all previously declared Core versions and adds exact
+Core 0.15.1 compatibility after immutable Core tag v0.15.0 stopped before
+publication because runtime-protocol 0.6.0 manifest/lockfile changes required
+a fresh protocol patch version (0.6.1). Validation covers the source-built
+Core 0.15.1 candidate and downloaded Core 0.14.1 predecessor separately;
+downloaded Core 0.15.1 acceptance remains pending until Core v0.15.1 is
+published. Historical preset releases remain immutable.
