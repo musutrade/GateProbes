@@ -20,13 +20,16 @@ protocol validation, budgets, thresholds, baselines and the final decision.
 | `plugins/runtime-importer/` | Offline installer for pinned container runtime adapters (`0.7.0`, verified with Core 0.13.0 and 0.14.1) |
 | `plugins/docker-lifecycle/` | Rust container lifecycle adapter (`gateprobes-docker-lifecycle`, `gate-runtime/lifecycle-v1`) |
 | `plugins/podman-lifecycle/` | Rust rootless Podman lifecycle adapter (`gateprobes-podman-lifecycle`, published `0.3.0`) |
-| `plugins/rust-lean-formal/` | Pure-Rust plugin (`gateprobes-rust-lean`): `cargo-hax` + Lean 4 formal verification and kernel axiom allowlist gate |
 | `plugins/registry.json` | Plugin registry: directory, language, platforms, entries and shared protocols |
 | `plugins/releases.json` | Independent plugin tag prefixes and package identities |
 | `protocol/collector-protocol.schema.json` | Generated copy of the Core host contract; Core is the editable source |
 | `docs/ownership.json` | Migration provenance, path mapping and the pinned Core contract identity |
 | `runners/`, `tools/runners/` | Cargo runner v2 declarations, explicit migration and candidate-Core acceptance; see [runner guide](docs/runners.md) |
 | `tools/ci/` | Change classifier, lightweight checks, aggregate and their tests |
+
+> Note: The Rust -> Lean 4 formal verification engine (`rust-lean-formal` /
+> `gateprobes-rust-lean`) now lives in the standalone
+> [`musutrade/GateProof`](https://github.com/musutrade/GateProof) repository.
 
 ## Migration provenance
 

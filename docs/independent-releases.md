@@ -78,12 +78,13 @@ or additional platform certification.
 
 ## Remaining runtime boundary
 
-The repository now maintains 12 active plugins (`rust-source-risk`,
+The repository now maintains 11 active plugins (`rust-source-risk`,
 `typescript-risk`, `http-json-contract`, `postgres-service`, `github-check`,
 `github-actions`, `onboarding-presets`, `operator-lifecycle`,
-`podman-lifecycle`, `docker-lifecycle`, `runtime-importer`, and
-`rust-lean-formal`, where `rust-lean-formal` remains an unpublished candidate).
-Historical `rust-native-plugin`, `rust-native-driver`, `rust-measure`,
+`podman-lifecycle`, `docker-lifecycle`, and `runtime-importer`).
+The `rust-lean-formal` engine (`gateprobes-rust-lean`) has migrated with full
+history to the standalone [`musutrade/GateProof`](https://github.com/musutrade/GateProof)
+repository. Historical `rust-native-plugin`, `rust-native-driver`, `rust-measure`,
 `docker-runtime`, and `docker-readiness` source trees have been retired and
 removed; their already-published immutable GitHub Releases remain untouched.
 This does not mean
