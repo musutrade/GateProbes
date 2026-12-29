@@ -84,6 +84,9 @@ def load_registry(root: Path) -> dict:
         for protocol in row.get("protocols", []):
             if not isinstance(protocol, str) or not protocol:
                 raise ValueError(f"plugin {name}: invalid protocol")
+        for companion in row.get("companions", []):
+            if not isinstance(companion, str) or not companion.startswith("plugins/"):
+                raise ValueError(f"plugin {name}: invalid companion")
     return value
 
 
@@ -119,7 +122,16 @@ def is_shared(path: str) -> bool:
 def classify(paths: list[str], registry: dict) -> dict:
     plugins = registry["plugins"]
     runners = registry["runners"]
-    by_prefix = {row["path"].rstrip("/") + "/": name for name, row in plugins.items()}
+    by_prefix: dict[str, str] = {}
+    for name, row in plugins.items():
+        plugin_path = row["path"].rstrip("/")
+        by_prefix[plugin_path + "/"] = name
+        parts = Path(plugin_path).parts
+        if len(parts) > 2 and parts[0] == "plugins" and parts[1] == name:
+            by_prefix.setdefault(f"plugins/{name}/", name)
+        for companion in row.get("companions", []):
+            by_prefix[companion.rstrip("/") + "/"] = name
+    prefixes = sorted(by_prefix.items(), key=lambda item: len(item[0]), reverse=True)
     protocols: dict[str, set[str]] = {}
     for name, row in plugins.items():
         for protocol in row.get("protocols", []):
@@ -127,7 +139,7 @@ def classify(paths: list[str], registry: dict) -> dict:
     classes = {"docs": False, "plugin": False, "shared": False, "unknown": False}
     affected: set[str] = set()
     for path in paths:
-        match = next((name for prefix, name in by_prefix.items() if path.startswith(prefix)), None)
+        match = next((name for prefix, name in prefixes if path.startswith(prefix)), None)
         if match is not None:
             classes["plugin"] = True
             affected.add(match)

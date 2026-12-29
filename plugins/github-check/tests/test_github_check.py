@@ -437,5 +437,86 @@ class CliPreview(unittest.TestCase):
             self.assertEqual(json.loads(rejected.stdout)['error_type'], 'Rejected')
 
 
+class OfflineInputValidation(unittest.TestCase):
+    """Input validation and resource cleanup tests that need no Core binary."""
+
+    def test_repository_rejects_dot_and_dotdot_segments(self):
+        base = {
+            'repository': 'owner/repo',
+            'target_sha': 'a' * 40,
+            'check_id': 1,
+            'app_id': 2,
+            'generation': 1,
+            'check_name': 'gatehouse/check',
+            'expires_at': '2099-01-01T00:00:00Z',
+        }
+        consumer.target(base)
+        for bad in ('../repo', 'owner/..', './repo', 'owner/.', '../..', './.'):
+            with self.subTest(repository=bad), self.assertRaises(consumer.Rejected):
+                consumer.target(dict(base, repository=bad))
+
+    def test_load_and_saved_result_reject_symlinks(self):
+        with tempfile.TemporaryDirectory(prefix='gatehouse-symlink-') as work:
+            work = Path(work)
+            real_cfg = work / 'real.json'
+            real_cfg.write_text('{}')
+            link_cfg = work / 'link.json'
+            link_cfg.symlink_to(real_cfg)
+            with self.assertRaises(consumer.Rejected):
+                consumer.load(link_cfg)
+
+            real_core = work / 'core'
+            real_core.write_bytes(b'core')
+            link_core = work / 'core-link'
+            link_core.symlink_to(real_core)
+            with self.assertRaises(consumer.Rejected):
+                consumer.saved_result(link_core, common.digest(b'core'), work / 'index.json')
+
+    def test_deliver_closes_sqlite_connection(self):
+        config = {
+            'repository': 'owner/repo',
+            'target_sha': 'a' * 40,
+            'check_id': 1,
+            'app_id': 2,
+            'generation': 1,
+            'check_name': 'gatehouse/check',
+            'expires_at': '2099-01-01T00:00:00Z',
+        }
+        payload = {
+            'name': 'gatehouse/check',
+            'status': 'completed',
+            'conclusion': 'success',
+            'external_id': 'gate-result:' + 'b' * 64 + ':1',
+        }
+        with tempfile.TemporaryDirectory(prefix='gatehouse-db-close-') as work:
+            state = Path(work) / 'state.db'
+            api = common.FakeAPI(common.remote_for(config))
+            real_connect = consumer.sqlite3.connect
+            closed = []
+
+            def tracking_connect(*args, **kwargs):
+                conn = real_connect(*args, **kwargs)
+
+                class Wrapped:
+                    def __getattr__(self, name):
+                        return getattr(conn, name)
+
+                    def __enter__(self):
+                        return conn.__enter__()
+
+                    def __exit__(self, *exc):
+                        return conn.__exit__(*exc)
+
+                    def close(self):
+                        closed.append(True)
+                        return conn.close()
+
+                return Wrapped()
+
+            with mock.patch.object(consumer.sqlite3, 'connect', side_effect=tracking_connect):
+                consumer.deliver(config, payload, state, api)
+            self.assertEqual(closed, [True])
+
+
 if __name__ == '__main__':
     unittest.main()

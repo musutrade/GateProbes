@@ -272,11 +272,60 @@ def ownership_registry_parity_failures(root: Path) -> list[str]:
     return failures
 
 
+def releases_failures(root: Path) -> list[str]:
+    path = root / "plugins" / "releases.json"
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        return [f"plugins/releases.json: {error}"]
+    failures = []
+    if value.get("schema") != "gateprobes-plugin-releases/v1":
+        failures.append("plugins/releases.json: unknown schema")
+    plugins = value.get("plugins")
+    if not isinstance(plugins, dict) or not plugins:
+        failures.append("plugins/releases.json: no plugins")
+        return failures
+    try:
+        registered = set(json.loads((root / "plugins" / "registry.json").read_text()).get("plugins", {}))
+    except (OSError, json.JSONDecodeError):
+        registered = set()
+    for name, row in sorted(plugins.items()):
+        if not isinstance(row, dict):
+            failures.append(f"plugins/releases.json: {name} is invalid")
+            continue
+        for field in ("tag_prefix", "archive"):
+            if not isinstance(row.get(field), str) or not row[field]:
+                failures.append(f"plugins/releases.json: {name} is missing {field}")
+        if "product_catalog" in row:
+            if "manifests" in row:
+                failures.append(f"plugins/releases.json: {name} declares both product_catalog and manifests")
+            catalog = row["product_catalog"]
+            if not isinstance(catalog, str) or catalog != f"workloads/{name}/products.json":
+                failures.append(f"plugins/releases.json: {name} has invalid product_catalog: {catalog}")
+            elif not (root / catalog).is_file():
+                failures.append(f"plugins/releases.json: {name} product_catalog is missing: {catalog}")
+            continue
+        if name not in registered:
+            failures.append(f"plugins/releases.json: {name} is neither a registered plugin nor a declared workload")
+        manifests = row.get("manifests")
+        if not isinstance(manifests, list) or not manifests or "plugin.json" not in manifests:
+            failures.append(f"plugins/releases.json: {name} must declare manifests including plugin.json")
+            continue
+        for manifest in manifests:
+            if not isinstance(manifest, str) or not manifest:
+                failures.append(f"plugins/releases.json: {name} has invalid manifest entry")
+                continue
+            if not (root / "plugins" / name / manifest).is_file():
+                failures.append(f"plugins/releases.json: {name} manifest is missing: plugins/{name}/{manifest}")
+    return failures
+
+
 def check(root: Path = ROOT) -> list[str]:
     return (link_failures(root) + ownership_failures(root)
             + generated_copy_failures(root) + artifact_failures(root)
             + plugin_declaration_failures(root) + registry_failures(root)
-            + ownership_registry_parity_failures(root))
+            + ownership_registry_parity_failures(root)
+            + releases_failures(root))
 
 
 def main() -> int:

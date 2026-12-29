@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Optional existing-Check consumer. Never imported or invoked by Rust Core."""
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -41,12 +42,14 @@ def decode(data):
 
 
 def load(path):
+    require(not path.is_symlink() and path.is_file(), 'regular file required')
     require(path.stat().st_size <= 16 * 1024 * 1024, 'JSON input too large')
     return decode(path.read_bytes())
 
 
 def saved_result(core, core_sha256, index):
-    require(core.is_absolute() and core.is_file(), 'absolute trusted Core executable required')
+    require(core.is_absolute() and not core.is_symlink() and core.is_file(),
+            'absolute trusted Core executable required')
     with core.open('rb') as stream:
         actual = hashlib.file_digest(stream, 'sha256').hexdigest()
     require(actual == core_sha256, 'Core executable digest differs from consumer configuration')
@@ -65,7 +68,11 @@ def saved_result(core, core_sha256, index):
 
 
 def target(config, now=None):
-    require(re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', config['repository']), 'repository')
+    repository = config['repository']
+    require(isinstance(repository, str)
+            and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository) is not None
+            and all(part not in ('.', '..') for part in repository.split('/')),
+            'repository')
     require(re.fullmatch(r'[a-f0-9]{40}', config['target_sha']), 'target SHA')
     for key in ('check_id', 'app_id', 'generation'):
         require(type(config[key]) is int and config[key] > 0, key)
@@ -159,7 +166,7 @@ def deliver(config, payload, state, api):
     """Single writer per protected state DB; uncertain writes block later generations."""
     key = config['repository'] + ':' + str(config['check_id'])
     operation = digest(json.dumps({'config': config, 'payload': payload}, sort_keys=True).encode())
-    with sqlite3.connect(state, timeout=30) as db:
+    with contextlib.closing(sqlite3.connect(state, timeout=30)) as db, db:
         db.execute('PRAGMA synchronous=FULL')
         db.execute('CREATE TABLE IF NOT EXISTS deliveries (identity TEXT PRIMARY KEY, generation INTEGER, operation TEXT, phase TEXT, remote TEXT)')
         db.commit()

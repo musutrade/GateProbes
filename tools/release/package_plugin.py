@@ -541,8 +541,10 @@ def main() -> None:
         rust_package(output, core, args.source_risk_core.resolve(), args.source_risk_evidence.resolve())
     elif args.plugin == "postgres-service":
         postgres_package(output, core, Path(os.environ["HARNESS_GATE_BINARY"]))
-    else:
+    elif args.plugin == "rust-measure":
         rust_measure_package(output, core)
+    else:
+        raise SystemExit(f"unsupported plugin for packaging: {args.plugin}")
     expected = {row["archive"], row["archive"] + ".sbom.cdx.json"}
     if {path.name for path in output.iterdir()} != expected:
         raise RuntimeError("packaged assets differ from plugin release configuration")

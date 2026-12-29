@@ -1,4 +1,4 @@
-# HTTP JSON contract collector — 0.1.0 release candidate
+# HTTP JSON contract collector — 0.1.0
 
 Independent Harness-Gate adapter-v2 plugin. Core owns policy and signature checks.
 It measures `contract.breaking_changes`, `contract.client_drift`, and
@@ -89,4 +89,4 @@ evidence must retain its original identity.
 
 ## Stable acceptance boundary
 
-Version 0.1.0 changes collector identity only; capabilities and dependencies are unchanged. Publication requires fresh exact-head/main CI and installed-package contract acceptance against pinned released Core v0.6.0. Independent download acceptance must verify the actual published bytes, dependency isolation, inventory and provenance. Linux x86_64/Node24 acceptance does not claim a production deployment or additional platforms. Previous RC artifacts and historical acceptance remain unchanged.
+Version `0.1.0` is published as tag `http-json-contract-v0.1.0` (verified initially against released Core v0.6.0, and validated in CI against the repository-pinned Core v0.7.1 contract in `docs/ownership.json`). Linux x86_64/Node24 acceptance does not claim a production deployment or additional platforms. Previous RC artifacts and historical acceptance remain unchanged.

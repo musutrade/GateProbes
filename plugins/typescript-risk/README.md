@@ -1,4 +1,4 @@
-# TypeScript risk collector plugin (0.1.0 release candidate)
+# TypeScript risk collector plugin (0.1.0)
 
 An independently installed Node measurement plugin. Core owns thresholds,
 requiredness, ratchets and final decisions. Existing reference presets and Core
@@ -9,7 +9,7 @@ code are unchanged. This candidate does not relabel legacy unsupported evidence.
 ```sh
 npm ci --ignore-scripts
 npm test
-HARNESS_GATE_BINARY=/absolute/core-0.4.5 npm run test:core
+HARNESS_GATE_BINARY=/absolute/core-0.7.1 npm run test:core
 npm pack
 npm install --prefix /private/plugin-root ./harness-gate-typescript-collector-0.1.0.tgz
 /private/plugin-root/node_modules/.bin/harness-gate-typescript-collector --version
@@ -118,4 +118,4 @@ The package remains a candidate until reviewed release and deployment acceptance
 
 ## Stable release acceptance
 
-The 0.1.0 version changes collector identity, not measurement semantics or supported coverage. Publication requires fresh exact-head/main CI, pinned released Core v0.6.0 compatibility, and independent installation from the published package. Until those complete this source is only a release candidate. Stable distribution does not certify a production deployment or expand Linux x86_64/Node24 acceptance. Old RC artifacts and evidence remain unchanged.
+Version `0.1.0` is published as tag `typescript-risk-v0.1.0` (verified initially against released Core v0.6.0, and validated in CI against the repository-pinned Core v0.7.1 contract in `docs/ownership.json`). Stable distribution does not certify a production deployment or expand Linux x86_64/Node24 acceptance. Old RC artifacts and evidence remain unchanged.

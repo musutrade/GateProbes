@@ -2,7 +2,10 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const {deliver, safe, sha} = require('./feedback.cjs');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {deliver, readRegularFile, safe, sha} = require('./feedback.cjs');
 const commit = 'a'.repeat(40), tree = 'b'.repeat(40);
 function setup(count = 1) {
   const text = Buffer.from('first\nsecond\n');
@@ -83,4 +86,23 @@ test('duplicate identity uses the strongest observed annotation severity', async
   const f = setup(); f.report.findings.push({...f.report.findings[0], severity: 'error'});
   const result = await deliver(f.options()); assert.equal(result.count, 1);
   assert.equal(f.calls.find(c => c.body?.output?.annotations).body.output.annotations[0].annotation_level, 'failure');
+});
+test('repository format validation, symlink rejection and WAIVED status', async (t) => {
+  for (const bad of ['not-a-repo', '../repo', 'owner/..', './repo', 'owner/.', 'owner/repo/extra', 'owner/repo?x=1']) {
+    const f = setup(); f.report.context.repository = bad;
+    await assert.rejects(deliver({...f.options(), repository: bad}), /invalid repository format/);
+    assert.equal(f.calls.length, 0);
+  }
+  const f = setup(); f.report.core_status = 'WAIVED';
+  const result = await deliver({...f.options(), publish: false});
+  assert.equal(result.core_status, 'WAIVED');
+
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'feedback-symlink-')));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const realFile = path.join(root, 'report.json');
+  const linkFile = path.join(root, 'link.json');
+  fs.writeFileSync(realFile, '{}');
+  fs.symlinkSync(realFile, linkFile);
+  assert.deepEqual(readRegularFile(realFile, 1024), Buffer.from('{}'));
+  assert.throws(() => readRegularFile(linkFile, 1024), /symbolic link/);
 });

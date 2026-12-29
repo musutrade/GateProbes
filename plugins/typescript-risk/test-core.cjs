@@ -253,8 +253,12 @@ test("project envelope binds the complete request and fails before publishing on
         )
         .sort(
           (a, b) =>
-            a.subject.localeCompare(b.subject) ||
-            a.capability.localeCompare(b.capability),
+            (a.subject < b.subject ? -1 : a.subject > b.subject ? 1 : 0) ||
+            (a.capability < b.capability
+              ? -1
+              : a.capability > b.capability
+                ? 1
+                : 0),
         ),
     };
     const file = path.join(root, "binding.json");

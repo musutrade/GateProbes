@@ -75,7 +75,7 @@ or additional platform certification.
 
 ## Remaining runtime boundary
 
-All currently registered plugins have published releases. This does not mean
+All currently registered production plugins have published releases (`rust-lean-formal` remains an unpublished candidate, and `docker-runtime`/`docker-readiness` are archived historical releases superseded by `podman-lifecycle`/`docker-lifecycle`). This does not mean
 that every externalizable Core implementation has moved: Docker/Podman service
 lifecycle remains in Core. The Core #62 design and fake-runtime experiment are
 not a released runtime adapter. `operator-lifecycle` manages Git hooks and canary
@@ -230,8 +230,9 @@ The active Core contract pins the four downloaded v0.7.1 assets from
 published and has downloaded-Core Linux acceptance. Linux workload 1.0.1 and
 GitHub Check 1.0.1 are new compatibility candidates; their manifests do not
 constitute publication or multi-platform acceptance. Existing release artifacts
-and their historical Core evidence remain unchanged. Native Docker runtime
-remains unregistered and unreleased; fake-socket checks are not daemon acceptance.
+and their historical Core evidence remain unchanged. `docker-runtime` v0.1.1 and
+`docker-readiness` v0.2.0 are published historical releases whose current-source
+packaging is archived; fake-socket checks are not daemon acceptance.
 
 ### Native Docker build reproducibility and Core acceptance
 

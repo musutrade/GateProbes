@@ -390,27 +390,37 @@ function collect(request) {
     records = [],
     identity = series(request, receipt);
   if (prefix) fs.mkdirSync(path.join(output, prefix), { mode: 0o700 });
+  const receiptBytes = Buffer.from(canonical(receipt));
+  const payloadCache = {
+    "coverage.json": { bytes: coverageBytes, sha256: sha(coverageBytes), firstPath: null },
+    "receipt.json": { bytes: receiptBytes, sha256: sha(receiptBytes), firstPath: null },
+  };
   for (const { source, measurement } of rows.filter(
     (row) =>
       request.parameters.include_files || row.measurement.functions.length > 0,
   )) {
     const refs = [];
-    for (const [suffix, bytes] of [
-      ["coverage.json", coverageBytes],
-      ["receipt.json", Buffer.from(canonical(receipt))],
-    ]) {
+    for (const suffix of ["coverage.json", "receipt.json"]) {
+      const entry = payloadCache[suffix];
       const name = (prefix ? prefix + "/" : "") + sha(source.path) + "-" + suffix;
-      fs.writeFileSync(path.join(output, name), bytes, {
-        flag: "wx",
-        mode: 0o600,
-      });
+      const dest = path.join(output, name);
+      if (entry.firstPath !== null) {
+        try {
+          fs.linkSync(entry.firstPath, dest);
+        } catch {
+          fs.writeFileSync(dest, entry.bytes, { flag: "wx", mode: 0o600 });
+        }
+      } else {
+        fs.writeFileSync(dest, entry.bytes, { flag: "wx", mode: 0o600 });
+        entry.firstPath = dest;
+      }
       refs.push({
         id: "raw-" + name.replaceAll("/", "-"),
         kind: "raw",
         media_type: "application/json",
         path: name,
-        sha256: sha(bytes),
-        bytes: bytes.length,
+        sha256: entry.sha256,
+        bytes: entry.bytes.length,
         context: request.context,
         source: { path: source.path, sha256: source.sha256 },
       });

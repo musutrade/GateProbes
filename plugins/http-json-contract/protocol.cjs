@@ -50,6 +50,7 @@ function collect(request) {
  assert.deepEqual(Object.keys(sourceFiles).sort(),Object.keys(receipt.consumer_sources).sort(),'incomplete consumer inventory');
  for(const [name,text] of Object.entries(sourceFiles)) assert.equal(sha(text),receipt.consumer_sources[name],'consumer source changed');
  consumerInventory(sourceFiles,p.client,parse(file(root,p.contract).toString()));
+ assert(typeof receipt.baseline?.path==='string'&&receipt.baseline.path&&!fs.lstatSync(receipt.baseline.path).isSymbolicLink()&&fs.statSync(receipt.baseline.path).isFile()&&fs.realpathSync(receipt.baseline.path)===path.resolve(receipt.baseline.path),'symlink baseline');
  const base=fs.readFileSync(receipt.baseline.path);
  assert.equal(sha(base),receipt.baseline.sha256,'trusted baseline changed');
  const observations=file(root,p.observations);assert.equal(sha(observations),receipt.observations_sha256,'HTTP observations changed');

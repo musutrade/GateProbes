@@ -1,6 +1,7 @@
 'use strict';
 const assert=require('node:assert/strict'),ts=require('typescript');
 const S=require('./schema.cjs');
+const PARAM_PROPERTY_MODIFIERS=new Set([ts.SyntaxKind.PublicKeyword,ts.SyntaxKind.PrivateKeyword,ts.SyntaxKind.ProtectedKeyword,ts.SyntaxKind.ReadonlyKeyword]);
 function parse(file,text){const source=ts.createSourceFile(file,text,ts.ScriptTarget.Latest,true);assert.equal(source.parseDiagnostics.length,0,'invalid TypeScript source');return source;}
 function route(node){
  if(ts.isStringLiteral(node)||ts.isNoSubstitutionTemplateLiteral(node))return node.text;
@@ -24,7 +25,8 @@ function inventory(files){
     const inject=node.initializer;
     const typed=node.type&&ts.isTypeReferenceNode(node.type)&&node.type.typeName.getText(source)==='HttpClient';
     const injected=inject&&ts.isCallExpression(inject)&&inject.expression.getText(source)==='inject'&&inject.arguments.length===1&&inject.arguments[0].getText(source)==='HttpClient';
-    if(typed||injected)receivers.add((ts.isPropertyDeclaration(node)||ts.isParameter(node)&&node.modifiers?'this.':'')+node.name.text);
+    const isParamProperty=ts.isParameter(node)&&Boolean(node.modifiers?.some(m=>PARAM_PROPERTY_MODIFIERS.has(m.kind)));
+    if(typed||injected)receivers.add((ts.isPropertyDeclaration(node)||isParamProperty?'this.':'')+node.name.text);
    }
    ts.forEachChild(node,binding);
   }
@@ -67,7 +69,7 @@ function operationFor(call,ops){
  const pattern=path=>path.replace(/\{[^}]+\}/g,'{}');
  const matches=Object.values(ops).filter(op=>op.method===call.method&&pattern(op.path)===pattern(call.path));assert(matches.length<=1,'ambiguous client operation');return matches[0];
 }
-function equivalent(actual,expected,names){
+function equivalent(actual,expected){
  // TypeScript's checker compares the generated and declared structural types.
  // No client code is executed or emitted; only standard library declarations are read.
  const filename='/__harness_contract_types.ts';
@@ -77,7 +79,7 @@ function equivalent(actual,expected,names){
  assert(statements.every(n=>ts.isInterfaceDeclaration(n)||ts.isTypeAliasDeclaration(n)),'generated file must contain type declarations only');
  const expectedDeclarations=parse('expected.ts',expected).statements;
  // Caller response names cannot narrow the generated contract integrity check.
- names=expectedDeclarations.map(node=>node.name.text);
+ const names=expectedDeclarations.map(node=>node.name.text);
  for(const name of names)assert(/^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
  if(S.canonical(statements.map(n=>n.name.text).sort())!==S.canonical(expectedDeclarations.map(n=>n.name.text).sort()))return false;
  function safe(node){assert(node.kind!==ts.SyntaxKind.AnyKeyword,'any is not a generated contract type');ts.forEachChild(node,safe);}
