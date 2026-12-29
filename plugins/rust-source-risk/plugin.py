@@ -10,12 +10,54 @@ import platform
 import subprocess
 import sys
 import tempfile
-from measure import measure, strict_json, target_configuration
+from measure import (
+    measure,
+    measure_treesitter,
+    measure_treesitter_complexity_only,
+    strict_json,
+    target_configuration,
+    validate_changed_spans,
+)
 
 HERE = Path(__file__).resolve().parent
 COLLECTOR = {'name': 'rust-source-risk', 'version': '0.3.0'}
 TYPES = {'complexity.cyclomatic': 'count', 'coverage.function': 'ratio',
          'coverage.line': 'ratio', 'coverage.region': 'ratio', 'risk.crap': 'rational'}
+TREESITTER_SERIES = 'rust-treesitter-line-crap/v1'
+TREESITTER_RECEIPT_SCHEMA = 'rust-treesitter-capture/v1'
+TREESITTER_TYPES = {'complexity.cyclomatic': 'count', 'coverage.function': 'ratio',
+                    'coverage.line': 'ratio', 'risk.crap': 'rational'}
+
+
+def inventory_binary():
+    override = os.environ.get('RUST_SOURCE_INVENTORY')
+    return Path(override) if override else (HERE / 'inventory')
+
+
+def is_treesitter_request(request):
+    receipt = request.get('parameters', {}).get('receipt', {})
+    return isinstance(receipt, dict) and receipt.get('schema') == TREESITTER_RECEIPT_SCHEMA
+
+
+def treesitter_mode(receipt):
+    mode = receipt.get('pipeline', {}).get('capture')
+    require(mode in ('targeted-instrument-coverage/v1', 'complexity-only/v1'),
+            'invalid tree-sitter capture mode')
+    return mode
+
+
+def expected_capabilities(request):
+    if not is_treesitter_request(request):
+        return sorted(TYPES)
+    mode = treesitter_mode(request['parameters']['receipt'])
+    requested = sorted(request['requested_capabilities'])
+    if mode == 'complexity-only/v1':
+        require(requested in (['complexity.cyclomatic'], sorted(TREESITTER_TYPES)),
+                'unsupported capabilities for complexity-only capture')
+        return requested
+    require(requested == sorted(TREESITTER_TYPES),
+            'incomplete measurement series capabilities')
+    return requested
 
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
@@ -62,21 +104,47 @@ def inventory(request):
     return dict(sorted(sources.items()))
 
 def subject(request, row):
+    if is_treesitter_request(request):
+        discriminator = ('rust-treesitter-ast/v1:' + row['kind'] + ':' + row['qualified_name']
+                         + ':' + ':'.join(map(str, row['start'] + row['end'])))
+        metadata = {'qualified_name': row['qualified_name'], 'name': row['name']}
+    else:
+        discriminator = 'rust-source-ast/v1:' + row['kind'] + ':' + ':'.join(map(str, row['start'] + row['end']))
+        metadata = {}
     value = {'identity_version': 'subject-identity/v1', 'component': request['component'],
              'target': request['context']['target'], 'boundary': request['parameters']['boundary'],
              'kind': 'function/v1', 'path': row['source'],
-             'discriminator': 'rust-source-ast/v1:' + row['kind'] + ':' + ':'.join(map(str, row['start'] + row['end'])),
+             'discriminator': discriminator,
              'span': dict(zip(('start_line', 'start_column', 'end_line', 'end_column'), row['start'] + row['end'])),
              'source_sha256': row['source_sha256']}
-    return {'id': 'subject-identity/v1:' + sha(canonical({'project': request['project'], **value}).encode()), **value, 'metadata': {}}
+    return {'id': 'subject-identity/v1:' + sha(canonical({'project': request['project'], **value}).encode()), **value, 'metadata': metadata}
 
 def series(request):
     receipt = request['parameters']['receipt']
-    implementation = {name: sha((HERE / name).read_bytes()) for name in ('plugin.py', 'measure.py', 'inventory', 'ast/Cargo.lock', 'capture.py')}
+    implementation = {
+        'plugin.py': sha((HERE / 'plugin.py').read_bytes()),
+        'measure.py': sha((HERE / 'measure.py').read_bytes()),
+        'inventory': sha(inventory_binary().read_bytes()),
+        'ast/Cargo.lock': sha((HERE / 'ast/Cargo.lock').read_bytes()),
+        'capture.py': sha((HERE / 'capture.py').read_bytes()),
+    }
     pipeline = json.loads(canonical(receipt['pipeline']))
-    for tool in pipeline['tools'].values():
+    for tool in pipeline.get('tools', {}).values():
         if isinstance(tool, dict):
             tool.pop('path', None)
+    if is_treesitter_request(request):
+        mode = treesitter_mode(receipt)
+        is_cc_only = mode == 'complexity-only/v1'
+        value = {'name': TREESITTER_SERIES, 'collector': COLLECTOR,
+                 'tool': {'name': 'rust-treesitter-complexity' if is_cc_only else 'rust-llvm-targeted-coverage',
+                          'version': sha(canonical(pipeline).encode())},
+                 'rule': {'name': 'rust-treesitter-decisions/v1', 'version': sha(canonical(implementation).encode())},
+                 'runtime': {'name': 'python', 'version': platform.python_version()},
+                 'target': request['context']['target'],
+                 'source_identity': {'name': 'rust-treesitter-ast/v1', 'version': '1'},
+                 'normalization': {'name': 'complexity-only/v1' if is_cc_only else 'llvm-json-line-range/v1', 'version': '1'},
+                 'metrics': [{'name': k, 'type': v} for k, v in sorted(TREESITTER_TYPES.items())]}
+        return {'id': 'measurement-series/v1:' + sha(canonical(value).encode()), **value}
     value = {'name': 'rust-source-function-risk', 'collector': COLLECTOR,
              'tool': {'name': 'rust-llvm-source-coverage', 'version': sha(canonical(pipeline).encode())},
              'rule': {'name': 'rust-explicit-decisions', 'version': sha(canonical(implementation).encode())},
@@ -93,18 +161,7 @@ def receipt_target(receipt, context_target):
     return target_cfg
 
 
-def reexport(request, destination):
-    receipt = request['parameters']['receipt']
-    require(receipt['schema'] == 'rust-source-capture/v1', 'invalid capture receipt')
-    root = Path(request['workspace_root'])
-    sources = inventory(request)
-    require(receipt['sources'] == sources, 'stale/incomplete source inventory')
-    require(receipt['context'] == request['context'], 'capture context mismatch')
-    for name, digest in receipt['inputs'].items():
-        require(sha(file(root, name).read_bytes()) == digest, 'capture input changed: ' + name)
-    for name, digest in receipt['pipeline']['files'].items():
-        require(sha(file(root, name).read_bytes()) == digest, 'pipeline configuration changed: ' + name)
-    target_cfg = receipt_target(receipt, request['context']['target'])
+def _export_llvm(receipt, destination):
     raw = Path(receipt['raw_root'])
     require(raw.is_absolute() and raw.resolve() == raw, 'invalid raw capture root')
     for name, digest in receipt['raw'].items():
@@ -126,7 +183,44 @@ def reexport(request, destination):
             command += ['-object', str(file(raw, name))]
         with open(destination, 'xb') as output:
             subprocess.run(command, check=True, stdout=output, stderr=subprocess.PIPE)
-    return measure(root, list(sources), destination, HERE / 'inventory', target_cfg, receipt['coverage_root'])
+
+
+def reexport(request, destination):
+    receipt = request['parameters']['receipt']
+    ts_mode = is_treesitter_request(request)
+    if ts_mode:
+        require(receipt['schema'] == TREESITTER_RECEIPT_SCHEMA, 'invalid capture receipt')
+    else:
+        require(receipt['schema'] == 'rust-source-capture/v1', 'invalid capture receipt')
+    root = Path(request['workspace_root'])
+    sources = inventory(request)
+    require(receipt['sources'] == sources, 'stale/incomplete source inventory')
+    require(receipt['context'] == request['context'], 'capture context mismatch')
+    for name, digest in receipt.get('inputs', {}).items():
+        require(sha(file(root, name).read_bytes()) == digest, 'capture input changed: ' + name)
+    for name, digest in receipt['pipeline'].get('files', {}).items():
+        require(sha(file(root, name).read_bytes()) == digest, 'pipeline configuration changed: ' + name)
+    target_cfg = receipt_target(receipt, request['context']['target'])
+    if ts_mode:
+        mode = treesitter_mode(receipt)
+        changed_spans = validate_changed_spans(receipt.get('changed_spans'))
+        if mode == 'complexity-only/v1':
+            require(not receipt.get('profiles') and not receipt.get('objects')
+                    and not receipt.get('raw') and not receipt.get('raw_root'),
+                    'complexity-only receipt must not include binaries or profiles')
+            return measure_treesitter_complexity_only(
+                root, list(sources), inventory_binary(), target_cfg, changed_spans=changed_spans
+            )
+        cov_root = receipt.get('coverage_root')
+        require(isinstance(cov_root, str) and Path(cov_root).is_absolute(),
+                'invalid coverage_root in receipt')
+        _export_llvm(receipt, destination)
+        return measure_treesitter(
+            root, list(sources), destination, inventory_binary(), target_cfg,
+            cov_root, changed_spans=changed_spans
+        )
+    _export_llvm(receipt, destination)
+    return measure(root, list(sources), destination, inventory_binary(), target_cfg, receipt['coverage_root'])
 
 def discover(request):
     with tempfile.TemporaryDirectory(prefix='rust-source-discovery-') as tmp:
@@ -135,7 +229,14 @@ def discover(request):
 
 def collect(request):
     require(request['schema'] == 'harness-collector-request/v1' and request['collector'] == COLLECTOR, 'collector mismatch')
-    require(sorted(request['requested_capabilities']) == sorted(TYPES), 'incomplete measurement series capabilities')
+    ts_mode = is_treesitter_request(request)
+    metric_types = TREESITTER_TYPES if ts_mode else TYPES
+    if ts_mode:
+        mode = treesitter_mode(request['parameters']['receipt'])
+        expected_capabilities(request)
+    else:
+        mode = 'llvm-cov'
+        require(sorted(request['requested_capabilities']) == sorted(TYPES), 'incomplete measurement series capabilities')
     output = Path(request['output_root'])
     require(output.is_absolute() and output.resolve() == output and output.is_dir(), 'invalid artifact root')
     prefix = relative(request['parameters']['artifact_subdir'])
@@ -155,12 +256,12 @@ def collect(request):
         # source provenance and a distinct path, and full raw LLVM bytes must stay
         # intact. Precompute payloads/digests once and hard-link subsequent
         # per-source bindings to avoid O(N^2) disk bloat and repeated hashing.
-        coverage = gzip.compress(llvm.read_bytes(), mtime=0)
         receipt_bytes = canonical(request['parameters']['receipt']).encode()
-        payloads = [
-            ('coverage.json.gz', 'application/gzip', coverage, sha(coverage), len(coverage)),
-            ('receipt.json', 'application/json', receipt_bytes, sha(receipt_bytes), len(receipt_bytes)),
-        ]
+        payloads = []
+        if mode != 'complexity-only/v1':
+            coverage = gzip.compress(llvm.read_bytes(), mtime=0)
+            payloads.append(('coverage.json.gz', 'application/gzip', coverage, sha(coverage), len(coverage)))
+        payloads.append(('receipt.json', 'application/json', receipt_bytes, sha(receipt_bytes), len(receipt_bytes)))
         written = {}
         measured_sources = {row['source'] for row in result['functions']}
         refs_by_source = {}
@@ -191,18 +292,35 @@ def collect(request):
         refs = refs_by_source[row['source']]
         links = [r['id'] for r in refs]
         values = {'complexity.cyclomatic': {'type': 'count', 'value': row['complexity']}}
-        for name, kind in TYPES.items():
+        for name, kind in metric_types.items():
             if name == 'complexity.cyclomatic' or row[name] is None:
                 continue
             n, d = row[name]['numerator'], row[name]['denominator']
             values[name] = {'type': kind, **({'covered': n, 'total': d} if kind == 'ratio' else {'numerator': n, 'denominator': d})}
+        if ts_mode:
+            capabilities = [
+                {
+                    'metric': name,
+                    'state': 'supported' if name in values else 'not_applicable',
+                    'reason': (
+                        'tree-sitter source AST' if name == 'complexity.cyclomatic'
+                        else 'tree-sitter line-range LLVM coverage' if name in values
+                        else 'complexity-only capture mode' if mode == 'complexity-only/v1'
+                        else 'no executable lines in function span'
+                    ),
+                    'artifacts': links,
+                }
+                for name in sorted(metric_types)
+            ]
+        else:
+            capabilities = [{'metric': name, 'state': 'supported' if name in values else 'not_applicable',
+                             'reason': 'source-owned LLVM counters' if name in values else 'no source denominator', 'artifacts': links} for name in sorted(TYPES)]
         evidence.append({'schema': 'harness-evidence/v1', 'id': 'rust-source-' + owner['id'].split(':')[1],
                          'project': request['project'], 'component': request['component'], 'collector': COLLECTOR,
                          'series': identity, 'subject': owner, 'context': request['context'],
                          'source': {'path': row['source'], 'sha256': row['source_sha256']},
                          'metrics': [{'name': name, 'value': value, 'artifacts': links} for name, value in sorted(values.items())],
-                         'capabilities': [{'metric': name, 'state': 'supported' if name in values else 'not_applicable',
-                                           'reason': 'source-owned LLVM counters' if name in values else 'no source denominator', 'artifacts': links} for name in sorted(TYPES)],
+                         'capabilities': capabilities,
                          'artifacts': refs, 'status': 'measured'})
     return {'schema': 'harness-collector-response/v1', 'evidence': evidence, 'artifacts': all_refs, 'error': None}
 
@@ -223,7 +341,8 @@ def project(invocation, args):
         require(inner[name] == request[name], 'measurement context mismatch: ' + name)
     require(inner['output_root'] == invocation['artifact_root'] and inner['context']['run'] == invocation['invocation_id'], 'invocation identity mismatch')
     identity = series(request)
-    claims = sorted([{'subject': s['id'], 'capability': m, 'series': identity['id']} for s in request['parameters']['subjects'] for m in TYPES], key=lambda c: (c['subject'], c['capability']))
+    claim_metrics = expected_capabilities(request) if is_treesitter_request(request) else sorted(TYPES)
+    claims = sorted([{'subject': s['id'], 'capability': m, 'series': identity['id']} for s in request['parameters']['subjects'] for m in claim_metrics], key=lambda c: (c['subject'], c['capability']))
     require(inner['bindings'] == claims, 'incomplete project capability bindings')
     result = collect(request)
     return {'schema_version': '1', 'status': 'PASS', 'invocation_id': invocation['invocation_id'], 'artifacts': result['artifacts'],
