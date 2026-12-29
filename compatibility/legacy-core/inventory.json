@@ -97,8 +97,9 @@
       "owner": "frozen Core reference input"
     },
     "tools/harness-gate/presets/default.secrets.toml": {
-      "sha256": "f50ee579024104cc20818cd628d1cad42404a6d3c53e11cdb85d464afefe3345",
-      "owner": "frozen Core reference input"
+      "sha256": "55c6078086471f7d64e2da7ee16669d12442c408d4fa2be59e059428867e9879",
+      "owner": "frozen Core reference input",
+      "note": "Renewed for GateHouse #210: expand default.secrets.toml with high-confidence AI/cloud API key value rules and placeholder filters while preserving existing direct rules verbatim."
     },
     "tools/harness-gate/presets/empty.audit.toml": {
       "sha256": "5f8421315aac8c39fb6ad09dba572297b5ca264f111b231ad46f04e836f30adf",
