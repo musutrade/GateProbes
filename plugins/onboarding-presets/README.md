@@ -69,3 +69,11 @@ repair. All prior declarations, execution policy and released Core pins remain
 unchanged. Candidate acceptance is separate from downloaded Core acceptance;
 v0.14.0 was tagged but its publication failed, so a new Core version is required.
 Historical preset releases remain immutable.
+
+Version 1.0.11 retains all previously declared Core versions and adds exact
+Core 0.15.0 compatibility for the AI-coding workflow, machine JSON summary,
+read-only MCP/diagnostic, structural audit and verified-kernels release.
+Validation covers the source-built Core 0.15.0 candidate and downloaded Core
+0.14.1 predecessor separately. Downloaded Core 0.15.0 acceptance remains
+pending until Core v0.15.0 is published. All prior releases and pins remain
+immutable.
