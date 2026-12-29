@@ -2,7 +2,7 @@
   "schema": "gateprobes-products/v1",
   "products": {
     "rust-minimal": {
-      "version": "1.0.12",
+      "version": "1.0.13",
       "source": "https://github.com/musutrade/GateProbes",
       "core_versions": [
         "0.5.0",
@@ -18,7 +18,8 @@
         "0.14.0",
         "0.14.1",
         "0.15.0",
-        "0.15.1"
+        "0.15.1",
+        "0.15.2"
       ],
       "protocol": "harness-preset-catalog/v1",
       "platforms": [
@@ -40,7 +41,7 @@
       ]
     },
     "python-minimal": {
-      "version": "1.0.12",
+      "version": "1.0.13",
       "source": "https://github.com/musutrade/GateProbes",
       "core_versions": [
         "0.5.0",
@@ -56,7 +57,8 @@
         "0.14.0",
         "0.14.1",
         "0.15.0",
-        "0.15.1"
+        "0.15.1",
+        "0.15.2"
       ],
       "protocol": "harness-preset-catalog/v1",
       "platforms": [

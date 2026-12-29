@@ -85,3 +85,11 @@ a fresh protocol patch version (0.6.1). Validation covers the source-built
 Core 0.15.1 candidate and downloaded Core 0.14.1 predecessor separately;
 downloaded Core 0.15.1 acceptance remains pending until Core v0.15.1 is
 published. Historical preset releases remain immutable.
+
+Version 1.0.13 retains all previously declared Core versions and adds exact
+Core 0.15.2 compatibility after immutable Core tag v0.15.1 published protocol
+0.6.1 and verified-kernels 0.1.0 then stopped in release quality tests due to
+in-process SIGTERM test isolation under `cargo test`. Validation covers the
+source-built Core 0.15.2 candidate and downloaded Core 0.14.1 predecessor
+separately; downloaded Core 0.15.2 acceptance remains pending until Core
+v0.15.2 is published. Historical preset releases remain immutable.
