@@ -58,10 +58,10 @@ class ClassifyTests(unittest.TestCase):
             "typescript-risk", "http-json-contract", "rust-source-risk",
             "postgres-service", "github-check", "onboarding-presets",
             "github-actions", "operator-lifecycle", "runtime-importer",
-            "docker-lifecycle", "podman-lifecycle", "rust-lean-formal",
+            "docker-lifecycle", "podman-lifecycle",
         })
         for retired in ("rust-native-plugin", "rust-native-driver", "rust-measure",
-                        "docker-runtime", "docker-readiness"):
+                        "docker-runtime", "docker-readiness", "rust-lean-formal"):
             self.assertNotIn(retired, registry["plugins"])
 
     def test_companion_and_nested_plugin_parent_classify_to_their_plugins(self):

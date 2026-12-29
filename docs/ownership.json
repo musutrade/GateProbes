@@ -184,14 +184,6 @@
       "published_release": "https://github.com/musutrade/GateProbes/releases/tag/podman-lifecycle-v0.3.0",
       "compatibility_receipt": "docs/releases/podman-lifecycle-0.3.0-status.md",
       "archived_manifest": "Published plugin.json still declares core_versions [\"0.13.0\"] and packaging-time candidate wording; immutable packaging history, not a current unpublished fact and not edited here."
-    },
-    "rust-lean-formal": {
-      "paths": [
-        "plugins/rust-lean-formal"
-      ],
-      "authority": "formal-verification-facts-only; Core decides requiredness and blocking",
-      "contract_test": "plugins/rust-lean-formal/tests/contract.rs",
-      "status": "unpublished-candidate"
     }
   },
   "inputs": [
@@ -213,7 +205,6 @@
     "plugins/runtime-importer/plugin.json",
     "plugins/docker-lifecycle/plugin.json",
     "plugins/podman-lifecycle/plugin.json",
-    "plugins/rust-lean-formal/plugin.json",
     "protocol/service-check.schema.json"
   ]
 }
