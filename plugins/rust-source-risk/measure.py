@@ -9,8 +9,9 @@ from pathlib import Path
 import subprocess
 
 SCHEMA = 'rust-source-risk/v1'
+TREESITTER_SCHEMA = 'rust-treesitter-line-crap/v1'
 
-def strict_json(path):
+def strict_json_text(text):
     def pairs(items):
         result = {}
         for key, value in items:
@@ -23,8 +24,11 @@ def strict_json(path):
         if abs(result) > 2**53 - 1:
             raise ValueError('unsafe integer')
         return result
-    return json.loads(Path(path).read_text(), object_pairs_hook=pairs, parse_int=integer,
+    return json.loads(text, object_pairs_hook=pairs, parse_int=integer,
                       parse_constant=lambda x: (_ for _ in ()).throw(ValueError(x)))
+
+def strict_json(path):
+    return strict_json_text(Path(path).read_text())
 
 def ratio(numerator, denominator):
     return {'numerator': numerator, 'denominator': denominator} if denominator else None
@@ -228,17 +232,248 @@ def measure(source_root, production_files, llvm_path, ast_binary, target_cfg, co
             })
     return {'schema': SCHEMA, 'functions': results}
 
+def validate_changed_spans(changed_spans):
+    """Validate optional diff-scoped line ranges supplied by Host/Core."""
+    if changed_spans is None:
+        return None
+    if not isinstance(changed_spans, dict):
+        raise ValueError('changed_spans must be an object mapping relative paths to line spans')
+    normalized = {}
+    for relative, spans in sorted(changed_spans.items()):
+        if not isinstance(relative, str):
+            raise ValueError('changed_spans key must be a relative path string')
+        p = Path(relative)
+        if (p.is_absolute() or '..' in p.parts or str(p) != relative or p.suffix != '.rs'
+                or any(c in relative for c in '\\:\x00\n\r')):
+            raise ValueError('noncanonical changed_spans path: ' + relative)
+        if not isinstance(spans, list):
+            raise ValueError('changed_spans entry must be a list of [start_line, end_line] pairs')
+        pairs = []
+        for item in spans:
+            if (not isinstance(item, (list, tuple)) or len(item) != 2
+                    or type(item[0]) is not int or type(item[1]) is not int
+                    or item[0] < 1 or item[1] < item[0]):
+                raise ValueError(f'invalid changed span for {relative}: {item!r}')
+            pairs.append([item[0], item[1]])
+        normalized[relative] = sorted(pairs)
+    return normalized
+
+
+def _spans_intersect(start_line, end_line, spans):
+    return any(low <= end_line and high >= start_line for low, high in spans)
+
+
+def _validated_production_paths(source_root, production_files):
+    root = Path(source_root).resolve(strict=True)
+    paths = {}
+    for relative in production_files:
+        p = Path(relative)
+        if p.is_absolute() or '..' in p.parts or str(p) != relative or p.suffix != '.rs':
+            raise ValueError('noncanonical production source path')
+        path = root / p
+        if path.is_symlink() or not path.resolve(strict=True).is_relative_to(root):
+            raise ValueError('source escapes root')
+        if relative in paths:
+            raise ValueError('duplicate source')
+        paths[relative] = path
+    return root, paths
+
+
+def treesitter_inventories(source_root, production_files, ast_binary, target_cfg=None):
+    """Extract production function inventories via the compiled tree-sitter engine."""
+    _, paths = _validated_production_paths(source_root, production_files)
+    stdin_payload = None
+    extra_args = ['--engine', 'treesitter']
+    if target_cfg is not None:
+        stdin_payload = json.dumps(target_configuration(target_cfg))
+        extra_args.append('--target-cfg')
+    inventories = {}
+    errors = []
+    for relative, path in sorted(paths.items()):
+        result = subprocess.run([str(ast_binary), str(path), *extra_args],
+                                input=stdin_payload, capture_output=True, text=True)
+        if result.returncode == 1:
+            errors.append(f'{relative}: {result.stderr.strip() or "tree-sitter inventory rejected source"}')
+        else:
+            result.check_returncode()
+            inventories[relative] = json.loads(result.stdout)
+    if errors:
+        raise ValueError('tree-sitter inventory failed; no measurements produced:\n' + '\n'.join(errors))
+    return inventories
+
+
+def file_line_coverage_from_regions(source, regions, line_starts=None):
+    """Build per-line hit map from LLVM CodeRegions using innermost-region sweep."""
+    if not regions:
+        return {}
+    if line_starts is None:
+        line_starts = _line_starts(source)
+    starts = defaultdict(list)
+    ends = defaultdict(list)
+    points = set()
+    for a, b, count in regions:
+        if a >= b:
+            continue
+        entry = (a, b, count)
+        starts[a].append(entry)
+        ends[b].append(entry)
+        points.add(a)
+        points.add(b)
+    boundaries = sorted(points)
+    active = []
+    lines = {}
+    for start, end in zip(boundaries, boundaries[1:]):
+        if start in ends:
+            to_remove = set(ends[start])
+            active = [r for r in active if r not in to_remove]
+        if start in starts:
+            active.extend(starts[start])
+        if not active or start == end:
+            continue
+        min_len = min(r[1] - r[0] for r in active)
+        covered = any(r[2] > 0 for r in active if (r[1] - r[0]) == min_len)
+        cursor = start
+        for fragment in source[start:end].splitlines(keepends=True):
+            if fragment.strip():
+                line = bisect_right(line_starts, cursor)
+                lines[line] = lines.get(line, False) or covered
+            cursor += len(fragment)
+    return lines
+
+
+def extract_file_line_hits(llvm, inventories, root, native_root):
+    """Parse LLVM JSON 3.1.0 CodeRegions into per-file executable line hit maps."""
+    if llvm.get('type') != 'llvm.coverage.json.export' or llvm.get('version') != '3.1.0':
+        raise ValueError('unsupported LLVM source coverage format')
+    paths = {}
+    sources_bytes = {}
+    line_starts_map = {}
+    for relative in inventories:
+        paths[str(native_root / relative)] = relative
+        paths[str((native_root / relative).resolve())] = relative
+        data = (root / relative).read_bytes()
+        sources_bytes[relative] = data
+        line_starts_map[relative] = _line_starts(data)
+    data_units = llvm.get('data')
+    if not isinstance(data_units, list):
+        raise ValueError('invalid LLVM export data')
+    per_file_regions = defaultdict(dict)
+    for unit in data_units:
+        if not isinstance(unit, dict) or not isinstance(unit.get('functions'), list):
+            raise ValueError('invalid LLVM export unit')
+        for function in unit['functions']:
+            if (not isinstance(function, dict)
+                    or not isinstance(function.get('filenames'), list)
+                    or not isinstance(function.get('regions'), list)):
+                raise ValueError('invalid LLVM function record')
+            filenames = function['filenames']
+            for region in function['regions']:
+                if len(region) != 8 or any(type(v) is not int or v < 0 for v in region):
+                    raise ValueError('invalid native region')
+                sl, sc, el, ec, count, file_id, _expanded_id, kind = region
+                if file_id >= len(filenames):
+                    raise ValueError('invalid native file index')
+                if kind != 0:
+                    continue  # Only executable CodeRegion contributes to line coverage.
+                relative = paths.get(filenames[file_id])
+                if relative is None:
+                    continue
+                src = sources_bytes[relative]
+                a = point_offset(src, [sl, sc])
+                b = point_offset(src, [el, ec])
+                if a >= b:
+                    continue
+                bucket = per_file_regions[relative]
+                bucket[a, b] = max(bucket.get((a, b), 0), count)
+    file_lines = {}
+    for relative in inventories:
+        merged = [(a, b, count) for (a, b), count in per_file_regions[relative].items()]
+        file_lines[relative] = file_line_coverage_from_regions(
+            sources_bytes[relative], merged, line_starts=line_starts_map[relative]
+        )
+    digests = {rel: hashlib.sha256(data).hexdigest() for rel, data in sources_bytes.items()}
+    return file_lines, digests
+
+
+def measure_treesitter(source_root, production_files, llvm_path, ast_binary, target_cfg,
+                       coverage_root=None, changed_spans=None):
+    """Measure functions using Tree-sitter complexity and LLVM JSON 3.1.0 line ranges."""
+    root = Path(source_root).resolve(strict=True)
+    native_root = Path(coverage_root or root)
+    spans_filter = validate_changed_spans(changed_spans)
+    inventories = treesitter_inventories(root, production_files, ast_binary, target_cfg)
+    llvm = strict_json(llvm_path)
+    file_lines, digests = extract_file_line_hits(llvm, inventories, root, native_root)
+    results = []
+    for relative, functions in inventories.items():
+        file_hits = file_lines.get(relative, {})
+        file_spans = None if spans_filter is None else spans_filter.get(relative, [])
+        for f in functions:
+            if file_spans is not None and not _spans_intersect(f['start_line'], f['end_line'], file_spans):
+                continue
+            hits = [hit for line, hit in file_hits.items() if f['start_line'] <= line <= f['end_line']]
+            total = len(hits)
+            covered = sum(1 for hit in hits if hit)
+            results.append({
+                'source': relative,
+                'source_sha256': digests[relative],
+                **f,
+                'coverage.line': ratio(covered, total),
+                'coverage.function': ratio(1 if covered > 0 else 0, 1) if total else None,
+                'risk.crap': crap(f['complexity'], covered, total),
+            })
+    return {'schema': TREESITTER_SCHEMA, 'functions': results}
+
+
+def measure_treesitter_complexity_only(source_root, production_files, ast_binary,
+                                       target_cfg=None, changed_spans=None):
+    """Measure Tree-sitter cyclomatic complexity only (zero compile, no coverage)."""
+    root = Path(source_root).resolve(strict=True)
+    spans_filter = validate_changed_spans(changed_spans)
+    inventories = treesitter_inventories(root, production_files, ast_binary, target_cfg)
+    results = []
+    for relative, functions in inventories.items():
+        digest = hashlib.sha256((root / relative).read_bytes()).hexdigest()
+        file_spans = None if spans_filter is None else spans_filter.get(relative, [])
+        for f in functions:
+            if file_spans is not None and not _spans_intersect(f['start_line'], f['end_line'], file_spans):
+                continue
+            results.append({
+                'source': relative,
+                'source_sha256': digest,
+                **f,
+                'coverage.line': None,
+                'coverage.function': None,
+                'risk.crap': None,
+            })
+    return {'schema': TREESITTER_SCHEMA, 'functions': results}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--source-root', required=True)
     parser.add_argument('--source', action='append', required=True)
-    parser.add_argument('--llvm-json', required=True)
+    parser.add_argument('--llvm-json')
     parser.add_argument('--ast-binary', required=True)
     parser.add_argument('--target-config', required=True)
+    parser.add_argument('--engine', choices=['syn', 'treesitter'], default='syn')
+    parser.add_argument('--changed-spans')
     parser.add_argument('--output', required=True)
     args = parser.parse_args()
-    result = measure(args.source_root, args.source, args.llvm_json, args.ast_binary,
-                     strict_json(args.target_config))
+    target_cfg = strict_json(args.target_config)
+    if args.engine == 'treesitter':
+        changed = strict_json(args.changed_spans) if args.changed_spans else None
+        if args.llvm_json:
+            result = measure_treesitter(args.source_root, args.source, args.llvm_json,
+                                        args.ast_binary, target_cfg, changed_spans=changed)
+        else:
+            result = measure_treesitter_complexity_only(args.source_root, args.source,
+                                                        args.ast_binary, target_cfg,
+                                                        changed_spans=changed)
+    else:
+        if not args.llvm_json:
+            raise ValueError('--llvm-json is required for syn engine')
+        result = measure(args.source_root, args.source, args.llvm_json, args.ast_binary, target_cfg)
     Path(args.output).write_text(json.dumps(result, indent=2) + '\n')
 
 if __name__ == '__main__':

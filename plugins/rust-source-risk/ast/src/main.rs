@@ -2,6 +2,7 @@ mod configuration;
 mod error_metadata;
 mod macros;
 mod select;
+mod treesitter;
 
 use configuration::{Configuration, TargetConfiguration};
 use proc_macro2::Span;
@@ -459,27 +460,70 @@ fn inventory_with_target(
     Ok(visitor.functions)
 }
 fn main() {
-    let result = (|| -> Result<(), String> {
-        let mut args = std::env::args().skip(1);
-        let path = args.next().ok_or("expected Rust source path")?;
-        if args.next().as_deref() != Some("--target-cfg") || args.next().is_some() {
-            return Err("expected --target-cfg and one JSON target configuration on stdin".into());
-        }
-        let target: TargetConfiguration = serde_json::from_reader(std::io::stdin())
-            .map_err(|e| format!("invalid target configuration: {e}"))?;
-        let target = target.canonical()?;
-        let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        println!(
-            "{}",
-            serde_json::to_string(&inventory_with_target(&source, &target)?)
-                .map_err(|e| e.to_string())?
-        );
-        Ok(())
-    })();
+    let result = run_cli();
     if let Err(e) = result {
         eprintln!("{e}");
         std::process::exit(1);
     }
+}
+
+fn run_cli() -> Result<(), String> {
+    let mut path: Option<String> = None;
+    let mut engine = "syn".to_string();
+    let mut target_cfg = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--target-cfg" => target_cfg = true,
+            "--engine" => {
+                engine = args.next().ok_or("expected value after --engine")?;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unsupported flag: {other}"));
+            }
+            other => {
+                if path.is_some() {
+                    return Err(format!("unexpected positional argument: {other}"));
+                }
+                path = Some(other.to_string());
+            }
+        }
+    }
+    let path = path.ok_or("expected Rust source path")?;
+    let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    match engine.as_str() {
+        "syn" => {
+            if !target_cfg {
+                return Err(
+                    "expected --target-cfg and one JSON target configuration on stdin".into(),
+                );
+            }
+            let target = read_target_cfg()?;
+            let rows = inventory_with_target(&source, &target)?;
+            println!(
+                "{}",
+                serde_json::to_string(&rows).map_err(|e| e.to_string())?
+            );
+        }
+        "treesitter" => {
+            if target_cfg {
+                let _ = read_target_cfg()?;
+            }
+            let rows = treesitter::inventory(&source)?;
+            println!(
+                "{}",
+                serde_json::to_string(&rows).map_err(|e| e.to_string())?
+            );
+        }
+        other => return Err(format!("unsupported engine: {other}")),
+    }
+    Ok(())
+}
+
+fn read_target_cfg() -> Result<TargetConfiguration, String> {
+    let target: TargetConfiguration = serde_json::from_reader(std::io::stdin())
+        .map_err(|e| format!("invalid target configuration: {e}"))?;
+    target.canonical()
 }
 #[cfg(test)]
 fn inventory(source: &str) -> Result<Vec<Callable>, String> {

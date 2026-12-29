@@ -409,6 +409,80 @@ This change does not broaden accepted Rust syntax, change coverage/CRAP formulas
 or lower thresholds. The new version and implementation digest require an
 explicit host binding update; existing signed captures retain their old identity.
 
+## Tree-sitter line-range CRAP (`rust-treesitter-line-crap-v1`)
+
+In addition to the immutable v0.3.0 `rust-source-function-risk` (`syn` /
+`rust-explicit-decisions` / exact-anchor `cargo-llvm-cov`) series, this plugin
+now provides a distinct **`rust-treesitter-line-crap-v1`** measurement series
+(Core series-name regex `^[a-z][a-z0-9._-]*$`) designed for large multi-crate
+Rust workspaces (with proc-macros, `build.rs`, arbitrary `#[cfg(...)]`, and
+diff-scoped incremental checks).
+
+> **Strict non-interchangeability**: `rust-treesitter-line-crap-v1` uses a
+> separate series name, `rust-treesitter-decisions/v1` complexity rule (nested
+> closures folded into their enclosing function), and LLVM JSON 3.1.0 line-range
+> aggregation (`llvm-json-line-range/v1`). Its numbers and series IDs are **not**
+> interchangeable with `rust-source-function-risk`, `rust-measure`, or MIR CC
+> series, and historical 0.2.0 / 0.3.0 baselines are never relabeled.
+
+### Complexity engine (`--engine treesitter`)
+
+`harness-gate-rust-source-inventory` keeps its default `syn` engine unchanged
+and adds `--engine treesitter` (compiled statically with `tree-sitter` and
+`tree-sitter-rust`, zero external CLI download, zero macro allowlist):
+
+- Extracts production functions, methods (`Type::method`, `<Type as Trait>::method`),
+  and default trait methods (`Trait::method`) with `{name, qualified_name, kind,
+  start, end, start_line, end_line, complexity, asynchronous, excluded_test}`.
+- Starts each function at 1 and folds nested closure, async-block, and nested
+  helper decisions into the enclosing function (`if`/`if let`/`else if`, `for`,
+  `while`/`while let`, `?`, `&&`, `||`, `let ... else`, `max(match arms - 1, 0)`,
+  and match arm guards; unconditional `loop` adds 0).
+- Excludes `#[cfg(test)]` / `#[cfg(all(..., test, ...))]` modules/items,
+  `#![cfg(test)]` files/modules, and `#[test]` / `#[*::test]` / `#[rstest]`
+  functions while accepting arbitrary macros (`sqlx::query!`, `clap::Parser`,
+  `tokio::select!`, `thiserror::Error`, custom `macro_rules!`), arbitrary
+  `#[cfg(...)]`, and diverging `-> !` functions without an allowlist.
+
+### Capture modes (`capture.py`)
+
+`capture.py` keeps `--mode llvm-cov` as the unchanged default and adds:
+
+- `--mode targeted`: instruments only explicitly selected workspace crates via
+  `cargo rustc -p <pkg> --lib --profile test -- -C instrument-coverage` (single
+  library crate) or a temporary `RUSTC_WORKSPACE_WRAPPER` targeting `--package`
+  / `--lib-package` crates (cross-crate workspaces, leaving third-party
+  dependencies uninstrumented), merges `.profraw` via `llvm-profdata`, and
+  exports LLVM JSON 3.1.0 via `llvm-cov export -format=text`.
+- `--mode complexity-only`: zero-compile capture skipping Cargo and LLVM
+  completely. Declares and emits `complexity.cyclomatic` (`supported`) aligned
+  with `requested_capabilities` / Core bindings (or reports coverage/CRAP as
+  `not_applicable` with reason `complexity-only capture mode` if all four
+  capabilities are explicitly requested).
+- `--changed-spans <JSON_PATH_OR_OBJECT>`: optional Host/Core-supplied map of
+  `{ "relative/path.rs": [[start_line, end_line], ...] }` restricting measured
+  functions to those intersecting the changed line spans.
+- `--cache-dir <DIR>`: deterministic fingerprint cache for `--mode targeted`
+  keyed by source, transitive workspace package closure (manifests, `Cargo.lock`,
+  `.cargo/config*`, `build.rs`, `tests/*.rs`, and package `.rs` files),
+  target-cfg, tool, and implementation SHA-256s. Every cached object and
+  `.profraw` is SHA-256 re-verified before reuse (tamper, corruption, overlap,
+  or symlink entries fail closed) and `llvm-profdata` + `llvm-cov export` are
+  always re-executed on collection.
+
+### Line-range LLVM JSON 3.1.0 & exact rational CRAP
+
+`measure.py` parses LLVM JSON 3.1.0 (`llvm.coverage.json.export`, `3.1.0`)
+executable `CodeRegion` (`kind == 0`) records with innermost-region precedence
+per file (never regex-parsing `llvm-cov show` text) and aggregates hits over
+each function's `[start_line, end_line]`. `risk.crap` is computed with exact
+Python `Fraction` arithmetic (`{"type": "rational", "numerator": ..., "denominator": ...}`).
+Functions with zero mapped executable lines (for example inactive `#[cfg(...)]`
+functions) report `coverage.line`, `coverage.function`, and `risk.crap` as
+`not_applicable` without aborting the crate. The collector emits raw facts and
+evidence only; Harness-Gate Core retains all thresholds and PASS/FAIL policy
+authority.
+
 ## Stable distribution boundary
 
 The 0.2.0 identity does not change measurement algorithms or toolchain pins; it adds the recorded target configuration to the series identity and supports the conditional-compilation subset above. `coverage.region` retains its documented exact source-region meaning; it is not branch coverage or MIR cleanup coverage. The historical archive's README and manifest say v0.6.0; the repository's static release contract actually pinned Core v0.7.1 (`docs/ownership.json`). Neither statement is a full Core 0.14.1 consumer gate. The separate current-consumer acceptance above uses published Core 0.14.1 and the immutable 0.2.0 archive. `release-gated` identifies this release-controlled distribution, not a production isolation/signing service. Linux x86_64 is the accepted distribution scope; previous RC evidence remains historical.
