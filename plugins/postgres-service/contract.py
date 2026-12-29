@@ -15,6 +15,7 @@ import tempfile
 import tomllib
 
 HERE = Path(__file__).resolve().parent
+PLUGIN_VERSION = json.loads((HERE / 'plugin.json').read_text())['version']
 
 
 def digest(path):
@@ -34,7 +35,7 @@ def run(argv, cwd, env, success=True):
 def accept(binary, core, *, health_program=None):
     binary, core = binary.resolve(), core.resolve()
     identity = run([binary, '--version'], HERE, os.environ).stdout.strip()
-    assert identity == 'gateprobes-postgres 0.1.1', identity
+    assert identity == f'gateprobes-postgres {PLUGIN_VERSION}', identity
     before = digest(core)
     rows = []
     with tempfile.TemporaryDirectory(prefix='postgres-contract-') as directory:

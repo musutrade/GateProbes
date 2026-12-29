@@ -42,8 +42,12 @@ pub fn get(
         return Err("native read-only route rejected");
     }
     let socket = socket_identity::SocketIdentity::verify(context)?;
-    let reply = http::exchange(&socket, path, deadline, cancelled)?;
+    let reply = http::exchange(&socket, "GET", path, &[], deadline, cancelled)?;
     Ok((reply.status, reply.body))
+}
+/// Rejects duplicate JSON keys and non-object payloads during initial dispatch.
+pub fn parse_unique_object(bytes: &[u8]) -> Result<serde_json::Value> {
+    lifecycle::json::document(bytes)
 }
 /// Fixed transport composition. Returns read-only evidence, never installation,
 /// freshness, lease or mutation authority. One deadline covers all three GETs.

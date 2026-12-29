@@ -611,3 +611,253 @@ fn cancellation_before_dispatch_returns_unknown_without_connecting() {
     assert!(matches!(response.outcome, Outcome::Unknown { .. }));
     assert!(response.observations.is_none());
 }
+
+#[test]
+fn create_rejects_mismatched_image_id_on_inspect() {
+    let operation = Operation::Create {
+        name: "fixture".into(),
+        image_id: format!("sha256:{}", "e".repeat(64)),
+        labels: vec![],
+        environment: vec![],
+        container_port: 8080,
+        command: Some(vec!["sleep".into(), "60".into()]),
+    };
+    let fixture = fixture(operation, 8080);
+    let expected = fixture.request.canonical_bytes().unwrap();
+    let config = memory(&fixture.config);
+    let expected_file = memory(&expected);
+    let (tx, rx) = mpsc::channel();
+    let listener = listen(&fixture.socket);
+    let mut wrong_image: serde_json::Value =
+        serde_json::from_slice(&inspect_body("created")).unwrap();
+    wrong_image["Image"] = "f".repeat(64).into();
+    let steps = vec![
+        ("GET".into(), "/v5.7.0/libpod/info".into(), 200, info_body()),
+        (
+            "POST".into(),
+            "/v5.7.0/libpod/containers/create".into(),
+            201,
+            serde_json::to_vec(&serde_json::json!({"Id":id(),"Warnings":[]})).unwrap(),
+        ),
+        (
+            "GET".into(),
+            format!("/v5.7.0/libpod/containers/{}/json", id()),
+            200,
+            serde_json::to_vec(&wrong_image).unwrap(),
+        ),
+    ];
+    let server = thread::spawn(move || serve(listener, steps, tx));
+    let response = execute(
+        &config,
+        &expected_file,
+        &expected,
+        Duration::from_secs(5),
+        || false,
+    )
+    .unwrap();
+    assert!(matches!(response.outcome, Outcome::Unknown { .. }));
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.join().unwrap();
+}
+
+fn health_pending_steps(exec: &str) -> Vec<(String, String, u16, Vec<u8>)> {
+    vec![
+        ("GET".into(), "/v5.7.0/libpod/info".into(), 200, info_body()),
+        (
+            "GET".into(),
+            format!("/v5.7.0/libpod/containers/{}/json", id()),
+            200,
+            inspect_body("running"),
+        ),
+        (
+            "POST".into(),
+            format!("/v5.7.0/libpod/containers/{}/exec", id()),
+            201,
+            serde_json::to_vec(&serde_json::json!({"Id":exec})).unwrap(),
+        ),
+        (
+            "POST".into(),
+            format!("/v5.7.0/libpod/exec/{exec}/start"),
+            200,
+            Vec::new(),
+        ),
+        (
+            "GET".into(),
+            format!("/v5.7.0/libpod/exec/{exec}/json"),
+            200,
+            serde_json::to_vec(&serde_json::json!({
+                "ID": exec,
+                "ContainerID": id(),
+                "CanRemove": false,
+                "Running": true,
+                "ExitCode": 0,
+                "OpenStdin": false,
+                "OpenStdout": false,
+                "OpenStderr": false,
+                "ProcessConfig": {"entrypoint":"/bin/true","arguments":null,"privileged":false,"tty":false,"user":""}
+            }))
+            .unwrap(),
+        ),
+    ]
+}
+
+#[test]
+fn health_poll_clamps_sleep_to_deadline_and_observes_cancellation() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let exec = "b".repeat(64);
+    let op = Operation::HealthExec {
+        target: target(),
+        argv: vec!["/bin/true".into()],
+        timeout_ms: 25,
+    };
+    let f = fixture(op, 8080);
+    let expected = f.request.canonical_bytes().unwrap();
+    let config = memory(&f.config);
+    let expected_file = memory(&expected);
+    let (tx, rx) = mpsc::channel();
+    let listener = listen(&f.socket);
+    let steps = health_pending_steps(&exec);
+    let server = thread::spawn(move || serve(listener, steps, tx));
+    let start = std::time::Instant::now();
+    let response = execute(
+        &config,
+        &expected_file,
+        &expected,
+        Duration::from_secs(5),
+        || false,
+    )
+    .unwrap();
+    let elapsed = start.elapsed();
+    assert!(matches!(response.outcome, Outcome::Unknown { .. }));
+    assert!(elapsed < Duration::from_millis(95), "{elapsed:?}");
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.join().unwrap();
+
+    let op = Operation::HealthExec {
+        target: target(),
+        argv: vec!["/bin/true".into()],
+        timeout_ms: 2000,
+    };
+    let f = fixture(op, 8080);
+    let expected = f.request.canonical_bytes().unwrap();
+    let config = memory(&f.config);
+    let expected_file = memory(&expected);
+    let (tx, rx) = mpsc::channel();
+    let listener = listen(&f.socket);
+    let steps = health_pending_steps(&exec);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let server_cancel = cancelled.clone();
+    let server = thread::spawn(move || {
+        serve(listener, steps, tx);
+        server_cancel.store(true, Ordering::SeqCst);
+    });
+    let start = std::time::Instant::now();
+    let response = execute(
+        &config,
+        &expected_file,
+        &expected,
+        Duration::from_secs(5),
+        || cancelled.load(Ordering::SeqCst),
+    )
+    .unwrap();
+    let elapsed = start.elapsed();
+    assert!(matches!(response.outcome, Outcome::Unknown { .. }));
+    assert!(elapsed < Duration::from_millis(95), "{elapsed:?}");
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn final_operate_boundary_rejects_cancellation_expiry_and_observation_change() {
+    use super::adapter::finish_operate;
+    use gatehouse_runtime_protocol::lifecycle::wire::Observation;
+    let f = fixture(Operation::Remove { target: target() }, 8080);
+    let obs = Observation {
+        api_version: "5.7.0".into(),
+        server_version: "5.7.0".into(),
+        daemon_id: "fixture-host".into(),
+    };
+    let future = std::time::Instant::now() + Duration::from_secs(5);
+    assert!(finish_operate(
+        &f.request,
+        Outcome::Removed,
+        obs.clone(),
+        obs.clone(),
+        future,
+        &|| true
+    )
+    .is_err());
+    assert!(finish_operate(
+        &f.request,
+        Outcome::Removed,
+        obs.clone(),
+        obs.clone(),
+        std::time::Instant::now(),
+        &|| false
+    )
+    .is_err());
+    let mut changed = obs.clone();
+    changed.daemon_id = "other-host".into();
+    assert!(finish_operate(
+        &f.request,
+        Outcome::Removed,
+        obs.clone(),
+        changed,
+        future,
+        &|| false
+    )
+    .is_err());
+    assert!(finish_operate(
+        &f.request,
+        Outcome::Removed,
+        obs.clone(),
+        obs,
+        future,
+        &|| false
+    )
+    .is_ok());
+}
+
+#[test]
+fn lifecycle_pathname_swap_at_connect_uses_held_inode_and_sends_no_request() {
+    use crate::{http, socket_identity::SocketIdentity};
+    use std::cell::RefCell;
+    let f = fixture(Operation::Status { target: target() }, 8080);
+    let listener = listen(&f.socket);
+    listener.set_nonblocking(true).unwrap();
+    let socket = SocketIdentity::verify_binding(&f.request.binding.engine_binding).unwrap();
+    assert!(socket.path().starts_with("/proc/self/fd/"));
+    let replacement = RefCell::new(None);
+    let result = http::exchange_with_config(
+        &f.request.binding.engine_binding,
+        &socket,
+        "GET",
+        "/v5.7.0/libpod/info",
+        &[],
+        std::time::Instant::now() + Duration::from_secs(1),
+        &|| {
+            if replacement.borrow().is_none() {
+                fs::rename(&f.socket, f.socket.with_extension("old")).unwrap();
+                let other = listen(&f.socket);
+                other.set_nonblocking(true).unwrap();
+                *replacement.borrow_mut() = Some(other);
+            }
+            false
+        },
+    );
+    assert!(result.is_err());
+    assert!(replacement.borrow().as_ref().unwrap().accept().is_err());
+    let (mut old_stream, _) = listener.accept().expect("held inode received connection");
+    old_stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut byte = [0];
+    assert_eq!(
+        old_stream.read(&mut byte).unwrap(),
+        0,
+        "revalidation must reject before sending HTTP"
+    );
+}

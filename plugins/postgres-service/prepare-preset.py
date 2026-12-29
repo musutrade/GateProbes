@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+PLUGIN_VERSION = json.loads((HERE / 'plugin.json').read_text())['version']
 
 
 def prepare(binary: Path, source: Path, output: Path) -> dict:
@@ -20,7 +21,7 @@ def prepare(binary: Path, source: Path, output: Path) -> dict:
         raise ValueError('output must be a new directory; retain the old catalog')
     identity = subprocess.run([str(binary), '--version'], check=True, capture_output=True,
                               text=True).stdout.strip()
-    if identity != 'gateprobes-postgres 0.1.1':
+    if identity != f'gateprobes-postgres {PLUGIN_VERSION}':
         raise ValueError('unsupported installed plugin identity')
     before = hashlib.sha256(binary.read_bytes()).hexdigest()
     catalog = json.loads((source / 'catalog.json').read_text())

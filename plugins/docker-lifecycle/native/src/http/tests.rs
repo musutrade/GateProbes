@@ -186,6 +186,48 @@ fn chunked_transport_accepts_complete_body_and_rejects_ambiguity() {
     }
 }
 
+#[test]
+fn pathname_swap_at_connect_uses_held_inode_and_sends_no_request() {
+    use std::cell::RefCell;
+    let d = dir();
+    let path = d.path().join("engine.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let c = config(&path);
+    let socket = SocketIdentity::verify(&c).unwrap();
+    assert!(socket.path().starts_with("/proc/self/fd/"));
+    let replacement = RefCell::new(None);
+    let result = exchange(
+        &c,
+        &socket,
+        "GET",
+        "/version",
+        &[],
+        Instant::now() + Duration::from_secs(1),
+        &|| {
+            if replacement.borrow().is_none() {
+                fs::rename(&path, path.with_extension("old")).unwrap();
+                let other = UnixListener::bind(&path).unwrap();
+                other.set_nonblocking(true).unwrap();
+                *replacement.borrow_mut() = Some(other);
+            }
+            false
+        },
+    );
+    assert!(result.is_err());
+    assert!(replacement.borrow().as_ref().unwrap().accept().is_err());
+    let (mut old_stream, _) = listener.accept().expect("held inode received connection");
+    old_stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut byte = [0];
+    assert_eq!(
+        old_stream.read(&mut byte).unwrap(),
+        0,
+        "revalidation must reject before sending HTTP"
+    );
+}
+
 #[cfg(feature = "real-engine-tests")]
 #[test]
 fn explicit_real_engine_readonly_version_and_info() {

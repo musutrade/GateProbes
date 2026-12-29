@@ -11,6 +11,55 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+struct Dir(*mut libc::DIR);
+
+#[cfg(target_os = "linux")]
+impl Drop for Dir {
+    fn drop(&mut self) {
+        unsafe {
+            libc::closedir(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_fd_entry(entry: *const libc::dirent) -> Result<Option<i32>, ()> {
+    let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+    if matches!(name, b"." | b"..") {
+        return Ok(None);
+    }
+    std::str::from_utf8(name)
+        .ok()
+        .and_then(|s| s.parse::<i32>().ok())
+        .map(Some)
+        .ok_or(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_inherited_fds() -> Result<(), ()> {
+    let raw = unsafe { libc::opendir(c"/proc/self/fd".as_ptr()) };
+    if raw.is_null() {
+        return Err(());
+    }
+    let dir = Dir(raw);
+    let self_fd = unsafe { libc::dirfd(dir.0) };
+    if self_fd < 0 {
+        return Err(());
+    }
+    loop {
+        let entry = unsafe { libc::readdir(dir.0) };
+        if entry.is_null() {
+            return Ok(());
+        }
+        if let Some(fd) = parse_fd_entry(entry)? {
+            if fd != self_fd && !(0..=4).contains(&fd) {
+                return Err(());
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn entry() -> Result<(), ()> {
     use std::{
         fs::File,
@@ -18,6 +67,10 @@ fn entry() -> Result<(), ()> {
         os::fd::FromRawFd,
         time::Duration,
     };
+    if std::env::args_os().count() != 1 {
+        return Err(());
+    }
+    check_inherited_fds()?;
     let mut input = Vec::new();
     std::io::stdin()
         .take(65_537)
@@ -50,5 +103,7 @@ fn entry() -> Result<(), ()> {
     if bytes.len() > 65_536 {
         return Err(());
     }
-    std::io::stdout().write_all(&bytes).map_err(|_| ())
+    let mut stdout = std::io::stdout();
+    stdout.write_all(&bytes).map_err(|_| ())?;
+    stdout.flush().map_err(|_| ())
 }

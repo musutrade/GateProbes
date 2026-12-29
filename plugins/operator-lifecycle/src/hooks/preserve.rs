@@ -1,9 +1,12 @@
-//! Preservation instead of deletion for hook and lock objects (issue #92).
+//! Preservation instead of deletion for hook and contested lock objects (issue #92).
 //!
-//! On Unix every mutating path moves the object into a private backup directory
-//! and never unlinks it. An object that is not the exact managed one is restored
-//! no-clobber through a hard link, or retained in the backup when restore would
-//! clobber. Holding the creation-time file handle keeps the inode alive, so a
+//! On Unix every mutating hook path moves the object into a private backup
+//! directory and never unlinks it. An object that is not the exact managed one
+//! is restored no-clobber through a hard link, or retained in the backup when
+//! restore would clobber. Clean lock releases isolate and verify our own empty
+//! lock inode before removing the temporary staging directory so repeated runs
+//! do not exhaust `MAX_SCAN_ENTRIES`; contested or modified locks remain
+//! preserved. Holding the creation-time file handle keeps the inode alive, so a
 //! writer that opened the object before isolation keeps its data.
 //!
 //! The 16 KiB constant is an inspection read cap, not a bound on how large a
@@ -112,17 +115,17 @@ struct Backup {
 #[cfg(unix)]
 fn backup_directory(parent: &Path) -> Result<Backup> {
     // `tempfile` creates the directory with an atomic 0700 mode (mkdtemp) and a
-    // random name; keeping it prevents its Drop from deleting the backup.
+    // random name; only keep it after verifying directory type and permissions.
     let mut builder = tempfile::Builder::new();
     builder.prefix(BACKUP_PREFIX);
     {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    let dir = builder
+    let temp = builder
         .tempdir_in(parent)
-        .with_context(|| format!("create private preservation directory in {parent:?}"))?
-        .keep();
+        .with_context(|| format!("create private preservation directory in {parent:?}"))?;
+    let dir = temp.path().to_path_buf();
     let meta = fs::symlink_metadata(&dir)
         .with_context(|| format!("inspect preservation directory {dir:?}"))?;
     ensure!(
@@ -137,6 +140,7 @@ fn backup_directory(parent: &Path) -> Result<Backup> {
             "preservation directory {dir:?} is not private"
         );
     }
+    let dir = temp.keep();
     Ok(Backup {
         object: dir.join("object"),
         dir,
@@ -154,8 +158,9 @@ fn isolate(path: &Path) -> Result<Backup> {
             backup.object
         ),
         Err(error) => {
+            let _ = fs::remove_dir(&backup.dir);
             return Err(error)
-                .with_context(|| format!("inspect preservation target {:?}", backup.object))
+                .with_context(|| format!("inspect preservation target {:?}", backup.object));
         }
     }
     #[cfg(test)]
@@ -164,18 +169,39 @@ fn isolate(path: &Path) -> Result<Backup> {
             hook(path);
         }
     });
-    fs::rename(path, &backup.object).with_context(|| {
-        format!(
-            "isolate {path:?} into preservation object {:?}",
-            backup.object
-        )
-    })?;
+    if let Err(error) = fs::rename(path, &backup.object) {
+        let _ = fs::remove_dir(&backup.dir);
+        return Err(error).with_context(|| {
+            format!(
+                "isolate {path:?} into preservation object {:?}",
+                backup.object
+            )
+        });
+    }
     Ok(backup)
 }
 
+#[cfg(unix)]
+fn read_preserved_bytes(path: &Path, meta: &fs::Metadata) -> Result<Vec<u8>> {
+    let file = crate::open_readonly_nofollow(path)
+        .with_context(|| format!("read preserved object {path:?}"))?;
+    let file_meta = file
+        .metadata()
+        .with_context(|| format!("inspect preserved object {path:?}"))?;
+    ensure!(
+        file_meta.is_file() && same_identity(meta, &file_meta),
+        "preserved object {path:?} changed during inspection"
+    );
+    let mut bytes = Vec::new();
+    file.take(INSPECT_CAP)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read preserved object {path:?}"))?;
+    Ok(bytes)
+}
+
 /// Returns `None` when the isolated object is exactly the held one, otherwise a
-/// reason. Only an exact match may free the source path, and even then the inode
-/// stays in the backup.
+/// reason. Only an exact match may free the source path; hooks stay in the
+/// backup while clean lock releases remove their own empty staging object.
 #[cfg(unix)]
 fn staged_mismatch(
     backup: &Backup,
@@ -202,13 +228,7 @@ fn staged_mismatch(
             if meta.len() != content.len() as u64 {
                 return Ok(Some("modified"));
             }
-            let mut bytes = Vec::new();
-            fs::File::open(&backup.object)
-                .with_context(|| format!("read preserved object {:?}", backup.object))?
-                .take(INSPECT_CAP)
-                .read_to_end(&mut bytes)
-                .with_context(|| format!("read preserved object {:?}", backup.object))?;
-            if bytes != content {
+            if read_preserved_bytes(&backup.object, &meta)? != content {
                 return Ok(Some("modified"));
             }
         }
@@ -280,6 +300,15 @@ pub(crate) fn retire(path: &Path, _content: &[u8], held: &fs::Metadata) -> Resul
 }
 
 #[cfg(unix)]
+fn cleanup_released_lock(backup: &Backup) -> Result<()> {
+    fs::remove_file(&backup.object)
+        .with_context(|| format!("remove released lifecycle lock {:?}", backup.object))?;
+    fs::remove_dir(&backup.dir)
+        .with_context(|| format!("remove empty lock staging directory {:?}", backup.dir))?;
+    Ok(())
+}
+
+#[cfg(unix)]
 pub(crate) fn release_lock(
     path: &Path,
     held: &fs::Metadata,
@@ -305,9 +334,10 @@ pub(crate) fn release_lock(
         )
     })?;
     match staged_mismatch(&backup, &handle_meta, None)? {
-        None => Ok(LockRelease::Released {
-            backup: Some(backup.dir),
-        }),
+        None => {
+            cleanup_released_lock(&backup)?;
+            Ok(LockRelease::Released { backup: None })
+        }
         Some(reason) => {
             // std has no no-clobber directory restore; keep it for manual recovery.
             let restored = if reason == "directory" {
@@ -743,7 +773,8 @@ mod tests {
             .unwrap();
         let old_identity = old.metadata().unwrap();
         let release = release_lock(&path, &old_identity, &old).unwrap();
-        assert!(matches!(release, LockRelease::Released { backup: Some(_) }));
+        assert_eq!(release, LockRelease::Released { backup: None });
+        assert!(discover(root.path()).unwrap().is_empty());
         let new = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -753,6 +784,62 @@ mod tests {
         assert!(matches!(stale, LockRelease::LeftForeign { .. }));
         assert!(path.exists());
         drop(new);
+    }
+
+    #[test]
+    fn isolate_cleans_up_empty_temp_dir_on_rename_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("nonexistent-hook");
+        assert!(isolate(&missing).is_err());
+        assert!(
+            discover(root.path()).unwrap().is_empty(),
+            "failed rename must not leak an empty preservation directory"
+        );
+    }
+
+    #[test]
+    fn repeated_clean_lock_releases_never_hit_scan_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".harness-gate-hooks.lock");
+        for _ in 0..(MAX_SCAN_ENTRIES + 50) {
+            let handle = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            let identity = handle.metadata().unwrap();
+            let release = release_lock(&path, &identity, &handle).unwrap();
+            assert_eq!(release, LockRelease::Released { backup: None });
+            drop(handle);
+        }
+        assert!(discover(root.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn lock_release_preserves_modified_lock_content() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".harness-gate-hooks.lock");
+        let mut handle = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let identity = handle.metadata().unwrap();
+        handle.write_all(b"written to lock").unwrap();
+        handle.sync_all().unwrap();
+        let release = release_lock(&path, &identity, &handle).unwrap();
+        let LockRelease::LostOwnership {
+            backup,
+            reason,
+            restored,
+        } = release
+        else {
+            panic!("expected lost ownership on modified lock, got {release:?}");
+        };
+        assert_eq!(reason, "modified");
+        assert!(restored);
+        assert_eq!(fs::read(&path).unwrap(), b"written to lock");
+        assert_eq!(fs::read(backup.join("object")).unwrap(), b"written to lock");
     }
 
     #[test]

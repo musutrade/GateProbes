@@ -604,8 +604,8 @@ mod tests {
             b"foreign editor content"
         );
         let objects = backup_objects(&hooks);
-        // pre-commit backup, pre-push backup and the released lock backup.
-        assert_eq!(objects.len(), 3, "removed hook, preserved hook and lock");
+        // pre-commit backup and pre-push preserved backup; clean lock release leaves no residue.
+        assert_eq!(objects.len(), 2, "removed hook and preserved hook");
         assert!(objects
             .iter()
             .any(|path| std::fs::read(path).unwrap() == HOOKS[0].1.as_bytes()));
@@ -629,6 +629,30 @@ mod tests {
             !output_contains("Managed hooks removed"),
             "success must not be reported for a partial uninstall"
         );
+        take_output();
+    }
+
+    #[test]
+    fn repeated_install_leaves_no_lock_backup_residue() {
+        let root = git_repo();
+        let core = fake_core(root.path());
+        let hooks = root.path().join(".git/hooks");
+        for _ in 0..10 {
+            assert!(run(root.path(), &core, HookAction::Install).unwrap());
+        }
+        assert!(
+            backup_objects(&hooks).is_empty(),
+            "clean lock releases must not accumulate backup directories"
+        );
+        assert!(run(root.path(), &core, HookAction::Status).unwrap());
+        // Uninstall retains the 2 managed hook backups, and subsequent absent
+        // uninstalls add no lock backup residue.
+        assert!(run(root.path(), &core, HookAction::Uninstall).unwrap());
+        assert_eq!(backup_objects(&hooks).len(), 2);
+        for _ in 0..10 {
+            assert!(run(root.path(), &core, HookAction::Uninstall).unwrap());
+        }
+        assert_eq!(backup_objects(&hooks).len(), 2);
         take_output();
     }
 }

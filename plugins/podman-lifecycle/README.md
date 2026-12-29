@@ -70,8 +70,8 @@ evidence, not a downloaded-release, signature, registry, daemon-restart or OS
 containment acceptance. Same-UID/root replacement, escaped descendants and
 kernel regular-file I/O remain outside this boundary.
 
-The candidate dependency matrix is protocol `0.6.0`, Core `0.13.0`,
-onboarding-presets `1.0.8` and runtime-importer `0.6.0`. Publication has not
-happened; no archive hash, signature or Core pin is claimed in advance. The
-checked-in `core-pin.json` still identifies the last published Core `0.12.0`;
-replace it only from the actual `0.13.0` release, never with a candidate hash.
+`podman-lifecycle` `0.3.0` is published with protocol `0.6.0` and the checked-in
+`core-pin.json` pinning published Core `v0.13.0`. See
+`docs/releases/podman-lifecycle-0.3.0-status.md` for the published archive
+digests, verification status, immutable manifest boundary, and verified
+interoperability with Core `0.13.0` and `0.14.1` via `runtime-importer 0.7.0`.

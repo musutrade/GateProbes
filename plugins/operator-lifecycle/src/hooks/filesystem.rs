@@ -26,13 +26,7 @@ pub(super) fn inspect(path: &Path, expected: &[u8]) -> Result<State> {
     if !meta.is_file() || meta.file_type().is_symlink() {
         return Ok(State::Unsafe);
     }
-    let mut bytes = Vec::new();
-    let file = fs::File::open(path)?;
-    ensure!(
-        same_identity(&meta, &file.metadata()?),
-        "hook changed during inspection"
-    );
-    file.take(16384).read_to_end(&mut bytes)?;
+    let bytes = read_verified_prefix(path, &meta)?;
     if bytes != expected {
         return Ok(if String::from_utf8_lossy(&bytes).contains(MARKER) {
             State::Modified
@@ -48,6 +42,18 @@ pub(super) fn inspect(path: &Path, expected: &[u8]) -> Result<State> {
         }
     }
     Ok(State::Current)
+}
+
+fn read_verified_prefix(path: &Path, meta: &fs::Metadata) -> Result<Vec<u8>> {
+    let file = crate::open_readonly_nofollow(path)?;
+    let file_meta = file.metadata()?;
+    ensure!(
+        file_meta.is_file() && same_identity(meta, &file_meta),
+        "hook changed during inspection"
+    );
+    let mut bytes = Vec::new();
+    file.take(16384).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 pub(super) fn publish(path: &Path, content: &[u8]) -> Result<fs::Metadata> {
@@ -179,16 +185,7 @@ impl Drop for Lock {
 }
 
 pub(super) fn same_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        left.dev() == right.dev() && left.ino() == right.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        matches!((left.created(), right.created(), left.modified(), right.modified()),
-            (Ok(a), Ok(b), Ok(c), Ok(d)) if a == b && c == d && left.len() == right.len())
-    }
+    crate::same_file_identity(left, right)
 }
 
 #[cfg(test)]
@@ -262,19 +259,13 @@ mod tests {
     }
 
     #[test]
-    fn finish_retains_lock_backup_and_is_not_repeated_by_drop() {
+    fn finish_cleans_lock_staging_and_is_not_repeated_by_drop() {
         let root = tempfile::tempdir().unwrap();
         let lock = Lock::acquire(root.path()).unwrap();
         let path = lock.path.clone();
         let release = lock.finish().unwrap();
-        let LockRelease::Released {
-            backup: Some(backup),
-        } = release
-        else {
-            panic!("expected retained lock backup, got {release:?}");
-        };
+        assert_eq!(release, LockRelease::Released { backup: None });
         assert!(!path.exists());
-        assert_eq!(fs::read(backup.join("object")).unwrap(), b"");
         let backups = fs::read_dir(root.path())
             .unwrap()
             .filter_map(|entry| entry.ok())
@@ -285,6 +276,28 @@ mod tests {
                     .starts_with(preserve::BACKUP_PREFIX)
             })
             .count();
-        assert_eq!(backups, 1, "Drop must not move an already-finished lock");
+        assert_eq!(
+            backups, 0,
+            "clean lock release must not accumulate backup directories"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_reports_fifo_and_symlink_as_unsafe_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let fifo = root.path().join("pre-commit");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(inspect(&fifo, b"managed").unwrap(), State::Unsafe);
+
+        let target = root.path().join("target");
+        fs::write(&target, b"managed").unwrap();
+        let link = root.path().join("pre-push");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(inspect(&link, b"managed").unwrap(), State::Unsafe);
     }
 }

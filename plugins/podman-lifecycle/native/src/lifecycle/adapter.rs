@@ -1,7 +1,7 @@
 //! Protected native Podman 5.7 lifecycle adapter. Core owns durable intent,
 //! lease/fencing, timeout, recovery and every retry decision.
-use super::{http, json, podman, socket_identity::SocketIdentity};
-use crate::Result;
+use super::{json, podman};
+use crate::{http, socket_identity::SocketIdentity, Result};
 use gatehouse_runtime_protocol::lifecycle::{
     installation::parse_protected_inputs,
     wire::{
@@ -54,14 +54,14 @@ pub fn execute(
 
 struct Engine<'a, F: Fn() -> bool> {
     config: &'a EngineBinding,
-    socket: SocketIdentity,
+    socket: SocketIdentity<'static>,
     deadline: Instant,
     cancelled: &'a F,
 }
 
 impl<F: Fn() -> bool> Engine<'_, F> {
     fn exchange(&self, method: &str, path: &str, body: &[u8]) -> Result<http::Reply> {
-        http::exchange(
+        http::exchange_with_config(
             self.config,
             &self.socket,
             method,
@@ -144,6 +144,7 @@ impl<F: Fn() -> bool> Engine<'_, F> {
             }
             Operation::Create {
                 name,
+                image_id,
                 labels,
                 container_port,
                 ..
@@ -165,7 +166,7 @@ impl<F: Fn() -> bool> Engine<'_, F> {
                     labels: labels.clone(),
                     container_port: *container_port,
                 };
-                let object = self.inspect(&target, None)?;
+                let object = self.inspect(&target, Some(image_id))?;
                 if object.state != ContainerState::Created {
                     return Err("create state unexpected");
                 }
@@ -304,7 +305,7 @@ impl<F: Fn() -> bool> Engine<'_, F> {
                 return Err("exec inspection unavailable");
             }
             match podman::health(&reply.body, &exec, &target.object_id, argv)? {
-                podman::HealthObservation::Pending => thread::sleep(Duration::from_millis(100)),
+                podman::HealthObservation::Pending => self.wait_poll()?,
                 podman::HealthObservation::Completed(code) => {
                     let object = self.inspect(target, None)?;
                     if object.state != ContainerState::Running {
@@ -319,23 +320,36 @@ impl<F: Fn() -> bool> Engine<'_, F> {
             }
         }
     }
+
+    fn wait_poll(&self) -> Result<()> {
+        let next = (Instant::now() + Duration::from_millis(100)).min(self.deadline);
+        while Instant::now() < next {
+            if (self.cancelled)() {
+                return Err("health cancelled");
+            }
+            thread::sleep(
+                next.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(10)),
+            );
+        }
+        if (self.cancelled)() || Instant::now() >= self.deadline {
+            return Err("health deadline or cancellation");
+        }
+        Ok(())
+    }
 }
 
-fn operate(
+pub(super) fn finish_operate(
     request: &Request,
+    outcome: Outcome,
+    before: Observation,
+    after: Observation,
     deadline: Instant,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Response> {
-    let socket = SocketIdentity::verify(&request.binding.engine_binding)?;
-    let engine = Engine {
-        config: &request.binding.engine_binding,
-        socket,
-        deadline,
-        cancelled,
-    };
-    let before = engine.identity()?;
-    let outcome = engine.outcome(request)?;
-    let after = engine.identity()?;
+    if before != after || cancelled() || Instant::now() >= deadline {
+        return Err("lifecycle final boundary rejected");
+    }
     Ok(Response {
         protocol: request.protocol.clone(),
         binding: request.binding.clone(),
@@ -346,6 +360,24 @@ fn operate(
             observed_after: after,
         }),
     })
+}
+
+fn operate(
+    request: &Request,
+    deadline: Instant,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Response> {
+    let socket = SocketIdentity::verify_binding(&request.binding.engine_binding)?;
+    let engine = Engine {
+        config: &request.binding.engine_binding,
+        socket,
+        deadline,
+        cancelled,
+    };
+    let before = engine.identity()?;
+    let outcome = engine.outcome(request)?;
+    let after = engine.identity()?;
+    finish_operate(request, outcome, before, after, deadline, cancelled)
 }
 
 fn encode(value: &str) -> String {
