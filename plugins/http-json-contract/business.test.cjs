@@ -157,3 +157,26 @@ test('real CLI checks Request and uncalled Response structures with rebound rece
   assert.equal(JSON.parse(result.stdout).evidence.length,request.parameters.subjects.length);
  });
 });
+
+test('parameter decorators do not trigger this. receiver binding and symlink baselines are rejected',()=>{
+ const decorated="import {HttpClient} from '@angular/common/http'; class Service { constructor(@Inject(HttpClient) http: HttpClient) { http.post<CreateRequirementResponse>('/api/requirements', {}); } }";
+ assert.deepEqual(C.inventory({'decorated.ts':decorated}),[{file:'decorated.ts',method:'POST',path:'/api/requirements',typeName:'CreateRequirementResponse'}]);
+ const paramProp="import {HttpClient} from '@angular/common/http'; class Service { constructor(@Inject(HttpClient) private readonly http: HttpClient) {} create() { return this.http.post<CreateRequirementResponse>('/api/requirements', {}); } }";
+ assert.deepEqual(C.inventory({'prop.ts':paramProp}),[{file:'prop.ts',method:'POST',path:'/api/requirements',typeName:'CreateRequirementResponse'}]);
+
+ const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),P=require('./protocol.cjs');
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'baseline-symlink-'));
+ try {
+  fs.mkdirSync(path.join(root,'api'));fs.mkdirSync(path.join(root,'web/angular/src'),{recursive:true});fs.mkdirSync(path.join(root,'evidence'));
+  const f=fixture(),head=JSON.stringify(f.spec),hash=P.sha(head);
+  const files={'api/openapi.json':head,'web/angular/src/response.ts':S.generate(f.spec,'HealthResponse',hash),'web/angular/src/client.ts':f.client,'observations.json':JSON.stringify(f.observations)};
+  for(const [name,bytes] of Object.entries(files))fs.writeFileSync(path.join(root,name),bytes);
+  fs.writeFileSync(path.join(root,'real-baseline.json'),head);
+  fs.symlinkSync(path.join(root,'real-baseline.json'),path.join(root,'baseline-link.json'));
+  const context={commit:'2'.repeat(40),base_commit:'2'.repeat(40),target:'node',run:'symlink-baseline-test'};
+  const request={schema:'harness-collector-request/v1',project:'fixture',component:'backend',collector:P.COLLECTOR,context,workspace_root:root,output_root:path.join(root,'evidence'),requested_capabilities:Object.keys(P.TYPES),parameters:{boundary:'contract',consumer_boundary:'production',consumer:'frontend',relationship:'api',contract:'api/openapi.json',type_file:'web/angular/src/response.ts',client:'web/angular/src/client.ts',type_name:'HealthResponse',consumer_source_root:'web/angular/src',exclude:[],observations:'observations.json',artifact_subdir:'contract'}};
+  request.parameters.receipt={schema:'http-json-capture/v1',context,inputs:Object.fromEntries(Object.entries(files).map(([k,v])=>[k,P.sha(v)])),consumer_sources:Object.fromEntries(Object.entries(files).filter(([k])=>k.endsWith('.ts')).map(([k,v])=>[k,P.sha(v)])),baseline:{path:path.join(root,'baseline-link.json'),sha256:hash,commit:context.base_commit},observations_sha256:P.sha(files['observations.json'])};
+  request.parameters.subjects=P.discover(request).subjects;
+  assert.throws(()=>P.collect(request),/symlink baseline/);
+ } finally {fs.rmSync(root,{recursive:true,force:true});}
+});

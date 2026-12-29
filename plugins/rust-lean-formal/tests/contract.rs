@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "common/corpus.rs"]
+mod corpus;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,20 +13,66 @@ fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_gateprobes-rust-lean"))
 }
 
+/// Resolve the live formal-verification toolchain directory for live-tool integration tests.
+///
+/// Live-tool tests require an explicit environment variable (`GATEPROBES_RUST_LEAN_LIVE_TOOLS_DIR`
+/// or `RUST_LEAN_TOOLS_DIR`) pointing to a directory that contains `cargo-hax`. When neither
+/// variable is set (or valid), live-tool tests skip cleanly instead of probing host-specific paths.
 fn live_tools_dir() -> Option<PathBuf> {
-    if let Ok(env_dir) = std::env::var("RUST_LEAN_TOOLS_DIR") {
-        let p = PathBuf::from(env_dir);
-        if p.join("cargo-hax").is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let candidate = PathBuf::from(home).join(".cache/rust-lean-probe-OVxI");
-        if candidate.join("cargo-hax").is_file() {
-            return Some(candidate);
+    for var in ["GATEPROBES_RUST_LEAN_LIVE_TOOLS_DIR", "RUST_LEAN_TOOLS_DIR"] {
+        if let Ok(env_dir) = std::env::var(var) {
+            let p = PathBuf::from(env_dir);
+            if p.join("cargo-hax").is_file() {
+                return Some(p);
+            }
         }
     }
     None
+}
+
+#[test]
+fn builtin_corpus_covers_all_required_g0_g1_categories() {
+    let corpus = corpus::builtin_corpus();
+    let ids: Vec<&str> = corpus.iter().map(|c| c.id).collect();
+    for required in [
+        "scalar_in_mmdd_window",
+        "option_exact",
+        "bounds_min_max_exact",
+        "native_clamp_upstream_gap",
+        "range_exact",
+        "checked_add_exact",
+        "saturating_sub_exact",
+        "closure_slice_embargo_gap",
+        "embargo_gap_scan_exact",
+        "module_result_exact",
+        "trait_result_exact",
+        "workspace_two_crate_consumer_sibling",
+        "float_valid_quote_observed_trading",
+    ] {
+        assert!(ids.contains(&required), "missing corpus case {required}");
+    }
+    for pair_id in [
+        "scalar_in_mmdd_window",
+        "option_exact",
+        "bounds_min_max_exact",
+        "range_exact",
+        "checked_add_exact",
+        "saturating_sub_exact",
+        "embargo_gap_scan_exact",
+        "module_result_exact",
+        "trait_result_exact",
+    ] {
+        let case = corpus::find_corpus_case(pair_id).unwrap();
+        assert!(
+            case.rust_negative.is_some(),
+            "{pair_id} missing negative mutation"
+        );
+        assert!(
+            case.contract_theorems_toml.is_some(),
+            "{pair_id} missing contract theorem"
+        );
+        assert!(case.spec_lean.is_some(), "{pair_id} missing Lean spec");
+    }
 }
 
 fn write_strict_probe_project(root: &Path, mode: &str, rust_src: &str, spec_src: &str) {
@@ -812,9 +861,9 @@ fn doctor_and_verify_aeneas_core_fail_closed_on_incomplete_bundle_and_refuse_fal
     assert_ne!(doc_rep["runtime"]["import_probe_exit_code"], 0);
 
     // 2. verify with aeneas_core contract fails closed, does NOT fall back to minimal_prelude
-    let case = gateprobes_rust_lean::corpus::find_corpus_case("option_exact").unwrap();
+    let case = corpus::find_corpus_case("option_exact").unwrap();
     let proj = tempdir().unwrap();
-    gateprobes_rust_lean::corpus::materialize_corpus_case(
+    corpus::materialize_corpus_case(
         &case,
         proj.path(),
         false,
@@ -1045,9 +1094,9 @@ fn live_g0_corpus_scalar_positive_negative_float_control_and_minimal_symbol_gap(
     };
 
     // 1. Scalar in_mmdd_window positive PASS and mutated negative FAIL in critical mode
-    let mmdd = gateprobes_rust_lean::corpus::find_corpus_case("scalar_in_mmdd_window").unwrap();
+    let mmdd = corpus::find_corpus_case("scalar_in_mmdd_window").unwrap();
     let pos_dir = tempdir().unwrap();
-    gateprobes_rust_lean::corpus::materialize_corpus_case(
+    corpus::materialize_corpus_case(
         &mmdd,
         pos_dir.path(),
         false,
@@ -1082,7 +1131,7 @@ fn live_g0_corpus_scalar_positive_negative_float_control_and_minimal_symbol_gap(
     );
 
     let neg_dir = tempdir().unwrap();
-    gateprobes_rust_lean::corpus::materialize_corpus_case(
+    corpus::materialize_corpus_case(
         &mmdd,
         neg_dir.path(),
         true,
@@ -1107,11 +1156,9 @@ fn live_g0_corpus_scalar_positive_negative_float_control_and_minimal_symbol_gap(
     assert_eq!(neg_rep["summary"]["verified_theorems"], 0);
 
     // 2. Float control sample (`valid_quote` / `observed_trading` `> 0.`) fails at extract with Rust span
-    let float_case =
-        gateprobes_rust_lean::corpus::find_corpus_case("float_valid_quote_observed_trading")
-            .unwrap();
+    let float_case = corpus::find_corpus_case("float_valid_quote_observed_trading").unwrap();
     let flt_dir = tempdir().unwrap();
-    gateprobes_rust_lean::corpus::materialize_corpus_case(
+    corpus::materialize_corpus_case(
         &float_case,
         flt_dir.path(),
         false,
@@ -1157,9 +1204,9 @@ fn live_g0_corpus_scalar_positive_negative_float_control_and_minimal_symbol_gap(
         }));
 
     // 3. Option sample under minimal_prelude -> extract passes, Lean fails with missing_runtime_symbol
-    let opt_case = gateprobes_rust_lean::corpus::find_corpus_case("option_exact").unwrap();
+    let opt_case = corpus::find_corpus_case("option_exact").unwrap();
     let opt_dir = tempdir().unwrap();
-    gateprobes_rust_lean::corpus::materialize_corpus_case(
+    corpus::materialize_corpus_case(
         &opt_case,
         opt_dir.path(),
         false,
@@ -1437,9 +1484,9 @@ fn live_lightweight_diagnostic_only_and_aeneas_core_frozen_lean_path() {
     };
 
     // 1. Minimal lightweight diagnostic success: diagnostic_only=true, verified_theorems=0, lean_kernel=not_applicable
-    let mmdd = gateprobes_rust_lean::corpus::find_corpus_case("scalar_in_mmdd_window").unwrap();
+    let mmdd = corpus::find_corpus_case("scalar_in_mmdd_window").unwrap();
     let min_dir = tempdir().unwrap();
-    gateprobes_rust_lean::corpus::materialize_corpus_case(
+    corpus::materialize_corpus_case(
         &mmdd,
         min_dir.path(),
         false,
@@ -1485,9 +1532,9 @@ fn live_lightweight_diagnostic_only_and_aeneas_core_frozen_lean_path() {
     let Some(rt_dir) = live_runtime_bundle_dir() else {
         return;
     };
-    let sat = gateprobes_rust_lean::corpus::find_corpus_case("saturating_sub_exact").unwrap();
+    let sat = corpus::find_corpus_case("saturating_sub_exact").unwrap();
     let sat_dir = tempdir().unwrap();
-    gateprobes_rust_lean::corpus::materialize_corpus_case(
+    corpus::materialize_corpus_case(
         &sat,
         sat_dir.path(),
         false,
@@ -1530,9 +1577,9 @@ fn live_lightweight_diagnostic_only_and_aeneas_core_frozen_lean_path() {
     assert_eq!(sat_rep["stages"]["lean"]["status"], "passed");
     assert_eq!(sat_rep["stages"]["lean_kernel"]["status"], "not_applicable");
 
-    let emb = gateprobes_rust_lean::corpus::find_corpus_case("closure_slice_embargo_gap").unwrap();
+    let emb = corpus::find_corpus_case("closure_slice_embargo_gap").unwrap();
     let emb_dir = tempdir().unwrap();
-    gateprobes_rust_lean::corpus::materialize_corpus_case(
+    corpus::materialize_corpus_case(
         &emb,
         emb_dir.path(),
         false,
@@ -1626,7 +1673,7 @@ fn live_aeneas_core_strict_critical_model_equivalence_tool_lock_and_baseline_tam
         "tools": lock_tools
     });
 
-    let sat = gateprobes_rust_lean::corpus::find_corpus_case("saturating_sub_exact").unwrap();
+    let sat = corpus::find_corpus_case("saturating_sub_exact").unwrap();
     let strict_dir = tempdir().unwrap();
     let crit_dir = tempdir().unwrap();
     let lock_text = serde_json::to_string_pretty(&lock_json).unwrap();
@@ -1635,12 +1682,12 @@ fn live_aeneas_core_strict_critical_model_equivalence_tool_lock_and_baseline_tam
     fs::write(strict_dir.path().join("proofs/tool-lock.json"), &lock_text).unwrap();
     fs::write(crit_dir.path().join("proofs/tool-lock.json"), &lock_text).unwrap();
 
-    let pins = gateprobes_rust_lean::corpus::CorpusRuntimePins {
+    let pins = corpus::CorpusRuntimePins {
         manifest_sha256: Some(manifest_sha),
         bundle_sha256: Some(bundle_sha),
         tool_lock: Some("proofs/tool-lock.json"),
     };
-    gateprobes_rust_lean::corpus::materialize_corpus_case_with_pins(
+    corpus::materialize_corpus_case_with_pins(
         &sat,
         strict_dir.path(),
         false,
@@ -1649,7 +1696,7 @@ fn live_aeneas_core_strict_critical_model_equivalence_tool_lock_and_baseline_tam
         &pins,
     )
     .unwrap();
-    gateprobes_rust_lean::corpus::materialize_corpus_case_with_pins(
+    corpus::materialize_corpus_case_with_pins(
         &sat,
         crit_dir.path(),
         false,
@@ -1745,12 +1792,12 @@ fn live_aeneas_core_strict_critical_model_equivalence_tool_lock_and_baseline_tam
     fs::create_dir_all(tamper_dir.path().join("proofs")).unwrap();
     fs::write(tamper_dir.path().join("proofs/tool-lock.json"), &lock_text).unwrap();
     let bad_sha = "0".repeat(64);
-    let bad_pins = gateprobes_rust_lean::corpus::CorpusRuntimePins {
+    let bad_pins = corpus::CorpusRuntimePins {
         manifest_sha256: Some(manifest_sha),
         bundle_sha256: Some(&bad_sha),
         tool_lock: Some("proofs/tool-lock.json"),
     };
-    gateprobes_rust_lean::corpus::materialize_corpus_case_with_pins(
+    corpus::materialize_corpus_case_with_pins(
         &sat,
         tamper_dir.path(),
         false,
@@ -1801,7 +1848,7 @@ fn live_aeneas_core_strict_critical_model_equivalence_tool_lock_and_baseline_tam
         serde_json::to_string_pretty(&bad_lock).unwrap(),
     )
     .unwrap();
-    gateprobes_rust_lean::corpus::materialize_corpus_case_with_pins(
+    corpus::materialize_corpus_case_with_pins(
         &sat,
         bad_lock_dir.path(),
         false,
@@ -2162,9 +2209,9 @@ fn live_g2_aeneas_core_multimodule_and_traits_dual_kernel() {
     };
 
     for (case_id, expected_theorems) in [("module_result_exact", 3), ("trait_result_exact", 4)] {
-        let case = gateprobes_rust_lean::corpus::find_corpus_case(case_id).unwrap();
+        let case = corpus::find_corpus_case(case_id).unwrap();
         let dir = tempdir().unwrap();
-        gateprobes_rust_lean::corpus::materialize_corpus_case(
+        corpus::materialize_corpus_case(
             &case,
             dir.path(),
             false,
@@ -2206,11 +2253,9 @@ fn live_g3_workspace_consumer_sibling_and_security_boundaries() {
         return;
     };
 
-    let case =
-        gateprobes_rust_lean::corpus::find_corpus_case("workspace_two_crate_consumer_sibling")
-            .unwrap();
+    let case = corpus::find_corpus_case("workspace_two_crate_consumer_sibling").unwrap();
     let ws_dir = tempdir().unwrap();
-    gateprobes_rust_lean::corpus::materialize_corpus_case(
+    corpus::materialize_corpus_case(
         &case,
         ws_dir.path(),
         false,
@@ -2259,7 +2304,7 @@ fn live_g3_workspace_consumer_sibling_and_security_boundaries() {
 
     // 2. Sibling logic mutation -> REJECT (verified_theorems = 0)
     let mut_dir = tempdir().unwrap();
-    gateprobes_rust_lean::corpus::materialize_corpus_case(
+    corpus::materialize_corpus_case(
         &case,
         mut_dir.path(),
         true,
@@ -2291,7 +2336,7 @@ fn live_g3_workspace_consumer_sibling_and_security_boundaries() {
     // 3. Parent-path escape (`../../outside`) -> Fail-Closed exit=1 with workspace_boundary_escape
     let esc_dir = tempdir().unwrap();
     let esc_ws = esc_dir.path().join("ws");
-    gateprobes_rust_lean::corpus::materialize_corpus_case(
+    corpus::materialize_corpus_case(
         &case,
         &esc_ws,
         false,

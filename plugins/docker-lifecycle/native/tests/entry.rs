@@ -4,6 +4,18 @@ use std::{
     os::unix::process::CommandExt,
     process::{Command, Stdio},
 };
+fn close_extra_fds(keep_fd5: bool) {
+    let first = if keep_fd5 { 6 } else { 5 };
+    let rc = unsafe { libc::syscall(libc::SYS_close_range, first as u32, u32::MAX, 0u32) };
+    if rc != 0 {
+        for fd in first..1024 {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
 #[test]
 fn missing_protected_descriptors_exit_cleanly_without_output() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gateprobes-docker-lifecycle"));
@@ -17,6 +29,7 @@ fn missing_protected_descriptors_exit_cleanly_without_output() {
         command.pre_exec(|| {
             libc::close(3);
             libc::close(4);
+            close_extra_fds(false);
             Ok(())
         });
     }
@@ -29,13 +42,21 @@ fn missing_protected_descriptors_exit_cleanly_without_output() {
 }
 #[test]
 fn oversized_stdin_is_rejected_without_output() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_gateprobes-docker-lifecycle"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gateprobes-docker-lifecycle"));
+    command
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    unsafe {
+        command.pre_exec(|| {
+            libc::close(3);
+            libc::close(4);
+            close_extra_fds(false);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
     child
         .stdin
         .take()
@@ -43,6 +64,48 @@ fn oversized_stdin_is_rejected_without_output() {
         .write_all(&vec![b' '; 65_537])
         .unwrap();
     let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+}
+#[test]
+fn extra_cli_argument_and_unexpected_fd_are_rejected_without_output() {
+    let mut arg_cmd = Command::new(env!("CARGO_BIN_EXE_gateprobes-docker-lifecycle"));
+    arg_cmd
+        .arg("--unexpected")
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        arg_cmd.pre_exec(|| {
+            close_extra_fds(false);
+            Ok(())
+        });
+    }
+    let output = arg_cmd.output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+
+    let mut fd_cmd = Command::new(env!("CARGO_BIN_EXE_gateprobes-docker-lifecycle"));
+    fd_cmd
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        fd_cmd.pre_exec(|| {
+            if libc::dup2(0, 5) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            close_extra_fds(true);
+            Ok(())
+        });
+    }
+    let output = fd_cmd.output().unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     assert!(output.stderr.is_empty());
@@ -162,6 +225,7 @@ fn sealed_native_entry_resolves_image_over_fake_socket() {
             if libc::dup2(config.as_raw_fd(), 3) < 0 || libc::dup2(expected.as_raw_fd(), 4) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            close_extra_fds(false);
             Ok(())
         });
     }

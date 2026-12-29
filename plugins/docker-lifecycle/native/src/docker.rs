@@ -46,7 +46,11 @@ pub(crate) fn inspect(bytes: &[u8], target: &Target, image: Option<&str>) -> Res
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    if labels != target.labels {
+    if !target
+        .labels
+        .iter()
+        .all(|expected| labels.contains(expected))
+    {
         return Err(ERROR);
     }
     let state = match v["State"]["Status"].as_str().ok_or(ERROR)? {
@@ -69,18 +73,7 @@ pub(crate) fn inspect(bytes: &[u8], target: &Target, image: Option<&str>) -> Res
         ports,
     })
 }
-fn ports(value: &Value, port: u16) -> Result<Vec<Port>> {
-    let entries = value.as_object().ok_or(ERROR)?;
-    if entries.is_empty() {
-        return Ok(vec![]);
-    }
-    if entries.len() != 1 {
-        return Err(ERROR);
-    }
-    let bindings = entries.get(&format!("{port}/tcp")).ok_or(ERROR)?;
-    if bindings.is_null() {
-        return Ok(vec![]);
-    }
+fn single_port(bindings: &Value, port: u16) -> Result<Port> {
     let bindings = bindings.as_array().ok_or(ERROR)?;
     if bindings.len() != 1 {
         return Err(ERROR);
@@ -97,12 +90,27 @@ fn ports(value: &Value, port: u16) -> Result<Vec<Port>> {
     if host_port == 0 || host_port.to_string() != raw {
         return Err(ERROR);
     }
-    Ok(vec![Port {
+    Ok(Port {
         container_port: port,
         protocol: "tcp".into(),
         host_ip: "127.0.0.1".into(),
         host_port,
-    }])
+    })
+}
+fn ports(value: &Value, port: u16) -> Result<Vec<Port>> {
+    let entries = value.as_object().ok_or(ERROR)?;
+    let expected = format!("{port}/tcp");
+    let mut published = Vec::new();
+    for (name, bindings) in entries {
+        if bindings.is_null() {
+            continue;
+        }
+        if name != &expected {
+            return Err(ERROR);
+        }
+        published.push(single_port(bindings, port)?);
+    }
+    Ok(published)
 }
 pub(crate) fn exact_absence(bytes: &[u8], target: &Target) -> Result<()> {
     let v = document(bytes)?;

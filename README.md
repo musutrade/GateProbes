@@ -15,6 +15,15 @@ protocol validation, budgets, thresholds, baselines and the final decision.
 | `plugins/rust-source-risk/` | Python-entry plugin with a Rust AST inventory: Rust source complexity, coverage and CRAP |
 | `plugins/rust-native-plugin/`, `plugins/rust-native-driver/` | External-toolchain native plugin: compiler-private MIR driver plus the unpackaged plugin builder (Linux acceptance) |
 | `plugins/postgres-service/` | Postgres isolation/health, recipes and migration; verified Core 0.5.0 pin |
+| `plugins/github-check/` | Python consumer: maps independently verified saved Core results to an existing GitHub Check |
+| `plugins/onboarding-presets/` | Execution presets and offline onboarding product catalog (`products/onboarding/products.json`) |
+| `plugins/github-actions/` | Advisory GitHub Actions for PR findings feedback and HTML report artifact transport |
+| `plugins/operator-lifecycle/` | Rust CLI (`gateprobes-operator`): explicit host integration and operator lifecycle helper |
+| `plugins/docker-runtime/` | Archived historical `gate-runtime/v2` Docker inspect adapter (`0.1.1`; superseded by `docker-lifecycle`/`podman-lifecycle`) |
+| `plugins/runtime-importer/` | Offline installer for pinned container runtime adapters (`0.7.0`, verified with Core 0.13.0 and 0.14.1) |
+| `plugins/docker-readiness/` | Archived historical `gate-runtime/v3` Docker readiness adapter (`0.2.0`; superseded by `docker-lifecycle`/`podman-lifecycle`) |
+| `plugins/docker-lifecycle/` | Rust container lifecycle adapter (`gateprobes-docker-lifecycle`, `gate-runtime/lifecycle-v1`) |
+| `plugins/podman-lifecycle/` | Rust rootless Podman lifecycle adapter (`gateprobes-podman-lifecycle`, published `0.3.0`) |
 | `plugins/rust-lean-formal/` | Pure-Rust plugin (`gateprobes-rust-lean`): `cargo-hax` + Lean 4 formal verification and kernel axiom allowlist gate |
 | `plugins/registry.json` | Plugin registry: directory, language, platforms, entries and shared protocols |
 | `plugins/releases.json` | Independent plugin tag prefixes and package identities |
@@ -52,7 +61,7 @@ protocols it depends on. The classifier turns changed paths into an affected-plu
 each plugin's registered install/test/contract/package entries; toolchains are
 selected per language and the commands come from the registry. The plugin job
 unconditionally verifies that an executor exists for the selected language and
-fails explicitly for anything other than Rust and TypeScript today; a planned
+fails explicitly for anything other than Python, Rust and TypeScript today; a planned
 language is opened only in the change that adds its executor and registry entry
 in the same round. All plugins share the same
 protocol acceptance: startup, I/O format, error handling and compatibility with

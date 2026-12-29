@@ -123,16 +123,14 @@ def write_protected(path: Path, data: bytes) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     descriptor = os.open(path, flags, PROTECTED_MODE)
     try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
+        stream = os.fdopen(descriptor, "wb")
     except BaseException:
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
+        os.close(descriptor)
         raise
+    with stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
     os.chmod(path, PROTECTED_MODE)
 
 

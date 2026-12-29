@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
+  "engines": {
+    "node": ">=24 <25"
+  },
   "bin": {
     "harness-gate-http-contract-collector": "cli.cjs"
   },

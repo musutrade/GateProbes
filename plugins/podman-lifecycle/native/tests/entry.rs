@@ -122,12 +122,27 @@ fn expected_file(eb: &[u8], case: u8) -> File {
     expected_file
 }
 
+fn close_extra_fds(keep_fd5: bool) {
+    let first = if keep_fd5 { 6 } else { 5 };
+    let rc = unsafe { libc::syscall(libc::SYS_close_range, first as u32, u32::MAX, 0u32) };
+    if rc != 0 {
+        for fd in first..1024 {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
 fn prepare_input(child: &mut std::process::Child, request: &CaptureRequest, case: u8) {
     let mut raw = request.encode().unwrap();
     if case == 3 {
         raw[0] = b'!';
     }
-    if case >= 8 {
+    if case == 12 {
+        raw = br#"{"schema":"other","schema":"gate-runtime/podman-capture-v1"}"#.to_vec();
+    }
+    if (8..=10).contains(&case) {
         assert!(
             unsafe {
                 libc::fcntl(
@@ -138,10 +153,9 @@ fn prepare_input(child: &mut std::process::Child, request: &CaptureRequest, case
             } > 0
         );
     }
-    // Missing fd4 must fail before stdin is consumed. Keep its writer open and
-    // send nothing: an incorrect read-before-fd-check now hits the bounded wait,
-    // rather than racing a write against the correctly exiting child.
-    if !matches!(case, 2 | 4 | 5) {
+    // Missing fd4 and extra fd5 must fail before stdin is consumed. Keep writer
+    // open and send nothing so the test never races BrokenPipe on write_all.
+    if !matches!(case, 2 | 4 | 5 | 11) {
         child.stdin.take().unwrap().write_all(&raw).unwrap();
     }
 }
@@ -161,6 +175,10 @@ fn spawn_child(case: u8, cfd: i32, efd: i32) -> std::process::Child {
             if case == 2 {
                 libc::close(4);
             }
+            if case == 11 && libc::dup2(cfd, 5) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            close_extra_fds(case == 11);
             Ok(())
         });
     }
@@ -298,7 +316,7 @@ fn verify_output(
         let evidence = dir.join("record");
         record.create_new(&evidence, held).unwrap();
         assert!(!record.installation_verified());
-    } else if case < 4 {
+    } else if !(4..11).contains(&case) {
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         assert_eq!(connections, 0);
@@ -365,4 +383,9 @@ fn actual_adapter_signals_during_stdin_capture_and_full_output() {
 #[test]
 fn actual_adapter_blocked_output_below_cap_expires() {
     run(10);
+}
+#[test]
+fn unexpected_inherited_fd_and_duplicate_dispatch_json_zero_connect() {
+    run(11);
+    run(12);
 }

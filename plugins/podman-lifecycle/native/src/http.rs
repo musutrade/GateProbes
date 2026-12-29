@@ -1,6 +1,7 @@
 //! Private lifecycle Unix HTTP subset. No proxy/env/CLI, redirects, compression,
 //! unbounded framing or absence inference. Filesystem revalidation is not timed.
 use crate::{socket_identity::SocketIdentity, Result};
+use gatehouse_runtime_protocol::lifecycle::wire::EngineBinding;
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
@@ -52,7 +53,7 @@ fn wait(fd: i32, events: i16, deadline: Instant, cancelled: &impl Fn() -> bool) 
     }
 }
 fn connect(
-    socket: &SocketIdentity,
+    socket: &SocketIdentity<'_>,
     deadline: Instant,
     cancelled: &impl Fn() -> bool,
 ) -> Result<UnixStream> {
@@ -222,57 +223,142 @@ fn headers(raw: &[u8]) -> Result<(u16, Framing)> {
     Ok((code, Framing::Length(count)))
 }
 
+struct BufferedStream<'a, F: Fn() -> bool> {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    pos: usize,
+    deadline: Instant,
+    cancelled: &'a F,
+}
+
+fn find_header_end(bytes: &[u8]) -> Option<usize> {
+    bytes.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+impl<'a, F: Fn() -> bool> BufferedStream<'a, F> {
+    fn new(stream: UnixStream, deadline: Instant, cancelled: &'a F) -> Self {
+        Self {
+            stream,
+            buf: Vec::new(),
+            pos: 0,
+            deadline,
+            cancelled,
+        }
+    }
+
+    fn read_headers(&mut self) -> Result<(u16, Framing)> {
+        let mut search_from = 0usize;
+        loop {
+            if let Some(rel) = find_header_end(&self.buf[search_from..]) {
+                let end = search_from + rel;
+                if end + 4 > HEADER_LIMIT {
+                    return Err(ERROR);
+                }
+                self.pos = end + 4;
+                return headers(&self.buf[..end]);
+            }
+            if self.buf.len() >= HEADER_LIMIT {
+                return Err(ERROR);
+            }
+            search_from = self.buf.len().saturating_sub(3);
+            let mut chunk = [0u8; 4096];
+            let n = receive(&mut self.stream, &mut chunk, self.deadline, self.cancelled)?;
+            self.buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    fn read_exact(&mut self, mut out: &mut [u8]) -> Result<()> {
+        let available = self.buf.len() - self.pos;
+        if available > 0 {
+            let take = available.min(out.len());
+            out[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            out = &mut out[take..];
+        }
+        let mut offset = 0;
+        while offset < out.len() {
+            offset += receive(
+                &mut self.stream,
+                &mut out[offset..],
+                self.deadline,
+                self.cancelled,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn reject_trailing(&mut self) -> Result<()> {
+        if self.pos < self.buf.len() {
+            return Err(ERROR);
+        }
+        // Refuse already available trailing bytes; do not wait for EOF on a
+        // keep-alive peer. Delayed extra bytes are outside this framing subset.
+        let mut extra = [0];
+        match self.stream.read(&mut extra) {
+            Ok(0) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            _ => Err(ERROR),
+        }
+    }
+}
+
+fn validate_request(method: &str, path: &str, body: &[u8], deadline: Instant) -> Result<()> {
+    if deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(30)
+        || !matches!(method, "GET" | "POST" | "DELETE")
+        || !path.starts_with('/')
+        || path.len() > 4096
+        || !path.bytes().all(|b| (33..=126).contains(&b))
+        || body.len() > 65536
+        || (method != "POST" && !body.is_empty())
+    {
+        return Err(ERROR);
+    }
+    Ok(())
+}
+
 pub(crate) fn exchange(
-    socket: &SocketIdentity,
+    socket: &SocketIdentity<'_>,
+    method: &str,
     path: &str,
+    body: &[u8],
     deadline: Instant,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Reply> {
-    if deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(30) {
-        return Err(ERROR);
-    }
-    let method = "GET";
-    let body: &[u8] = &[];
+    validate_request(method, path, body, deadline)?;
     socket.revalidate()?;
     let mut stream = connect(socket, deadline, cancelled)?;
-    let header=format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len());
+    let header = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
     send(&mut stream, header.as_bytes(), deadline, cancelled)?;
     send(&mut stream, body, deadline, cancelled)?;
-    let mut raw = Vec::new();
-    while !raw.ends_with(b"\r\n\r\n") {
-        if raw.len() >= HEADER_LIMIT {
-            return Err(ERROR);
-        }
-        let mut byte = [0];
-        receive(&mut stream, &mut byte, deadline, cancelled)?;
-        raw.push(byte[0]);
-    }
-    let (status, framing) = headers(&raw[..raw.len() - 4])?;
-    let mut read_exact = |bytes: &mut [u8]| {
-        let mut offset = 0;
-        while offset < bytes.len() {
-            offset += receive(&mut stream, &mut bytes[offset..], deadline, cancelled)?;
-        }
-        Ok(())
-    };
+    let mut reader = BufferedStream::new(stream, deadline, cancelled);
+    let (status, framing) = reader.read_headers()?;
     let body = match framing {
         Framing::Length(length) => {
             let mut bytes = vec![0; length];
-            read_exact(&mut bytes)?;
+            reader.read_exact(&mut bytes)?;
             bytes
         }
-        Framing::Chunked => chunked::decode(&mut read_exact)?,
+        Framing::Chunked => chunked::decode(|bytes| reader.read_exact(bytes))?,
     };
-    // Refuse already available trailing bytes; do not wait for EOF on a
-    // keep-alive peer. Delayed extra bytes are outside this framing subset.
-    let mut extra = [0];
-    match stream.read(&mut extra) {
-        Ok(0) => {}
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-        _ => return Err(ERROR),
-    }
-    drop(stream);
+    reader.reject_trailing()?;
+    drop(reader);
     socket.revalidate()?;
     budget(deadline, cancelled)?;
     Ok(Reply { status, body })
+}
+
+pub(crate) fn exchange_with_config(
+    config: &EngineBinding,
+    socket: &SocketIdentity<'_>,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    deadline: Instant,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Reply> {
+    config.validate().map_err(|_| ERROR)?;
+    if !socket.matches_binding(config) {
+        return Err(ERROR);
+    }
+    exchange(socket, method, path, body, deadline, cancelled)
 }

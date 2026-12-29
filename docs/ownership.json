@@ -74,7 +74,7 @@
         "plugins/rust-measure"
       ],
       "authority": "measurement-only",
-      "contract_test": "plugins/rust-measure/contract.py"
+      "contract_test": "plugins/rust-measure/production_contract.py"
     },
     "http-json-contract": {
       "paths": [
@@ -129,9 +129,14 @@
       ],
       "core_compatibility": {
         "protocol": "harness-saved-result consumer",
-        "status": "verified with released Core v0.6.0 before independent release",
+        "status": "published v1.0.1; verified with released Core v0.6.0, v0.7.0 and v0.7.1",
         "exit_condition": "operators pin the released consumer archive and released Core digest explicitly",
-        "released_core": "v0.6.0"
+        "released_core": "v0.7.1",
+        "core_versions": [
+          "0.6.0",
+          "0.7.0",
+          "0.7.1"
+        ]
       }
     },
     "onboarding-presets": {
@@ -162,7 +167,14 @@
       ],
       "authority": "read-only-runtime-facts",
       "contract_test": "plugins/docker-runtime/accept.py",
-      "status": "unpublished-candidate"
+      "status": "archived-published",
+      "published_version": "0.1.1",
+      "published_release": "https://github.com/musutrade/GateProbes/releases/tag/docker-runtime-v0.1.1",
+      "superseded_by": [
+        "docker-lifecycle",
+        "podman-lifecycle"
+      ],
+      "historical_boundary": "Immutable historical docker-runtime 0.1.1 release; current-source packaging is retired."
     },
     "runtime-importer": {
       "paths": [
@@ -187,7 +199,13 @@
       ],
       "authority": "read-only-runtime-facts",
       "contract_test": "plugins/docker-readiness/accept.py",
-      "status": "unpublished-candidate"
+      "status": "archived-published",
+      "published_version": "0.2.0",
+      "published_release": "https://github.com/musutrade/GateProbes/releases/tag/docker-readiness-v0.2.0",
+      "superseded_by": [
+        "docker-lifecycle",
+        "podman-lifecycle"
+      ]
     },
     "docker-lifecycle": {
       "paths": [
@@ -196,7 +214,9 @@
       "authority": "container-lifecycle/mutate; protected Core intent only",
       "contract_test": "plugins/docker-lifecycle/accept.py",
       "core_pin": "plugins/docker-lifecycle/core-pin.json",
-      "status": "unpublished-candidate"
+      "status": "published",
+      "published_version": "0.1.0",
+      "published_release": "https://github.com/musutrade/GateProbes/releases/tag/docker-lifecycle-v0.1.0"
     },
     "podman-lifecycle": {
       "paths": [
@@ -227,6 +247,7 @@
     "plugins/typescript-risk/npm-shrinkwrap.json",
     "plugins/typescript-risk/plugin.json",
     "plugins/registry.json",
+    "plugins/releases.json",
     "plugins/rust-measure/Cargo.lock",
     "plugins/http-json-contract/npm-shrinkwrap.json",
     "plugins/rust-source-risk/ast/Cargo.lock",
@@ -234,6 +255,15 @@
     "plugins/postgres-service/plugin.json",
     "plugins/postgres-service/Cargo.lock",
     "plugins/github-check/plugin.json",
+    "plugins/onboarding-presets/plugin.json",
+    "plugins/github-actions/plugin.json",
+    "plugins/operator-lifecycle/plugin.json",
+    "plugins/docker-runtime/plugin.json",
+    "plugins/runtime-importer/plugin.json",
+    "plugins/docker-readiness/plugin.json",
+    "plugins/docker-lifecycle/plugin.json",
+    "plugins/podman-lifecycle/plugin.json",
+    "plugins/rust-lean-formal/plugin.json",
     "protocol/service-check.schema.json"
   ],
   "companions": [

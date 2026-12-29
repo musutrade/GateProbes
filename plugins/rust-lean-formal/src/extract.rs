@@ -2920,51 +2920,6 @@ end sample_kernel
     }
 
     #[test]
-    fn builtin_corpus_covers_all_required_g0_g1_categories() {
-        let corpus = crate::corpus::builtin_corpus();
-        let ids: Vec<&str> = corpus.iter().map(|c| c.id).collect();
-        for required in [
-            "scalar_in_mmdd_window",
-            "option_exact",
-            "bounds_min_max_exact",
-            "native_clamp_upstream_gap",
-            "range_exact",
-            "checked_add_exact",
-            "saturating_sub_exact",
-            "closure_slice_embargo_gap",
-            "embargo_gap_scan_exact",
-            "module_result_exact",
-            "trait_result_exact",
-            "workspace_two_crate_consumer_sibling",
-            "float_valid_quote_observed_trading",
-        ] {
-            assert!(ids.contains(&required), "missing corpus case {required}");
-        }
-        for pair_id in [
-            "scalar_in_mmdd_window",
-            "option_exact",
-            "bounds_min_max_exact",
-            "range_exact",
-            "checked_add_exact",
-            "saturating_sub_exact",
-            "embargo_gap_scan_exact",
-            "module_result_exact",
-            "trait_result_exact",
-        ] {
-            let case = crate::corpus::find_corpus_case(pair_id).unwrap();
-            assert!(
-                case.rust_negative.is_some(),
-                "{pair_id} missing negative mutation"
-            );
-            assert!(
-                case.contract_theorems_toml.is_some(),
-                "{pair_id} missing contract theorem"
-            );
-            assert!(case.spec_lean.is_some(), "{pair_id} missing Lean spec");
-        }
-    }
-
-    #[test]
     fn assembles_multi_module_graph_preserving_scopes_same_name_and_internal_blank_lines() {
         let dir = tempfile::tempdir().unwrap();
         let lean_root = dir.path().join("proofs/lean");

@@ -2,10 +2,31 @@
 // No project code, artifact scripts, SARIF fixes, or report commands are executed.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const path = require('node:path');
 const CHECK_NAME = 'Harness-Gate findings (advisory)';
 const sha = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
 const isHex = (value, length) => typeof value === 'string' && new RegExp(`^[a-f0-9]{${length}}$`).test(value);
+const isRepo = (value) => typeof value === 'string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value) && value.split('/').every(part => part !== '.' && part !== '..');
+function readRegularFile(file, limit) {
+  requireThat(typeof file === 'string' && file.length > 0, 'feedback report path required');
+  const resolved = path.resolve(file);
+  for (let p = resolved; ; p = path.dirname(p)) {
+    requireThat(!fs.lstatSync(p).isSymbolicLink(), 'symbolic link in feedback report path');
+    if (path.dirname(p) === p) break;
+  }
+  const stat = fs.statSync(resolved);
+  requireThat(stat.isFile() && stat.size <= limit, 'feedback report is not bounded and regular');
+  const fd = fs.openSync(resolved, 'r');
+  try {
+    const bytes = Buffer.alloc(limit + 1);
+    let size = 0, count;
+    do { count = fs.readSync(fd, bytes, size, bytes.length - size, null); size += count; }
+    while (count && size < bytes.length);
+    requireThat(size <= limit, 'feedback report exceeds 16 MiB');
+    return bytes.subarray(0, size);
+  } finally { fs.closeSync(fd); }
+}
 function safe(value, token = '') {
   let text = String(value).replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
   if (token) text = text.split(token).join('[REDACTED]');
@@ -41,12 +62,13 @@ function annotations(report, token, limit) {
 async function deliver(options) {
   const {bytes, expectedDigest, repository, expectedCommit, pr, publish, api, token = '', maxAnnotations = 1000} = options;
   requireThat(Buffer.byteLength(bytes) <= 16 * 1024 * 1024, 'feedback report exceeds 16 MiB');
+  requireThat(isRepo(repository), 'invalid repository format');
   requireThat(isHex(expectedDigest, 64) && sha(bytes) === expectedDigest, 'feedback report digest mismatch');
   const report = JSON.parse(bytes);
   requireThat(report.schema_version === 'harness-findings/1' && report.context.repository === repository, 'feedback repository/schema mismatch');
   requireThat(isHex(expectedCommit, 40) && report.context.commit === expectedCommit && isHex(report.context.tree, 40), 'feedback commit/tree mismatch');
   requireThat(report.source_identity === `git-tree:${report.context.tree}` && isHex(report.report_sha256, 64) && typeof report.invocation_id === 'string' && report.invocation_id.length > 0, 'missing immutable Core binding');
-  requireThat(['PASS', 'FAIL'].includes(report.core_status) && Array.isArray(report.findings) && report.findings.length <= 10000, 'invalid completed Core report');
+  requireThat(['PASS', 'WAIVED', 'FAIL'].includes(report.core_status) && Array.isArray(report.findings) && report.findings.length <= 10000, 'invalid completed Core report');
   requireThat(Number.isInteger(maxAnnotations) && maxAnnotations >= 1 && maxAnnotations <= 1000, 'annotation limit must be 1..1000');
   requireThat(Number.isSafeInteger(pr) && pr > 0, 'explicit PR number required');
   const items = annotations(report, token, maxAnnotations);
@@ -121,14 +143,14 @@ async function main() {
     requireThat(Buffer.byteLength(text) <= 16 * 1024 * 1024, 'GitHub response exceeds 16 MiB');
     return JSON.parse(text);
   };
-  const path = process.env.FEEDBACK_REPORT;
-  requireThat(fs.statSync(path).size <= 16 * 1024 * 1024, 'feedback report exceeds 16 MiB');
-  const result = await deliver({bytes: fs.readFileSync(path), expectedDigest: process.env.FEEDBACK_DIGEST,
+  const reportPath = process.env.FEEDBACK_REPORT;
+  const bytes = readRegularFile(reportPath, 16 * 1024 * 1024);
+  const result = await deliver({bytes, expectedDigest: process.env.FEEDBACK_DIGEST,
     repository: process.env.GITHUB_REPOSITORY, expectedCommit: process.env.FEEDBACK_COMMIT,
     pr: Number(process.env.FEEDBACK_PR), publish: process.env.FEEDBACK_PUBLISH === 'true', api, token,
     maxAnnotations: Number(process.env.FEEDBACK_LIMIT || 1000), expectedPrevious: process.env.FEEDBACK_PREVIOUS || '', initializeHistory: process.env.FEEDBACK_INITIALIZE === 'true'});
   console.log(JSON.stringify(result));
   if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `published=${result.published}\ncount=${result.count}\n`);
 }
-module.exports = {deliver, safe, sha};
+module.exports = {deliver, readRegularFile, safe, sha};
 if (require.main === module) main().catch(() => { console.error('Findings feedback failed; Core decision unchanged. Check report binding, limits, PR freshness and integration permissions.'); process.exitCode = 1; });

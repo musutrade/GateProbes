@@ -1,4 +1,4 @@
-# Offline runtime import preflight (candidate)
+# Offline runtime import preflight (v0.7.0)
 
 `preflight.validate(pin_bytes, archive, sbom, inventory, checksums)` validates
 in-memory release bytes against a separately reviewed operator pin. It returns
@@ -97,12 +97,14 @@ It does not generate a config or host: operators must supply explicit protected
 references with exact digests. Core 0.10 consumes these through a service-bound
 `verify` invocation. Runtime/readiness descriptors retain their historical formats.
 
-### Podman profiles (importer 0.4/0.5/0.6)
+### Podman profiles (importer 0.5/0.6/0.7)
 
-The externally trusted tag `podman-lifecycle-v0.1.0` selects the immutable importer
-0.4 profile for Core 0.11.0. The tag `podman-lifecycle-v0.2.0` selects importer 0.5
-for Core 0.12.0 and the capture-only `podman-installation-v1` format. The tag
-`podman-lifecycle-v0.3.0` selects importer 0.6 for Core 0.13.0: the separate
+The historical importer 0.4 (`podman-lifecycle-v0.1.0`) artifact remains immutable
+historical evidence and is not accepted by current `preflight.py`. The tag
+`podman-lifecycle-v0.2.0` selects importer 0.5 for Core 0.12.0 and the capture-only
+`podman-installation-v1` format. The tag `podman-lifecycle-v0.3.0` selects importer
+0.6 (Core 0.13.0) and published importer 0.7.0 (Core 0.13.0 and Core 0.14.1; see
+`docs/releases/runtime-importer-0.7.0-acceptance.md`): the separate
 twelve-member Podman archive contains `accept_lifecycle.py` rather than the
 historical `accept.py`, and uses `gate-runtime/lifecycle-v1` with
 `container-lifecycle/mutate` authority. Installation creates canonical

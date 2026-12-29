@@ -30,6 +30,45 @@ class ArithmeticTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'crossing'):
             line_coverage(b'1234567890', [(0, 7, 1), (3, 10, 0)], [])
 
+    def test_line_coverage_multiline_crlf_and_unicode(self):
+        source = 'fn café() {\r\n    let a = 1;\n\n    let b = 2;\r\n}\n'.encode('utf-8')
+        mid = source.index(b'let b')
+        self.assertEqual(
+            line_coverage(source, [(0, len(source), 1), (mid, len(source) - 2, 0)], []),
+            (3, 4),
+        )
+
+    def test_uninventoried_tests_check_is_relative_to_native_root(self):
+        with tempfile.TemporaryDirectory(prefix='tests-') as tmp:
+            root = Path(tmp) / 'tests' / 'workspace'
+            (root / 'src' / 'tests').mkdir(parents=True)
+            (root / 'tests').mkdir()
+            (root / 'src' / 'lib.rs').write_text('pub fn f() {}\n')
+            (root / 'src' / 'tests' / 'helpers.rs').write_text('pub fn h() {}\n')
+            (root / 'tests' / 'integration.rs').write_text('fn t() {}\n')
+            fake_inventory = {'src/lib.rs': [{
+                'name': 'f', 'kind': 'function', 'start': [1, 1], 'end': [1, 14],
+                'anchors': [[1, 1]], 'body': [1, 12], 'asynchronous': False, 'complexity': 1,
+            }]}
+            def run_with_extra(extra_file):
+                llvm = root / 'llvm.json'
+                llvm.write_text(json.dumps({
+                    'type': 'llvm.coverage.json.export', 'version': '3.1.0',
+                    'data': [{'functions': [
+                        {'name': 'f', 'count': 1, 'filenames': [str(root / 'src/lib.rs')],
+                         'regions': [[1, 1, 1, 14, 1, 0, 0, 0]]},
+                        {'name': 'extra', 'count': 1, 'filenames': [str(root / extra_file)],
+                         'regions': [[1, 1, 1, 10, 1, 0, 0, 0]]},
+                    ]}],
+                }))
+                with patch('measure.source_inventories', return_value=fake_inventory):
+                    return measure(root, ['src/lib.rs'], llvm, Path('/unused'), TARGET)
+            # Top-level tests/ integration test crate is excluded.
+            self.assertEqual(len(run_with_extra('tests/integration.rs')['functions']), 1)
+            # Nested src/tests/helpers.rs is NOT skipped even when native_root has 'tests' in its path.
+            with self.assertRaisesRegex(ValueError, 'uninventoried project function'):
+                run_with_extra('src/tests/helpers.rs')
+
     def test_duplicate_json_and_unsafe_integer(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / 'data.json'

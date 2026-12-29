@@ -69,7 +69,7 @@ bash /tmp/gateprobes-install-native.sh --version "$NEW_PLUGIN_VERSION" --install
 bash /tmp/gateprobes-install-native.sh --version "$PREVIOUS_PLUGIN_VERSION" --install-dir "$HOME/.local/bin"
 ~~~
 
-RC8 is currently the only GateProbes native release. The two-version
+`rust-collector-v0.1.0` is published alongside the historical `0.1.0-rc.8` prerelease (both are frozen/diagnostic MIR-series releases; new Rust CRAP adoption should use `rust-source-risk`). The two-version
 upgrade/rollback test uses clearly marked signed-fixture doubles; it does not
 claim that GateProbes RC4 is published. A version absent from GateProbes fails;
 the installer will never switch to the old Harness-Gate repository to find it.

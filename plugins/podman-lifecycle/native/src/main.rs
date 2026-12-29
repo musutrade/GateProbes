@@ -97,6 +97,52 @@ mod entry {
         }
         budget(end)
     }
+    struct Dir(*mut libc::DIR);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    fn parse_fd_entry(entry: *const libc::dirent) -> Result<Option<i32>, ()> {
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if matches!(name, b"." | b"..") {
+            return Ok(None);
+        }
+        std::str::from_utf8(name)
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .map(Some)
+            .ok_or(())
+    }
+    fn check_inherited_fds() -> Result<(), ()> {
+        for fd in [3, 4] {
+            if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+                return Err(());
+            }
+        }
+        let raw = unsafe { libc::opendir(c"/proc/self/fd".as_ptr()) };
+        if raw.is_null() {
+            return Err(());
+        }
+        let dir = Dir(raw);
+        let self_fd = unsafe { libc::dirfd(dir.0) };
+        if self_fd < 0 {
+            return Err(());
+        }
+        loop {
+            let entry = unsafe { libc::readdir(dir.0) };
+            if entry.is_null() {
+                return Ok(());
+            }
+            if let Some(fd) = parse_fd_entry(entry)? {
+                if fd != self_fd && !(0..=4).contains(&fd) {
+                    return Err(());
+                }
+            }
+        }
+    }
     pub fn run() -> Result<(), ()> {
         let start = Instant::now();
         unsafe {
@@ -108,15 +154,11 @@ mod entry {
             return Err(());
         }
         // Validate actual inherited numbers before transferring ownership to File.
-        for fd in [3, 4] {
-            if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
-                return Err(());
-            }
-        }
+        check_inherited_fds()?;
         let config = unsafe { File::from_raw_fd(3) };
         let expected = unsafe { File::from_raw_fd(4) };
         let bytes = input(start + Duration::from_secs(30))?;
-        let request: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
+        let request = gateprobes_podman_lifecycle::parse_unique_object(&bytes).map_err(|_| ())?;
         if request.get("schema").and_then(serde_json::Value::as_str)
             == Some("gate-runtime/podman-capture-v1")
         {

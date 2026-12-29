@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tomllib
 import uuid
-from plugin import COLLECTOR, TYPES, canonical, discover, inventory, series, sha
+from plugin import COLLECTOR, TYPES, canonical, discover, inventory, relative as relative_path, series, sha
 from measure import source_inventories, target_configuration
 
 
@@ -90,11 +90,18 @@ def validate_configuration(repo, root):
 
 
 def validate_effective_cfg_sources(repo, root):
-    manifests = set()
-    for base in (repo, root):
-        for path in base.rglob('Cargo.toml'):
-            if not any(part in {'.git', 'target'} for part in path.parts):
-                manifests.add(path)
+    repo = Path(repo)
+    root = Path(root)
+    root_manifests = {
+        path for path in root.rglob('Cargo.toml')
+        if not any(part in {'.git', 'target'} for part in path.parts)
+    }
+    captured_dirs = {path.parent.relative_to(root) for path in root_manifests}
+    manifests = set(root_manifests)
+    for rel_dir in captured_dirs:
+        repo_manifest = repo / rel_dir / 'Cargo.toml'
+        if repo_manifest.is_file():
+            manifests.add(repo_manifest)
     disabled_build = set()
     for path in sorted(manifests):
         try:
@@ -112,12 +119,17 @@ def validate_effective_cfg_sources(repo, root):
             if isinstance(build, str) and build:
                 raise ValueError(f'unsupported custom build script for effective cfg: {path}')
             raise ValueError(f'invalid package.build for effective cfg: {path}')
-    for base in (repo, root):
-        for path in base.rglob('build.rs'):
-            if any(part in {'.git', 'target'} for part in path.parts):
-                continue
-            if path.parent.resolve() not in disabled_build:
-                raise ValueError(f'unsupported build script for effective cfg: {path}')
+    build_scripts = {
+        path for path in root.rglob('build.rs')
+        if not any(part in {'.git', 'target'} for part in path.parts)
+    }
+    for rel_dir in captured_dirs:
+        repo_build = repo / rel_dir / 'build.rs'
+        if repo_build.is_file():
+            build_scripts.add(repo_build)
+    for path in sorted(build_scripts):
+        if path.parent.resolve() not in disabled_build:
+            raise ValueError(f'unsupported build script for effective cfg: {path}')
 
 
 def validate_toolchain(repo, root):
@@ -138,7 +150,14 @@ def main():
     parser.add_argument('--input', action='append', required=True, help='file/directory to snapshot, including all build/test/migration inputs')
     parser.add_argument('--test', action='append', default=[])
     parser.add_argument('--target')
+    parser.add_argument('--project', default='codexsymphony')
+    parser.add_argument('--component', default='backend')
+    parser.add_argument('--artifact-subdir', default='backend-source')
     args = parser.parse_args()
+    if not args.project or not args.component:
+        raise ValueError('project and component must be nonempty')
+    if len(relative_path(args.artifact_subdir).parts) != 1:
+        raise ValueError('artifact subdirectory must be one component')
     repo = args.repository.resolve(strict=True)
     validate_environment(repo)
     out = args.output.absolute()
@@ -208,10 +227,10 @@ def main():
     tools['cargo-llvm-cov'] = subprocess.check_output(['cargo', 'llvm-cov', '--version'], cwd=root, text=True).strip()
     config = {p: h for p, h in inputs.items() if p.endswith(('Cargo.toml', 'Cargo.lock')) or p.startswith('.cargo/')}
     revision = subprocess.check_output(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip()
-    request = {'schema': 'harness-collector-request/v1', 'project': 'codexsymphony', 'component': 'backend',
+    request = {'schema': 'harness-collector-request/v1', 'project': args.project, 'component': args.component,
                'collector': COLLECTOR, 'context': {'commit': revision, 'base_commit': revision, 'run': 'rust-source-' + uuid.uuid4().hex, 'target': target_triple},
                'requested_capabilities': sorted(TYPES), 'workspace_root': str(root), 'output_root': str(root / 'evidence'),
-               'parameters': {'source_roots': args.source_root, 'boundary': 'production', 'artifact_subdir': 'backend-source'}}
+               'parameters': {'source_roots': args.source_root, 'boundary': 'production', 'artifact_subdir': args.artifact_subdir}}
     (root / 'evidence').mkdir()
     request['parameters']['receipt'] = {'schema': 'rust-source-capture/v1', 'context': request['context'], 'coverage_root': str(root),
                                          'sources': inventory(request), 'inputs': inputs,

@@ -77,6 +77,24 @@ class ClassifyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown dedicated"):
             classify.classify(["plugins/docker-runtime/native/src/main.rs"], registry)
 
+    def test_companion_and_nested_plugin_parent_classify_to_their_plugins(self):
+        root = Path(__file__).resolve().parents[3]
+        registry = classify.load_registry(root)
+
+        driver = classify.classify(["plugins/rust-native-driver/src/main.rs"], registry)
+        self.assertEqual(driver["classes"],
+                         {"docs": False, "plugin": True, "shared": False, "unknown": False})
+        self.assertEqual(driver["plugins"], ["rust-native-plugin"])
+        self.assertTrue(driver["selection"]["run_plugins"])
+
+        for path in ("plugins/docker-runtime/accept.py", "plugins/docker-runtime/plugin.json"):
+            with self.subTest(path=path):
+                runtime = classify.classify([path], registry)
+                self.assertEqual(runtime["classes"],
+                                 {"docs": False, "plugin": True, "shared": False, "unknown": False})
+                self.assertEqual(runtime["plugins"], ["docker-runtime"])
+                self.assertEqual(runtime["matrix"], {"include": []})
+
     def test_pure_documentation_runs_light_checks_only(self):
         result = classify.classify(["docs/README.md", "README.md"], REGISTRY)
         self.assertEqual(result["classes"],

@@ -13,6 +13,7 @@ test('default validation is local and FAIL remains FAIL; opt-in stages only veri
  const f=fixture(t);assert.deepEqual(prepare(f.options),{validated:true,status:'FAIL'});assert.deepEqual(fs.readdirSync(f.root),['input']);
  const result=prepare({...f.options,upload:'true'});assert.equal(result.status,'FAIL');assert.equal(result.name,`gatehouse-html-${f.p.commit}-123-1`);assert.deepEqual(fs.readdirSync(result.directory).sort(),['provenance.json','test_result.html']);assert.deepEqual(fs.readFileSync(path.join(result.directory,'test_result.html')),f.html);
  f.p.core_status='PASS';f.write();assert.equal(validate(f.options).status,'PASS');
+ f.p.core_status='WAIVED';f.write();assert.equal(validate(f.options).status,'WAIVED');
 });
 test('pins, commit and file contents fail closed',t=>{
  const f=fixture(t);assert.throws(()=>prepare({...f.options,digest:'e'.repeat(64)}));assert.throws(()=>prepare({...f.options,commit:'f'.repeat(40)}));

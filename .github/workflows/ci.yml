@@ -512,7 +512,7 @@ jobs:
         uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4
         with:
           path: ~/.npm
-          key: ${{ runner.os }}-node-24-${{ hashFiles(format('{0}/**/package-lock.json', matrix.path)) }}
+          key: ${{ runner.os }}-node-24-${{ hashFiles(format('{0}/**/npm-shrinkwrap.json', matrix.path)) }}
           restore-keys: |
             ${{ runner.os }}-node-24-
             ${{ runner.os }}-node-
@@ -677,7 +677,7 @@ jobs:
         run: ${{ matrix.entries.package }}
 
       - name: Fetch pinned Core consumer (rust)
-        if: matrix.language == 'rust' && matrix.plugin != 'postgres-service'
+        if: matrix.language == 'rust' && matrix.plugin != 'postgres-service' && matrix.plugin != 'rust-lean-formal'
         env:
           CORE_REPOSITORY: ${{ steps.core.outputs.repository }}
           SOURCE_COMMIT: ${{ steps.core.outputs.source_commit }}
@@ -1178,7 +1178,8 @@ jobs:
         run: |
           python3 - <<'PY'
           import os
-          if os.environ['SELECTED'] == 'true' and os.environ['RESULT'] != 'success':
+          selected, result = os.environ['SELECTED'], os.environ['RESULT']
+          if selected not in ('true', 'false') or (selected == 'true' and result != 'success') or (selected == 'false' and result not in ('success', 'skipped')):
               raise SystemExit('new source-risk candidate acceptance missing or failed')
           PY
 

@@ -1,6 +1,7 @@
 'use strict';
 const assert=require('node:assert/strict');
 const canonical=value=>JSON.stringify(sort(value));
+const cmp=(a,b)=>a<b?-1:a>b?1:0;
 function sort(value){if(Array.isArray(value))return value.map(sort);if(value&&typeof value==='object')return Object.fromEntries(Object.keys(value).sort().map(k=>[k,sort(value[k])]));return value;}
 function keys(value,allowed){assert(value&&typeof value==='object'&&!Array.isArray(value));for(const key of Object.keys(value))assert(allowed.includes(key),'unsupported field: '+key);}
 function schema(value,spec,seen=[]){
@@ -11,14 +12,14 @@ function schema(value,spec,seen=[]){
  for(const [kind,fields]of [['string',['minLength','maxLength','pattern']],['array',['minItems','maxItems']]])for(const field of fields)if(value[field]!==undefined)assert.equal(value.type,kind,'constraint/type mismatch');
  for(const field of ['minimum','maximum'])if(value[field]!==undefined)assert(['number','integer'].includes(value.type),'constraint/type mismatch');
  if(value.nullable!==undefined)assert(typeof value.nullable==='boolean');
- if(value.enum){assert(Array.isArray(value.enum)&&value.enum.length);assert.equal(new Set(value.enum.map(canonical)).size,value.enum.length);for(const item of value.enum)validate({...result,enum:undefined},item);result.enum=[...value.enum].sort((a,b)=>canonical(a).localeCompare(canonical(b)));}
+ if(value.enum){assert(Array.isArray(value.enum)&&value.enum.length);assert.equal(new Set(value.enum.map(canonical)).size,value.enum.length);for(const item of value.enum)validate({...result,enum:undefined},item);result.enum=[...value.enum].sort((a,b)=>cmp(canonical(a),canonical(b)));}
  for(const key of ['minimum','maximum','minLength','maxLength','minItems','maxItems'])if(value[key]!==undefined)assert(Number.isFinite(value[key])&&(['minimum','maximum'].includes(key)||Number.isSafeInteger(value[key])&&value[key]>=0));
  if(value.pattern!==undefined){assert.equal(value.type,'string');new RegExp(value.pattern);}
  if(value.type==='object'){
   assert(value.additionalProperties===false,'object must be closed');assert(value.properties&&typeof value.properties==='object');
   result.required=[...(value.required||[])].sort();assert.equal(new Set(result.required).size,result.required.length);
   assert(result.required.every(name=>Object.hasOwn(value.properties,name)),'unknown required property');
-  result.properties=Object.fromEntries(Object.entries(value.properties).sort(([a],[b])=>a.localeCompare(b)).map(([name,child])=>{assert(/^[A-Za-z_][A-Za-z0-9_]*$/.test(name));return[name,schema(child,spec,seen)];}));
+  result.properties=Object.fromEntries(Object.entries(value.properties).sort(([a],[b])=>cmp(a,b)).map(([name,child])=>{assert(/^[A-Za-z_][A-Za-z0-9_]*$/.test(name));return[name,schema(child,spec,seen)];}));
  }else {for(const key of ['properties','required','additionalProperties'])assert(value[key]===undefined,'object-only schema field');}
  if(value.type==='array')result.items=schema(value.items,spec,seen);else assert(value.items===undefined);
  return result;

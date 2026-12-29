@@ -311,6 +311,9 @@ pub(crate) fn health(
     container: &str,
     argv: &[String],
 ) -> Result<HealthObservation> {
+    let Some((entrypoint, args)) = argv.split_first() else {
+        return Err(ERROR);
+    };
     let inspected: ExecInspect = serde_json::from_value(document(bytes)?).map_err(|_| ERROR)?;
     let process = inspected.process_config;
     if inspected.id != exec
@@ -321,8 +324,8 @@ pub(crate) fn health(
         || process.privileged
         || process.tty
         || !process.user.is_empty()
-        || process.entrypoint != argv[0]
-        || process.arguments.unwrap_or_default() != argv[1..]
+        || process.entrypoint != *entrypoint
+        || process.arguments.unwrap_or_default() != args
     {
         return Err(ERROR);
     }
@@ -621,5 +624,6 @@ mod tests {
             health(&body, &exec, &target.object_id, &argv).unwrap(),
             HealthObservation::Completed(0)
         );
+        assert!(health(&body, &exec, &target.object_id, &[]).is_err());
     }
 }

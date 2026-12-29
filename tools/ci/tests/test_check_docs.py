@@ -43,6 +43,17 @@ REGISTRY = {
     },
 }
 
+RELEASES = {
+    "schema": "gateprobes-plugin-releases/v1",
+    "plugins": {
+        "demo": {
+            "tag_prefix": "demo-v",
+            "archive": "demo-{version}.tgz",
+            "manifests": ["plugin.json"],
+        },
+    },
+}
+
 
 class CheckDocsTests(unittest.TestCase):
     def setUp(self):
@@ -66,6 +77,7 @@ class CheckDocsTests(unittest.TestCase):
         }
         (self.root / "docs" / "ownership.json").write_text(json.dumps(ownership))
         (self.root / "plugins" / "registry.json").write_text(json.dumps(REGISTRY))
+        (self.root / "plugins" / "releases.json").write_text(json.dumps(RELEASES))
         (self.root / "protocol" / "demo.schema.json").write_text("{}\n")
         (self.root / "plugins" / "demo" / "plugin.json").write_text(
             json.dumps({"name": "demo", "version": "1", "executable": "demo"}))
@@ -207,6 +219,47 @@ class CheckDocsTests(unittest.TestCase):
         self.assertTrue(any("install entry" in failure for failure in failures), failures)
         self.assertTrue(any("contract entry" in failure for failure in failures), failures)
         self.assertTrue(any("protocol is missing" in failure for failure in failures), failures)
+
+    def test_releases_validation_checks_schema_manifests_and_workloads(self):
+        # Valid workload with product_catalog on disk passes.
+        workload = self.root / "workloads" / "sample-workload"
+        workload.mkdir(parents=True)
+        (workload / "products.json").write_text("{}\n")
+        valid = json.loads(json.dumps(RELEASES))
+        valid["plugins"]["sample-workload"] = {
+            "tag_prefix": "sample-workload-v",
+            "archive": "sample-workload-{version}.tar.gz",
+            "product_catalog": "workloads/sample-workload/products.json",
+        }
+        (self.root / "plugins" / "releases.json").write_text(json.dumps(valid))
+        self.assertEqual(check_docs.check(self.root), [])
+
+        # Missing workload product_catalog fails.
+        (workload / "products.json").unlink()
+        failures = check_docs.check(self.root)
+        self.assertTrue(any("product_catalog is missing" in failure for failure in failures), failures)
+
+        # Invalid schema, unregistered plugin, and missing manifest all fail.
+        broken = {
+            "schema": "wrong/v0",
+            "plugins": {
+                "demo": {
+                    "tag_prefix": "demo-v",
+                    "archive": "demo-{version}.tgz",
+                    "manifests": ["plugin.json", "missing.toml"],
+                },
+                "ghost": {
+                    "tag_prefix": "ghost-v",
+                    "archive": "ghost-{version}.tgz",
+                    "manifests": ["plugin.json"],
+                },
+            },
+        }
+        (self.root / "plugins" / "releases.json").write_text(json.dumps(broken))
+        failures = check_docs.check(self.root)
+        self.assertTrue(any("plugins/releases.json: unknown schema" in failure for failure in failures), failures)
+        self.assertTrue(any("manifest is missing: plugins/demo/missing.toml" in failure for failure in failures), failures)
+        self.assertTrue(any("ghost is neither a registered plugin nor a declared workload" in failure for failure in failures), failures)
 
 
 if __name__ == "__main__":

@@ -60,8 +60,14 @@ fn mismatched_identity_labels_image_and_ports_are_rejected() {
         ("/Image", json!("latest")),
         ("/Config/Labels", json!({})),
         ("/State/Status", json!("unknown")),
-        ("/NetworkSettings/Ports", json!({"5678/tcp":null})),
-        ("/NetworkSettings/Ports", json!({"1234/udp":null})),
+        (
+            "/NetworkSettings/Ports",
+            json!({"5678/tcp":[{"HostIp":"127.0.0.1","HostPort":"5678"}]}),
+        ),
+        (
+            "/NetworkSettings/Ports",
+            json!({"1234/udp":[{"HostIp":"127.0.0.1","HostPort":"1234"}]}),
+        ),
         (
             "/NetworkSettings/Ports",
             json!({"1234/tcp":[{"HostIp":"0.0.0.0","HostPort":"1234"}]}),
@@ -86,6 +92,51 @@ fn mismatched_identity_labels_image_and_ports_are_rejected() {
         &serde_json::to_vec(&value).unwrap(),
         &target,
         Some(&format!("sha256:{}", "f".repeat(64)))
+    )
+    .is_err());
+}
+#[test]
+fn extra_oci_labels_and_null_exposed_ports_are_accepted() {
+    let (target, mut value) = fixture();
+    value["Config"]["Labels"]["org.opencontainers.image.title"] = json!("demo");
+    value["Config"]["Labels"]["org.opencontainers.image.version"] = json!("1.0.0");
+    value["NetworkSettings"]["Ports"] = json!({"1234/tcp":null,"5678/tcp":null,"8080/udp":null});
+    let created = inspect(&serde_json::to_vec(&value).unwrap(), &target, None).unwrap();
+    assert!(created.ports.is_empty());
+    assert!(created
+        .labels
+        .iter()
+        .any(|e| e.key == "org.opencontainers.image.title" && e.value == "demo"));
+
+    value["State"]["Status"] = json!("running");
+    value["NetworkSettings"]["Ports"] = json!({
+        "1234/tcp":[{"HostIp":"127.0.0.1","HostPort":"49152"}],
+        "5678/tcp":null,
+        "8080/udp":null
+    });
+    let running = inspect(&serde_json::to_vec(&value).unwrap(), &target, None).unwrap();
+    assert_eq!(running.ports.len(), 1);
+    assert_eq!(running.ports[0].host_port, 49152);
+
+    let mut extra_published = value.clone();
+    extra_published["NetworkSettings"]["Ports"]["5678/tcp"] =
+        json!([{"HostIp":"127.0.0.1","HostPort":"49153"}]);
+    assert!(inspect(
+        &serde_json::to_vec(&extra_published).unwrap(),
+        &target,
+        None
+    )
+    .is_err());
+
+    let mut missing_required = value;
+    missing_required["Config"]["Labels"]
+        .as_object_mut()
+        .unwrap()
+        .remove("gatehouse.lifecycle.project");
+    assert!(inspect(
+        &serde_json::to_vec(&missing_required).unwrap(),
+        &target,
+        None
     )
     .is_err());
 }

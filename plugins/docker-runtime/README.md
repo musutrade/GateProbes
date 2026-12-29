@@ -1,10 +1,17 @@
-# Docker runtime adapter (unreleased implementation)
+# Docker runtime adapter (archived historical `0.1.1`; superseded)
 
-This directory contains a protected local configuration reader and a bounded,
-read-only Unix HTTP transport. It is not a registered or released plugin and
-does not implement the runtime wire protocol. The transport connects to the
-configured Unix socket; current acceptance uses disposable fake sockets only.
-No real daemon acceptance or command execution is provided.
+> **Status: archived / superseded.** `docker-runtime` `0.1.1` (`docker-runtime-v0.1.1`)
+> is an immutable historical release for the read-only `gate-runtime/v2` inspect
+> protocol and is superseded by `podman-lifecycle` and `docker-lifecycle`.
+> Current-source packaging of `docker-runtime` is retired; do not adopt this
+> adapter for new deployments.
+
+This directory retains the historical Python config/wire test modules alongside
+the shared `native/` Rust crate (which now also builds the `0.2.0` readiness
+binary). The Python modules below implement a protected local configuration
+reader, a bounded read-only Unix HTTP transport, and a fixture-only v2 wire
+acceptance harness using disposable fake Unix sockets. No real daemon acceptance
+or command execution is provided here.
 
 `config.load(path, expected_sha256)` requires an independent SHA-256 pin for the
 exact configuration bytes. The private regular single-link config is owned by

@@ -15,6 +15,7 @@ const {
 } = require("./protocol.cjs");
 const equal = (a, b, message) =>
   assert.equal(canonical(a), canonical(b), message);
+const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 function project(request, args) {
   assert(
@@ -53,7 +54,7 @@ function project(request, args) {
     "project configuration mismatch",
   );
   const measurement = binding.request;
-  const identity = series(measurement, measurement.parameters.receipt);
+  const identity = series(measurement);
   const input = request.input;
   assert.equal(input.schema, "harness-project-collector-request/v1");
   equal(input.collector, COLLECTOR, "project collector identity mismatch");
@@ -92,9 +93,7 @@ function project(request, args) {
       })),
     )
     .sort(
-      (a, b) =>
-        a.subject.localeCompare(b.subject) ||
-        a.capability.localeCompare(b.capability),
+      (a, b) => cmp(a.subject, b.subject) || cmp(a.capability, b.capability),
     );
   equal(input.bindings, expected, "incomplete project capability bindings");
   const result = collect(measurement);

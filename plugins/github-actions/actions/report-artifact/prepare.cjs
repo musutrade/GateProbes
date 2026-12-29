@@ -37,7 +37,7 @@ function validate(options) {
   requireThat(provenance.toString('utf8') === JSON.stringify(p, null, 2), 'noncanonical export provenance');
   requireThat(Object.keys(p).sort().join(',') === 'commit,core_status,evidence_complete,html,index_sha256,invocation_id,machine_sha256,manifest_sha256,schema', 'unknown export fields');
   requireThat(p.schema === 'harness-html-export/v1' && p.commit === commit && p.evidence_complete === true, 'export identity or completeness mismatch');
-  requireThat(['PASS', 'FAIL'].includes(p.core_status), 'unknown Core status');
+  requireThat(['PASS', 'WAIVED', 'FAIL'].includes(p.core_status), 'unknown Core status');
   requireThat(typeof p.invocation_id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(p.invocation_id), 'invalid invocation identity');
   for (const field of ['machine_sha256', 'manifest_sha256', 'index_sha256']) requireThat(hex(p[field], [64]), 'invalid source digest');
   requireThat(p.html && Object.keys(p.html).sort().join(',') === 'path,sha256,size_bytes' && p.html.path === 'test_result.html' && hex(p.html.sha256, [64]), 'invalid HTML identity');

@@ -72,15 +72,18 @@ def exclusive(path, data):
         os.fsync(stream.fileno())
 
 
-def replace(path, data):
+def replace(path, data, mode=None):
     path = safe(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if mode is None:
+        mode = (path.stat().st_mode & 0o777) if path.exists() else 0o644
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
     try:
+        os.chmod(temporary, mode)
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -138,7 +141,8 @@ def prepare(args):
             payload = Path(temporary) / "payload"
             payload.write_bytes(DOMAIN + manifest_bytes)
             signature = subprocess.check_output([
-                "openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(safe(args.signing_key)), "-in", str(payload)])
+                "openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(safe(args.signing_key)), "-in", str(payload)],
+                timeout=60)
             if len(signature) != 64:
                 raise ValueError("v1 requires an operator-owned Ed25519 key")
             (stage / "plugin.sig").write_bytes(encode({"key_id": args.key_id, "signature": base64.b64encode(signature).decode()}))
@@ -183,7 +187,7 @@ def preflight(core, lock, store, trusted_keys):
     for key in trusted_keys:
         command += ["--plugin-trusted-key", str(safe(key))]
     command += ["plugins", "--lock", str(lock), "--json"]
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     if result.returncode:
         raise ValueError("Core rejected prepared plugins:\n" + result.stdout.decode(errors="replace") + result.stderr.decode(errors="replace"))
     report = decode(result.stdout)
@@ -205,9 +209,24 @@ def operation(active):
         marker.rmdir()
 
 
+@contextmanager
+def store_lock(store):
+    store = safe(store)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    marker = safe(store.parent / f".{store.name}.store-lock")
+    try:
+        marker.mkdir(mode=0o700)
+    except FileExistsError as error:
+        raise ValueError("another install holds the shared store lock: " + str(marker)) from error
+    try:
+        yield
+    finally:
+        marker.rmdir()
+
+
 def apply(args):
     value = decode(safe(args.plan).read_bytes())
-    with operation(lock_target(value["active_lock"])):
+    with operation(lock_target(value["active_lock"])), store_lock(safe(value["store"])):
         _apply(args)
 
 
@@ -242,17 +261,19 @@ def _apply(args):
             if target.exists():
                 continue  # Core verifies it below; never overwrite an installed identity.
             source = safe(prepared / row["name"] / row["version"])
+            if any(p.is_symlink() for p in source.rglob("*")):
+                raise ValueError("symlink inside prepared plugin package: " + str(source))
             target.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=target.parent) as staging:
                 package = Path(staging) / "package"
-                shutil.copytree(source, package, symlinks=True)
+                shutil.copytree(source, package, symlinks=False)
                 package.rename(target)
         preflight(args.core, lock, store, args.trusted_key)
     if snapshot(active) != value["previous_lock"]:
         raise ValueError("active lock changed during install; retained receipt and immutable packages, no lock replacement")
     replace(active, data)
     record["state"] = "applied"
-    replace(receipt, encode(record))
+    replace(receipt, encode(record), mode=0o600)
     print("Installed explicit pins; rollback receipt: " + str(receipt))
 
 

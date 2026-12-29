@@ -165,39 +165,41 @@ fn binding(executable: &Path) -> Result<Value> {
     )
 }
 
-fn convert(source: &str, project: &str, executable: &Path) -> Result<Value> {
-    let raw: toml::Value = toml::from_str(source)?;
-    let mut config = match raw.get("version").and_then(toml::Value::as_integer) {
-        Some(1) => legacy(source, project)?,
-        Some(2) => serde_json::to_value(raw)?,
-        _ => bail!("unsupported flow version"),
-    };
+fn select_migrated_services(config: &mut Value, is_v1: bool) -> Result<Vec<String>> {
     let mut selected = Vec::new();
-    if config["service_checks"].is_null() {
-        config["service_checks"] = json!({});
-    }
     for (id, service) in config["services"]
         .as_object_mut()
         .context("services required")?
     {
-        if let Some(policy) = service
+        let table = service
             .as_object_mut()
-            .unwrap()
-            .remove("external_value_policy")
-        {
+            .context("service entry must be a table")?;
+        if let Some(policy) = table.remove("external_value_policy") {
             match policy.as_str() {
                 Some("isolated-postgres") => selected.push(id.clone()),
                 Some("none") => {}
                 _ => bail!("unknown legacy external policy"),
             }
-        } else if id == "test-postgres" && source.contains("version = 1") {
-            selected.push(id.clone());
         }
     }
-    // TOML spacing is irrelevant to deciding v1 mapping.
-    if config["services"]["test-postgres"].is_object() && raw_version(source)? == 1 {
+    if is_v1 && config["services"]["test-postgres"].is_object() {
         selected = vec!["test-postgres".into()];
     }
+    Ok(selected)
+}
+
+fn convert(source: &str, project: &str, executable: &Path) -> Result<Value> {
+    let raw: toml::Value = toml::from_str(source)?;
+    let raw_ver = raw.get("version").and_then(toml::Value::as_integer);
+    let mut config = match raw_ver {
+        Some(1) => legacy(source, project)?,
+        Some(2) => serde_json::to_value(raw)?,
+        _ => bail!("unsupported flow version"),
+    };
+    if config["service_checks"].is_null() {
+        config["service_checks"] = json!({});
+    }
+    let selected = select_migrated_services(&mut config, raw_ver == Some(1))?;
     for id in selected {
         let checks = config["service_checks"]
             .as_object_mut()
@@ -230,12 +232,6 @@ fn convert(source: &str, project: &str, executable: &Path) -> Result<Value> {
         }
     }
     Ok(config)
-}
-fn raw_version(source: &str) -> Result<i64> {
-    Ok(toml::from_str::<toml::Value>(source)?
-        .get("version")
-        .and_then(toml::Value::as_integer)
-        .unwrap_or(0))
 }
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -309,5 +305,25 @@ mod tests {
         .is_err());
         let serialized = toml::to_string(&toml::Value::try_from(migrated).unwrap()).unwrap();
         assert!(convert(&serialized, "fixture", &exe).is_ok());
+    }
+
+    #[test]
+    fn v2_comment_mentioning_version_1_and_non_table_service_are_handled_safely() {
+        let exe = std::env::current_exe().unwrap();
+        let v2_with_comment = r#"
+# upgraded from version = 1
+version = 2
+[services.test-postgres]
+kind = "environment"
+"#;
+        let migrated = convert(v2_with_comment, "fixture", &exe).unwrap();
+        assert!(migrated["service_checks"].as_object().unwrap().is_empty());
+
+        let non_table = r#"
+version = 2
+[services]
+broken = "not-a-table"
+"#;
+        assert!(convert(non_table, "fixture", &exe).is_err());
     }
 }

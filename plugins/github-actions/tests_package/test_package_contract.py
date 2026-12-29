@@ -22,7 +22,8 @@ sys.path.insert(0, str(ROOT / "tools/release"))
 
 import package_actions  # noqa: E402
 
-ARCHIVE = "gateprobes-github-actions-1.0.0.tar.gz"
+VERSION = json.loads((ROOT / "plugins/github-actions/plugin.json").read_text())["version"]
+ARCHIVE = f"gateprobes-github-actions-{VERSION}.tar.gz"
 SCAFFOLD = ("plugins/releases.json",)
 MEMBERS = (
     "LICENSE",
@@ -44,7 +45,6 @@ def clean_env() -> dict:
     return {key: value for key, value in os.environ.items() if key not in STRIPPED}
 
 
-@unittest.skipUnless(shutil.which("node"), "Node.js is required for the actions package")
 class PackageContract(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -93,7 +93,7 @@ class PackageContract(unittest.TestCase):
                 self.assertEqual(stream.extractfile(member).read(), expected[member.name])
         sbom = json.loads((first / (ARCHIVE + ".sbom.cdx.json")).read_bytes())
         self.assertEqual(sbom["metadata"]["component"],
-                         {"type": "application", "name": "github-actions", "version": "1.0.0"})
+                         {"type": "application", "name": "github-actions", "version": VERSION})
         self.assertEqual({c["name"]: c["hashes"][0]["content"] for c in sbom["components"]},
                          {name: hashlib.sha256(expected[f"{prefix}/{name}"]).hexdigest()
                           for name in MEMBERS})
