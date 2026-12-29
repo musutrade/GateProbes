@@ -1,3 +1,4 @@
+use crate::runtime::RuntimeProfile;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -58,6 +59,18 @@ pub struct ToolchainArgs {
     #[arg(long, global = true, env = "HAX_CACHE_DIR")]
     pub hax_cache_dir: Option<PathBuf>,
 
+    /// Directory containing offline frozen Lean runtime packages for `aeneas_core`.
+    #[arg(long, global = true, env = "RUST_LEAN_RUNTIME_DIR")]
+    pub runtime_bundle: Option<PathBuf>,
+
+    /// Path to a `gateprobes-tool-lock/v1` JSON/TOML file pinning tool versions and SHA-256 digests.
+    #[arg(long, global = true, env = "RUST_LEAN_TOOL_LOCK")]
+    pub tool_lock: Option<PathBuf>,
+
+    /// Optional directory for controlled offline extraction & Model.olean build cache (G4).
+    #[arg(long, global = true, env = "RUST_LEAN_CACHE_DIR")]
+    pub cache_dir: Option<PathBuf>,
+
     /// Explicit path to the cargo-hax executable.
     #[arg(long, global = true)]
     pub cargo_hax: Option<PathBuf>,
@@ -107,6 +120,10 @@ pub struct VerifyArgs {
     #[arg(long, value_enum)]
     pub mode: Option<VerificationMode>,
 
+    /// Lean runtime profile (`minimal_prelude` or `aeneas_core`).
+    #[arg(long, value_enum)]
+    pub runtime_profile: Option<RuntimeProfile>,
+
     /// Path to the sorry-free protected formal contract TOML (for strict/critical modes).
     #[arg(long)]
     pub contract: Option<PathBuf>,
@@ -126,6 +143,22 @@ pub struct VerifyArgs {
     /// Optional package or crate name inside a Cargo workspace.
     #[arg(long, alias = "crate")]
     pub package: Option<String>,
+
+    /// Cargo feature(s) to activate for target crate extraction (comma-separated or repeatable).
+    #[arg(long = "features", alias = "feature", value_delimiter = ',')]
+    pub features: Vec<String>,
+
+    /// Do not activate the target crate's `default` feature during extraction.
+    #[arg(long)]
+    pub no_default_features: bool,
+
+    /// Explicit Rust `--cfg` flag(s) to pass during extraction (e.g. `my_mode` or `tier="pro"`).
+    #[arg(long = "cfg")]
+    pub cfgs: Vec<String>,
+
+    /// Fail closed if `Cargo.lock` is missing (otherwise enforced automatically whenever present).
+    #[arg(long)]
+    pub require_lockfile: bool,
 
     /// Optional namespace filter passed to `cargo hax into -i <expr> lean`.
     #[arg(short = 'i', long)]
@@ -191,6 +224,14 @@ pub struct DoctorArgs {
     /// Verification mode whose toolchain prerequisites should be checked.
     #[arg(long, value_enum, default_value_t = VerificationMode::Lightweight)]
     pub mode: VerificationMode,
+
+    /// Lean runtime profile whose offline dependencies should be checked.
+    #[arg(long, value_enum, default_value_t = RuntimeProfile::MinimalPrelude)]
+    pub runtime_profile: RuntimeProfile,
+
+    /// Optional symbol(s) to probe via Lean `#check` under the selected runtime profile.
+    #[arg(long = "check-symbol")]
+    pub check_symbols: Vec<String>,
 }
 
 #[derive(Debug, Clone, Args)]

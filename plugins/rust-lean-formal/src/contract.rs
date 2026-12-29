@@ -3,6 +3,12 @@ use crate::cli::VerificationMode;
 use crate::config::{
     AxiomsConfig, CrateConfig, LeanConfig, DEFAULT_HAX_TIMEOUT_SECS, DEFAULT_LEAN_TIMEOUT_SECS,
 };
+use crate::diagnostics::{
+    detect_forbidden_lean_constructs, detect_user_compat_alias_injection, DiagnosticStage,
+};
+use crate::runtime::{
+    resolve_runtime_config, ResolvedRuntimeConfig, RuntimeConfig, RuntimeProfile,
+};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -90,6 +96,8 @@ pub struct FormalContractFile {
     #[serde(default)]
     pub lean: LeanConfig,
     #[serde(default)]
+    pub runtime: RuntimeConfig,
+    #[serde(default)]
     pub axioms: AxiomsConfig,
     #[serde(default)]
     pub coverage: CoverageConfig,
@@ -118,6 +126,10 @@ pub struct ResolvedContract {
     pub manifest: PathBuf,
     pub manifest_rel: String,
     pub package: Option<String>,
+    pub features: Vec<String>,
+    pub no_default_features: bool,
+    pub cfg: Vec<String>,
+    pub require_lockfile: bool,
     pub include_namespaces: Option<String>,
     pub charon_args: Option<String>,
     pub aeneas_args: Option<String>,
@@ -128,6 +140,7 @@ pub struct ResolvedContract {
     pub extract_defs: Vec<String>,
     pub hax_timeout_secs: u64,
     pub lean_timeout_secs: u64,
+    pub runtime: ResolvedRuntimeConfig,
     pub allowed_axioms: BTreeSet<String>,
     pub coverage: CoverageConfig,
     pub theorems: Vec<TheoremChallenge>,
@@ -174,6 +187,13 @@ pub fn load_formal_contract(path: &Path) -> Result<ResolvedContract> {
     let prelude = load_optional_snapshot(&base_dir, parsed.lean.prelude.as_deref())?;
     let helpers = load_snapshots(&base_dir, &parsed.lean.helpers)?;
     let specs = resolve_contract_specs(&base_dir, &parsed.lean)?;
+    let runtime = resolve_runtime_config(
+        &base_dir,
+        parsed.lean.runtime_profile,
+        &parsed.runtime,
+        None,
+        None,
+    )?;
 
     Ok(ResolvedContract {
         contract_path: path.to_path_buf(),
@@ -183,6 +203,10 @@ pub fn load_formal_contract(path: &Path) -> Result<ResolvedContract> {
         manifest,
         manifest_rel,
         package: parsed.crate_cfg.package,
+        features: parsed.crate_cfg.features,
+        no_default_features: parsed.crate_cfg.no_default_features,
+        cfg: parsed.crate_cfg.cfg,
+        require_lockfile: parsed.crate_cfg.require_lockfile,
         include_namespaces: parsed.crate_cfg.include_namespaces,
         charon_args: parsed.crate_cfg.charon_args,
         aeneas_args: parsed.crate_cfg.aeneas_args,
@@ -199,6 +223,7 @@ pub fn load_formal_contract(path: &Path) -> Result<ResolvedContract> {
             .lean
             .lean_timeout_secs
             .unwrap_or(DEFAULT_LEAN_TIMEOUT_SECS),
+        runtime,
         allowed_axioms,
         coverage: parsed.coverage,
         theorems: parsed.theorems,
@@ -259,7 +284,14 @@ pub fn validate_sorry_free_statement(name: &str, statement: &str) -> Result<()> 
             "theorem `{name}` statement in contract must contain only signature/proposition without `:=` proof body"
         );
     }
-    for token in ["sorry", "sorryAx", "admit", "axiom", "native_decide"] {
+    for token in [
+        "sorry",
+        "sorryAx",
+        "admit",
+        "axiom",
+        "opaque",
+        "native_decide",
+    ] {
         if contains_word(trimmed, token) {
             bail!("theorem `{name}` statement must not contain `{token}`");
         }
@@ -546,11 +578,51 @@ fn resolve_rel(base: &Path, path: &Path) -> PathBuf {
 }
 
 /// Enforce monotonic anti-downgrade rules comparing candidate contract against a host-pinned
-/// trusted baseline contract. Rejects mode downgrade, Prelude/helper tampering, scope narrowing,
-/// axiom widening, theorem removal/weakening, obligation removal, and PR self-approved new waivers.
+/// trusted baseline contract. Rejects mode downgrade, runtime profile downgrade/tampering,
+/// Prelude/helper tampering, scope narrowing, axiom widening, theorem removal/weakening,
+/// obligation removal, and PR self-approved new waivers.
 pub fn verify_against_baseline(
     baseline: &ResolvedContract,
     candidate_mode: VerificationMode,
+    candidate: Option<&ResolvedContract>,
+) -> BaselineAudit {
+    let effective_profile = candidate
+        .map(|c| c.runtime.profile)
+        .unwrap_or(RuntimeProfile::MinimalPrelude);
+    verify_against_baseline_with_profile(baseline, candidate_mode, effective_profile, candidate)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EffectiveBuildFlags<'a> {
+    pub features: &'a [String],
+    pub no_default_features: bool,
+    pub cfg: &'a [String],
+    pub require_lockfile: bool,
+}
+
+pub fn verify_against_baseline_with_profile(
+    baseline: &ResolvedContract,
+    candidate_mode: VerificationMode,
+    effective_profile: RuntimeProfile,
+    candidate: Option<&ResolvedContract>,
+) -> BaselineAudit {
+    let empty_build = EffectiveBuildFlags::default();
+    let eff = candidate
+        .map(|c| EffectiveBuildFlags {
+            features: &c.features,
+            no_default_features: c.no_default_features,
+            cfg: &c.cfg,
+            require_lockfile: c.require_lockfile,
+        })
+        .unwrap_or(empty_build);
+    verify_against_baseline_with_build(baseline, candidate_mode, effective_profile, &eff, candidate)
+}
+
+pub fn verify_against_baseline_with_build(
+    baseline: &ResolvedContract,
+    candidate_mode: VerificationMode,
+    effective_profile: RuntimeProfile,
+    effective_build: &EffectiveBuildFlags<'_>,
     candidate: Option<&ResolvedContract>,
 ) -> BaselineAudit {
     let mut violations = Vec::new();
@@ -559,6 +631,12 @@ pub fn verify_against_baseline(
         violations.push(format!(
             "verification mode downgraded from trusted baseline `{}` to `{}`",
             baseline.mode, candidate_mode
+        ));
+    }
+    if effective_profile < baseline.runtime.profile {
+        violations.push(format!(
+            "runtime profile downgraded from trusted baseline `{}` to `{}`",
+            baseline.runtime.profile, effective_profile
         ));
     }
 
@@ -583,7 +661,8 @@ pub fn verify_against_baseline(
         ));
     }
 
-    check_axioms_and_scope(baseline, cand, &mut violations);
+    check_runtime_against_baseline(baseline, cand, &mut violations);
+    check_axioms_and_scope(baseline, cand, effective_build, &mut violations);
     check_prelude_and_helpers(baseline, cand, &mut violations);
     check_theorems_and_obligations(baseline, cand, &mut violations);
     check_waivers_against_baseline(baseline, cand, &mut violations);
@@ -597,9 +676,128 @@ pub fn verify_against_baseline(
     }
 }
 
+fn check_runtime_against_baseline(
+    baseline: &ResolvedContract,
+    cand: &ResolvedContract,
+    violations: &mut Vec<String>,
+) {
+    let base_rt = &baseline.runtime;
+    let cand_rt = &cand.runtime;
+    if cand_rt.profile < base_rt.profile {
+        violations.push(format!(
+            "candidate contract runtime_profile `{}` downgraded from trusted baseline `{}`",
+            cand_rt.profile, base_rt.profile
+        ));
+    }
+    check_pinned_opt(
+        "runtime manifest_sha256",
+        base_rt.pinned_manifest_sha256.as_deref(),
+        cand_rt.pinned_manifest_sha256.as_deref(),
+        violations,
+    );
+    check_pinned_opt(
+        "runtime bundle_sha256",
+        base_rt.pinned_bundle_sha256.as_deref(),
+        cand_rt.pinned_bundle_sha256.as_deref(),
+        violations,
+    );
+    check_pinned_opt(
+        "runtime lean_version",
+        base_rt.pinned_lean_version.as_deref(),
+        cand_rt.pinned_lean_version.as_deref(),
+        violations,
+    );
+    check_pinned_opt(
+        "runtime aeneas_version",
+        base_rt.pinned_aeneas_version.as_deref(),
+        cand_rt.pinned_aeneas_version.as_deref(),
+        violations,
+    );
+    check_pinned_opt(
+        "runtime hax_lean_version",
+        base_rt.pinned_hax_lean_version.as_deref(),
+        cand_rt.pinned_hax_lean_version.as_deref(),
+        violations,
+    );
+    check_pinned_opt(
+        "runtime tool_lock sha256",
+        base_rt.tool_lock_sha256.as_deref(),
+        cand_rt.tool_lock_sha256.as_deref(),
+        violations,
+    );
+    if cand_rt.native_clamp_adapter != base_rt.native_clamp_adapter {
+        if base_rt.native_clamp_adapter {
+            violations.push(
+                "runtime `native_clamp_adapter` disabled relative to trusted baseline".to_string(),
+            );
+        } else {
+            violations.push(
+                "runtime `native_clamp_adapter` enabled without approval in trusted baseline"
+                    .to_string(),
+            );
+        }
+    }
+    check_pinned_opt(
+        "runtime native_clamp_adapter_sha256",
+        base_rt.native_clamp_adapter_sha256.as_deref(),
+        cand_rt.native_clamp_adapter_sha256.as_deref(),
+        violations,
+    );
+    check_monotonic_list(
+        "runtime required_modules",
+        &base_rt.required_modules,
+        &cand_rt.required_modules,
+        violations,
+    );
+    check_monotonic_list(
+        "runtime required_packages",
+        &base_rt.required_packages,
+        &cand_rt.required_packages,
+        violations,
+    );
+    check_monotonic_list(
+        "runtime required_symbols",
+        &base_rt.required_symbols,
+        &cand_rt.required_symbols,
+        violations,
+    );
+}
+
+fn check_pinned_opt(
+    label: &str,
+    base_val: Option<&str>,
+    cand_val: Option<&str>,
+    violations: &mut Vec<String>,
+) {
+    if let Some(expected) = base_val {
+        if cand_val != Some(expected) {
+            violations.push(format!(
+                "{label} modified or removed relative to trusted baseline (expected `{expected}`, got `{}`)",
+                cand_val.unwrap_or("<none>")
+            ));
+        }
+    }
+}
+
+fn check_monotonic_list(
+    label: &str,
+    base_items: &[String],
+    cand_items: &[String],
+    violations: &mut Vec<String>,
+) {
+    for item in base_items {
+        if !cand_items.contains(item) {
+            violations.push(format!(
+                "{label} dropped baseline requirement `{item}` in candidate contract"
+            ));
+        }
+    }
+}
+
 fn check_axioms_and_scope(
     baseline: &ResolvedContract,
     cand: &ResolvedContract,
+    effective_build: &EffectiveBuildFlags<'_>,
     violations: &mut Vec<String>,
 ) {
     for ax in &cand.allowed_axioms {
@@ -622,7 +820,53 @@ fn check_axioms_and_scope(
                 .to_string(),
         );
     }
+    check_build_flags_against_baseline(baseline, cand, effective_build, violations);
     check_coverage_scope(baseline, cand, violations);
+}
+
+fn check_build_flags_against_baseline(
+    baseline: &ResolvedContract,
+    cand: &ResolvedContract,
+    effective_build: &EffectiveBuildFlags<'_>,
+    violations: &mut Vec<String>,
+) {
+    let base_feats: BTreeSet<&str> = baseline.features.iter().map(String::as_str).collect();
+    let cand_feats: BTreeSet<&str> = cand.features.iter().map(String::as_str).collect();
+    let eff_feats: BTreeSet<&str> = effective_build
+        .features
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if cand_feats != base_feats || eff_feats != base_feats {
+        violations.push(format!(
+            "extraction `features` modified relative to trusted baseline (expected {:?}, contract {:?}, effective {:?})",
+            baseline.features, cand.features, effective_build.features
+        ));
+    }
+    if cand.no_default_features != baseline.no_default_features
+        || effective_build.no_default_features != baseline.no_default_features
+    {
+        violations.push(format!(
+            "extraction `no_default_features` modified relative to trusted baseline (expected {}, contract {}, effective {})",
+            baseline.no_default_features,
+            cand.no_default_features,
+            effective_build.no_default_features
+        ));
+    }
+    let base_cfgs: BTreeSet<&str> = baseline.cfg.iter().map(String::as_str).collect();
+    let cand_cfgs: BTreeSet<&str> = cand.cfg.iter().map(String::as_str).collect();
+    let eff_cfgs: BTreeSet<&str> = effective_build.cfg.iter().map(String::as_str).collect();
+    if cand_cfgs != base_cfgs || eff_cfgs != base_cfgs {
+        violations.push(format!(
+            "extraction `cfg` flags modified relative to trusted baseline (expected {:?}, contract {:?}, effective {:?})",
+            baseline.cfg, cand.cfg, effective_build.cfg
+        ));
+    }
+    if baseline.require_lockfile && (!cand.require_lockfile || !effective_build.require_lockfile) {
+        violations.push(
+            "extraction `require_lockfile` disabled relative to trusted baseline".to_string(),
+        );
+    }
 }
 
 fn check_coverage_scope(
@@ -679,6 +923,39 @@ fn check_prelude_and_helpers(
             violations.push(format!(
                 "shared Lean specification helper `{}` modified relative to trusted baseline",
                 base_helper.rel_path
+            ));
+        }
+    }
+    let mut combined_helpers = cand
+        .prelude
+        .as_ref()
+        .map(|p| p.content.clone())
+        .unwrap_or_default();
+    for h in &cand.helpers {
+        if !combined_helpers.is_empty() {
+            combined_helpers.push_str("\n\n");
+        }
+        combined_helpers.push_str(&h.content);
+    }
+    for diag in detect_user_compat_alias_injection(
+        "prelude+helpers",
+        &combined_helpers,
+        DiagnosticStage::Baseline,
+    ) {
+        violations.push(format!(
+            "candidate prelude/helpers attempt compat alias injection: {}",
+            diag.message
+        ));
+    }
+    for extra_helper in &cand.helpers[baseline.helpers.len()..] {
+        for diag in detect_forbidden_lean_constructs(
+            &extra_helper.rel_path,
+            &extra_helper.content,
+            DiagnosticStage::Baseline,
+        ) {
+            violations.push(format!(
+                "unreviewed candidate helper introduces forbidden construct: {}",
+                diag.message
             ));
         }
     }
@@ -881,5 +1158,306 @@ expires_at = "2099-01-01T00:00:00Z"
         let plus = parse_rfc3339_unix_secs("2026-12-27T18:00:00+08:00").unwrap();
         assert_eq!(z, plus);
         assert!(parse_rfc3339_unix_secs("not-a-date").is_err());
+    }
+
+    #[test]
+    fn rejects_opaque_in_statement_and_blocks_runtime_downgrade_or_pin_tampering() {
+        assert!(validate_sorry_free_statement("t", "opaque foo : Nat").is_err());
+
+        let base_dir = tempdir().unwrap();
+        let cand_dir = tempdir().unwrap();
+        let base_path = write_sample_contract(
+            base_dir.path(),
+            "critical",
+            r#"
+[runtime]
+profile = "aeneas_core"
+manifest_sha256 = "aaaa"
+bundle_sha256 = "bbbb"
+lean_version = "4.36.0"
+aeneas_version = "build-cfd79c8"
+hax_lean_version = "v0.3.46"
+required_modules = ["Aeneas", "CoreModels"]
+required_symbols = ["core.option.Option"]
+"#,
+        );
+        let cand_path = write_sample_contract(
+            cand_dir.path(),
+            "critical",
+            r#"
+[runtime]
+profile = "minimal_prelude"
+manifest_sha256 = "tampered"
+bundle_sha256 = "tampered"
+lean_version = "4.0.0"
+required_modules = ["Std"]
+required_symbols = []
+"#,
+        );
+
+        let base = load_formal_contract(&base_path).unwrap();
+        let cand = load_formal_contract(&cand_path).unwrap();
+        let audit = verify_against_baseline_with_profile(
+            &base,
+            cand.mode,
+            cand.runtime.profile,
+            Some(&cand),
+        );
+        assert!(!audit.passed);
+        let joined = audit.violations.join("\n");
+        assert!(joined.contains("runtime profile downgraded"));
+        assert!(joined.contains("manifest_sha256"));
+        assert!(joined.contains("bundle_sha256"));
+        assert!(joined.contains("lean_version"));
+        assert!(joined.contains("aeneas_version"));
+        assert!(joined.contains("hax_lean_version"));
+        assert!(joined.contains("required_modules"));
+        assert!(joined.contains("required_symbols"));
+    }
+
+    #[test]
+    fn rejects_conflicting_lean_and_runtime_profiles_and_unreviewed_opaque_helper() {
+        let dir = tempdir().unwrap();
+        let path = write_sample_contract(
+            dir.path(),
+            "strict",
+            r#"
+[runtime]
+profile = "aeneas_core"
+"#,
+        );
+        let raw = fs::read_to_string(&path).unwrap().replace(
+            "[lean]\n",
+            "[lean]\nruntime_profile = \"minimal_prelude\"\n",
+        );
+        fs::write(&path, raw).unwrap();
+        assert!(load_formal_contract(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting runtime profiles"));
+
+        let base_dir = tempdir().unwrap();
+        let cand_dir = tempdir().unwrap();
+        let base_p = write_sample_contract(base_dir.path(), "strict", "");
+        let cand_p = write_sample_contract(cand_dir.path(), "strict", "");
+        fs::write(
+            cand_dir.path().join("proofs/Extra.lean"),
+            "opaque backdoor : Nat\n",
+        )
+        .unwrap();
+        let cand_raw = fs::read_to_string(&cand_p).unwrap().replace(
+            "helpers = [\"proofs/Helpers.lean\"]",
+            "helpers = [\"proofs/Helpers.lean\", \"proofs/Extra.lean\"]",
+        );
+        fs::write(&cand_p, cand_raw).unwrap();
+        let base = load_formal_contract(&base_p).unwrap();
+        let cand = load_formal_contract(&cand_p).unwrap();
+        let audit = verify_against_baseline(&base, cand.mode, Some(&cand));
+        assert!(!audit.passed);
+        assert!(audit.violations.iter().any(|v| v.contains("opaque")));
+    }
+
+    #[test]
+    fn baseline_blocks_coverage_scope_narrowing() {
+        let base_dir = tempdir().unwrap();
+        let base_p = write_sample_contract(
+            base_dir.path(),
+            "critical",
+            "[coverage]\nenabled = true\nvisibility = \"all\"\n",
+        );
+        let base = load_formal_contract(&base_p).unwrap();
+
+        let cases = [
+            (
+                "[coverage]\nenabled = false\nvisibility = \"all\"\n",
+                "coverage disabled",
+            ),
+            (
+                "[coverage]\nenabled = true\nvisibility = \"public\"\n",
+                "visibility narrowed",
+            ),
+            (
+                "[coverage]\nenabled = true\nvisibility = \"all\"\nexclude_paths = [\"src/skip.rs\"]\n",
+                "exclude_paths",
+            ),
+            (
+                "[coverage]\nenabled = true\nvisibility = \"all\"\ninclude_paths = [\"src/only.rs\"]\n",
+                "include_paths",
+            ),
+        ];
+        for (cov_toml, expected_substr) in cases {
+            let cand_dir = tempdir().unwrap();
+            let cand_p = write_sample_contract(cand_dir.path(), "critical", cov_toml);
+            let cand = load_formal_contract(&cand_p).unwrap();
+            let audit = verify_against_baseline(&base, cand.mode, Some(&cand));
+            assert!(
+                !audit.passed,
+                "expected narrowing `{cov_toml}` to be rejected"
+            );
+            assert!(
+                audit.violations.iter().any(|v| v.contains(expected_substr)),
+                "violations for `{cov_toml}` were {:?}",
+                audit.violations
+            );
+        }
+    }
+
+    #[test]
+    fn baseline_blocks_native_clamp_adapter_toggle_and_sha_tampering() {
+        let adapter_sha = crate::runtime::NATIVE_CLAMP_ADAPTER_SHA256;
+        let manifest_sha = crate::runtime::TRUSTED_NATIVE_CLAMP_RUNTIME_MANIFEST_SHA256;
+        let bundle_sha = crate::runtime::TRUSTED_NATIVE_CLAMP_RUNTIME_BUNDLE_SHA256;
+
+        let base_on_dir = tempdir().unwrap();
+        let base_on_p = write_sample_contract(
+            base_on_dir.path(),
+            "critical",
+            &format!(
+                r#"
+[runtime]
+profile = "aeneas_core"
+manifest_sha256 = "{manifest_sha}"
+bundle_sha256 = "{bundle_sha}"
+native_clamp_adapter = true
+native_clamp_adapter_sha256 = "{adapter_sha}"
+"#
+            ),
+        );
+        let base_on = load_formal_contract(&base_on_p).unwrap();
+
+        // Candidate silently disables adapter -> rejected
+        let cand_off_dir = tempdir().unwrap();
+        let cand_off_p = write_sample_contract(
+            cand_off_dir.path(),
+            "critical",
+            &format!(
+                r#"
+[runtime]
+profile = "aeneas_core"
+manifest_sha256 = "{manifest_sha}"
+bundle_sha256 = "{bundle_sha}"
+"#
+            ),
+        );
+        let cand_off = load_formal_contract(&cand_off_p).unwrap();
+        let audit_off = verify_against_baseline(&base_on, cand_off.mode, Some(&cand_off));
+        assert!(!audit_off.passed);
+        assert!(audit_off
+            .violations
+            .iter()
+            .any(|v| v.contains("native_clamp_adapter") && v.contains("disabled")));
+
+        // Candidate tampers adapter SHA -> rejected
+        let cand_bad_sha_dir = tempdir().unwrap();
+        let cand_bad_sha_p = write_sample_contract(
+            cand_bad_sha_dir.path(),
+            "critical",
+            &format!(
+                r#"
+[runtime]
+profile = "aeneas_core"
+manifest_sha256 = "{manifest_sha}"
+bundle_sha256 = "{bundle_sha}"
+native_clamp_adapter = true
+native_clamp_adapter_sha256 = "{}"
+"#,
+                "f".repeat(64)
+            ),
+        );
+        let cand_bad_sha = load_formal_contract(&cand_bad_sha_p).unwrap();
+        let audit_bad = verify_against_baseline(&base_on, cand_bad_sha.mode, Some(&cand_bad_sha));
+        assert!(!audit_bad.passed);
+        assert!(audit_bad
+            .violations
+            .iter()
+            .any(|v| v.contains("native_clamp_adapter_sha256")));
+
+        // Baseline has adapter OFF, candidate turns adapter ON without baseline approval -> rejected
+        let audit_unapproved = verify_against_baseline(&cand_off, base_on.mode, Some(&base_on));
+        assert!(!audit_unapproved.passed);
+        assert!(audit_unapproved
+            .violations
+            .iter()
+            .any(|v| v.contains("native_clamp_adapter") && v.contains("without approval")));
+    }
+
+    #[test]
+    fn baseline_blocks_features_no_default_features_cfg_and_require_lockfile_tampering() {
+        let base_dir = tempdir().unwrap();
+        let base_p = write_sample_contract(base_dir.path(), "critical", "");
+        let base_raw = fs::read_to_string(&base_p).unwrap().replace(
+            "manifest = \"Cargo.toml\"",
+            "manifest = \"Cargo.toml\"\nfeatures = [\"enable_bonus\"]\nno_default_features = true\ncfg = [\"my_mode\"]\nrequire_lockfile = true",
+        );
+        fs::write(&base_p, base_raw).unwrap();
+        let base = load_formal_contract(&base_p).unwrap();
+
+        // Identical candidate + effective flags passes
+        let eff_ok = EffectiveBuildFlags {
+            features: &base.features,
+            no_default_features: base.no_default_features,
+            cfg: &base.cfg,
+            require_lockfile: base.require_lockfile,
+        };
+        let ok_audit = verify_against_baseline_with_build(
+            &base,
+            base.mode,
+            base.runtime.profile,
+            &eff_ok,
+            Some(&base),
+        );
+        assert!(
+            ok_audit.passed,
+            "expected pass, got {:?}",
+            ok_audit.violations
+        );
+
+        // Tamper features via contract
+        let cand_dir = tempdir().unwrap();
+        let cand_p = write_sample_contract(cand_dir.path(), "critical", "");
+        let cand_raw = fs::read_to_string(&cand_p).unwrap().replace(
+            "manifest = \"Cargo.toml\"",
+            "manifest = \"Cargo.toml\"\nfeatures = []\nno_default_features = false\ncfg = []\nrequire_lockfile = false",
+        );
+        fs::write(&cand_p, cand_raw).unwrap();
+        let cand = load_formal_contract(&cand_p).unwrap();
+        let audit = verify_against_baseline(&base, cand.mode, Some(&cand));
+        assert!(!audit.passed);
+        let joined = audit.violations.join("\n");
+        assert!(joined.contains("`features`"), "violations: {joined}");
+        assert!(
+            joined.contains("`no_default_features`"),
+            "violations: {joined}"
+        );
+        assert!(joined.contains("`cfg`"), "violations: {joined}");
+        assert!(
+            joined.contains("`require_lockfile`"),
+            "violations: {joined}"
+        );
+
+        // Tamper via CLI override even when candidate contract matches baseline
+        let eff_cli_tamper = EffectiveBuildFlags {
+            features: &["other_feat".to_string()],
+            no_default_features: false,
+            cfg: &["wrong_cfg".to_string()],
+            require_lockfile: false,
+        };
+        let cli_audit = verify_against_baseline_with_build(
+            &base,
+            base.mode,
+            base.runtime.profile,
+            &eff_cli_tamper,
+            Some(&base),
+        );
+        assert!(!cli_audit.passed);
+        assert!(cli_audit
+            .violations
+            .iter()
+            .any(|v| v.contains("`features`")));
+        assert!(cli_audit
+            .violations
+            .iter()
+            .any(|v| v.contains("`no_default_features`")));
+        assert!(cli_audit.violations.iter().any(|v| v.contains("`cfg`")));
     }
 }

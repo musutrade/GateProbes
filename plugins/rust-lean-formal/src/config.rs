@@ -1,6 +1,9 @@
 use crate::axioms::{validate_allowlist, DEFAULT_ALLOWED_AXIOMS};
 use crate::cli::{VerificationMode, VerifyArgs};
 use crate::contract::{load_formal_contract, ResolvedContract};
+use crate::runtime::{
+    resolve_runtime_config, ResolvedRuntimeConfig, RuntimeConfig, RuntimeProfile,
+};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -23,6 +26,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub lean: LeanConfig,
     #[serde(default)]
+    pub runtime: RuntimeConfig,
+    #[serde(default)]
     pub axioms: AxiomsConfig,
     #[serde(default)]
     pub theorems: TheoremsConfig,
@@ -33,6 +38,14 @@ pub struct FileConfig {
 pub struct CrateConfig {
     pub manifest: Option<PathBuf>,
     pub package: Option<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub no_default_features: bool,
+    #[serde(default)]
+    pub cfg: Vec<String>,
+    #[serde(default)]
+    pub require_lockfile: bool,
     pub include_namespaces: Option<String>,
     pub charon_args: Option<String>,
     pub aeneas_args: Option<String>,
@@ -41,6 +54,7 @@ pub struct CrateConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeanConfig {
+    pub runtime_profile: Option<RuntimeProfile>,
     pub prelude: Option<PathBuf>,
     #[serde(default)]
     pub helpers: Vec<PathBuf>,
@@ -74,6 +88,10 @@ pub struct ResolvedVerifyConfig {
     pub base_dir: PathBuf,
     pub manifest: PathBuf,
     pub package: Option<String>,
+    pub features: Vec<String>,
+    pub no_default_features: bool,
+    pub cfg: Vec<String>,
+    pub require_lockfile: bool,
     pub include_namespaces: Option<String>,
     pub charon_args: Option<String>,
     pub aeneas_args: Option<String>,
@@ -86,6 +104,7 @@ pub struct ResolvedVerifyConfig {
     pub extract_defs: Vec<String>,
     pub hax_timeout_secs: u64,
     pub lean_timeout_secs: u64,
+    pub runtime: ResolvedRuntimeConfig,
     pub contract: Option<ResolvedContract>,
     pub baseline_contract: Option<ResolvedContract>,
     pub require_baseline: bool,
@@ -165,12 +184,32 @@ fn build_config_from_contract(
         .map(|h| h.abs_path.clone())
         .collect();
     let prelude = contract.prelude.as_ref().map(|p| p.abs_path.clone());
+    let mut runtime = contract.runtime.clone();
+    if let Some(cli_prof) = args.runtime_profile {
+        runtime.profile = cli_prof;
+    }
+    let features = if args.features.is_empty() {
+        contract.features.clone()
+    } else {
+        args.features.clone()
+    };
+    let no_default_features = args.no_default_features || contract.no_default_features;
+    let cfg = if args.cfgs.is_empty() {
+        contract.cfg.clone()
+    } else {
+        args.cfgs.clone()
+    };
+    let require_lockfile = args.require_lockfile || contract.require_lockfile;
 
     Ok(ResolvedVerifyConfig {
         mode,
         base_dir: contract.base_dir.clone(),
         manifest: contract.manifest.clone(),
         package: contract.package.clone(),
+        features,
+        no_default_features,
+        cfg,
+        require_lockfile,
         include_namespaces: contract.include_namespaces.clone(),
         charon_args: contract.charon_args.clone(),
         aeneas_args: contract.aeneas_args.clone(),
@@ -183,6 +222,7 @@ fn build_config_from_contract(
         extract_defs: contract.extract_defs.clone(),
         hax_timeout_secs: args.hax_timeout_secs.unwrap_or(contract.hax_timeout_secs),
         lean_timeout_secs: args.lean_timeout_secs.unwrap_or(contract.lean_timeout_secs),
+        runtime,
         contract: Some(contract),
         baseline_contract,
         require_baseline: args.require_baseline,
@@ -215,11 +255,36 @@ fn build_lightweight_config(
         args.extract_defs.clone()
     };
 
+    let runtime = resolve_runtime_config(
+        &base_dir,
+        file_cfg.lean.runtime_profile,
+        &file_cfg.runtime,
+        args.runtime_profile,
+        None,
+    )?;
+
+    let features = if args.features.is_empty() {
+        file_cfg.crate_cfg.features
+    } else {
+        args.features.clone()
+    };
+    let no_default_features = args.no_default_features || file_cfg.crate_cfg.no_default_features;
+    let cfg = if args.cfgs.is_empty() {
+        file_cfg.crate_cfg.cfg
+    } else {
+        args.cfgs.clone()
+    };
+    let require_lockfile = args.require_lockfile || file_cfg.crate_cfg.require_lockfile;
+
     Ok(ResolvedVerifyConfig {
         mode,
         base_dir,
         manifest,
         package: args.package.clone().or(file_cfg.crate_cfg.package),
+        features,
+        no_default_features,
+        cfg,
+        require_lockfile,
         include_namespaces: args
             .include_namespaces
             .clone()
@@ -241,6 +306,7 @@ fn build_lightweight_config(
             .lean_timeout_secs
             .or(file_cfg.lean.lean_timeout_secs)
             .unwrap_or(DEFAULT_LEAN_TIMEOUT_SECS),
+        runtime,
         contract: None,
         baseline_contract,
         require_baseline: args.require_baseline,
@@ -267,6 +333,10 @@ fn missing_candidate_for_baseline(
         base_dir: base_dir.to_path_buf(),
         manifest,
         package: args.package.clone(),
+        features: args.features.clone(),
+        no_default_features: args.no_default_features,
+        cfg: args.cfgs.clone(),
+        require_lockfile: args.require_lockfile,
         include_namespaces: None,
         charon_args: None,
         aeneas_args: None,
@@ -279,6 +349,7 @@ fn missing_candidate_for_baseline(
         extract_defs: Vec::new(),
         hax_timeout_secs: DEFAULT_HAX_TIMEOUT_SECS,
         lean_timeout_secs: DEFAULT_LEAN_TIMEOUT_SECS,
+        runtime: ResolvedRuntimeConfig::for_profile(args.runtime_profile.unwrap_or_default()),
         contract: None,
         baseline_contract,
         require_baseline: args.require_baseline,
@@ -455,11 +526,16 @@ mod tests {
         VerifyArgs {
             config: None,
             mode: None,
+            runtime_profile: None,
             contract: None,
             baseline_contract: None,
             require_baseline: false,
             manifest: None,
             package: None,
+            features: Vec::new(),
+            no_default_features: false,
+            cfgs: Vec::new(),
+            require_lockfile: false,
             include_namespaces: None,
             charon_args: None,
             aeneas_args: None,
