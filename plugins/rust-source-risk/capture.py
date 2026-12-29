@@ -21,6 +21,7 @@ from plugin import (
     TYPES,
     canonical,
     discover,
+    file as checked_file,
     inventory,
     inventory_binary,
     relative as relative_path,
@@ -256,30 +257,74 @@ def snapshot_source_roots(repo, root, source_roots):
     return inputs
 
 
+def _validate_manifest_path(root, manifest_rel):
+    relative_path(manifest_rel)
+    return checked_file(root, manifest_rel)
+
+
+def _checked_contained_file(root, path):
+    path = Path(path)
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(root):
+        raise ValueError(f'path escapes workspace root: {path}')
+    rel = resolved.relative_to(root).as_posix()
+    checked_file(root, rel)
+    return rel, resolved
+
+
 def collect_pipeline_files(root, manifest_rel, package_manifests=()):
     files = {}
-    candidates = [root / manifest_rel]
-    lock = (root / manifest_rel).parent / 'Cargo.lock'
-    if lock.is_file() and not lock.is_symlink():
+    candidates = [_validate_manifest_path(root, manifest_rel)]
+    lock = (root / relative_path(manifest_rel)).parent / 'Cargo.lock'
+    if lock.exists() or lock.is_symlink():
         candidates.append(lock)
+    for config_rel in ('.cargo/config.toml', '.cargo/config'):
+        cfg = root / config_rel
+        if cfg.exists() or cfg.is_symlink():
+            candidates.append(cfg)
     candidates.extend(package_manifests)
-    for path in sorted(set(candidates)):
-        resolved = path.resolve(strict=True)
-        if path.is_symlink() or not resolved.is_relative_to(root):
-            continue
-        rel = resolved.relative_to(root).as_posix()
+    for path in sorted(set(candidates), key=str):
+        rel, resolved = _checked_contained_file(root, path)
         files[rel] = sha(resolved.read_bytes())
     return files
 
 
+def collect_cache_inputs(root, manifest_rel, closure_manifests):
+    """Hash all manifests, Cargo.lock, .cargo/config*, and .rs files in closure packages."""
+    files = collect_pipeline_files(root, manifest_rel, closure_manifests)
+    for pkg_manifest in sorted(set(closure_manifests), key=str):
+        _, resolved_manifest = _checked_contained_file(root, pkg_manifest)
+        pkg_dir = resolved_manifest.parent
+        for current, dirs, filenames in os.walk(pkg_dir):
+            current_path = Path(current)
+            if current_path.is_symlink():
+                raise ValueError(f'symlink directory in package closure: {current_path}')
+            dirs[:] = sorted(d for d in dirs if d not in ('.git', 'target'))
+            for d in dirs:
+                if (current_path / d).is_symlink():
+                    raise ValueError(f'symlink directory in package closure: {current_path / d}')
+            for name in sorted(filenames):
+                candidate = current_path / name
+                if candidate.is_symlink():
+                    if candidate.suffix == '.rs' or name in ('Cargo.toml', 'Cargo.lock'):
+                        raise ValueError(f'symlink file in package closure: {candidate}')
+                    continue
+                if candidate.suffix == '.rs' or name in ('Cargo.toml', 'Cargo.lock'):
+                    rel, resolved = _checked_contained_file(root, candidate)
+                    files[rel] = sha(resolved.read_bytes())
+    return dict(sorted(files.items()))
+
+
 def resolve_target_crates(root, manifest_rel, packages, lib_packages, source_roots):
+    manifest_file = _validate_manifest_path(root, manifest_rel)
     meta = json.loads(subprocess.check_output(
         ['cargo', 'metadata', '--no-deps', '--locked', '--format-version', '1',
-         '--manifest-path', str(root / manifest_rel)],
+         '--manifest-path', str(manifest_file)],
         cwd=root, text=True,
     ))
     selected_names = set(packages) | set(lib_packages)
     workspace_packages = meta.get('packages', [])
+    by_name = {pkg['name']: pkg for pkg in workspace_packages}
     if not selected_names:
         resolved_roots = [(root / relative_path(sr)).resolve() for sr in source_roots]
         for pkg in workspace_packages:
@@ -287,7 +332,7 @@ def resolve_target_crates(root, manifest_rel, packages, lib_packages, source_roo
             if any(sr.is_relative_to(pkg_dir) for sr in resolved_roots):
                 selected_names.add(pkg['name'])
         if not selected_names:
-            selected_names = {pkg['name'] for pkg in workspace_packages}
+            selected_names = set(by_name)
     crates = set()
     pkg_manifests = []
     found_packages = set()
@@ -307,11 +352,22 @@ def resolve_target_crates(root, manifest_rel, packages, lib_packages, source_roo
     missing = sorted(selected_names - found_packages)
     if missing:
         raise ValueError('unknown Cargo package(s): ' + ', '.join(missing))
-    return sorted(crates), pkg_manifests, lib_packages_found
+    # Compute transitive workspace dependency closure for sound cache invalidation.
+    closure_names = set(selected_names)
+    queue = list(selected_names)
+    while queue:
+        current = queue.pop()
+        for dep in by_name[current].get('dependencies', []):
+            dep_name = dep.get('name')
+            if dep_name in by_name and dep_name not in closure_names:
+                closure_names.add(dep_name)
+                queue.append(dep_name)
+    closure_manifests = [Path(by_name[name]['manifest_path']) for name in sorted(closure_names)]
+    return sorted(crates), pkg_manifests, lib_packages_found, closure_manifests
 
 
-def compute_targeted_fingerprint(sources, inputs, pipeline_files, packages, lib_packages,
-                                 tests, manifest, target_cfg, tools):
+def compute_targeted_fingerprint(sources, inputs, pipeline_files, cache_inputs,
+                                 packages, lib_packages, tests, manifest, target_cfg, tools):
     impl_hashes = {
         'plugin.py': sha((Path(__file__).resolve().parent / 'plugin.py').read_bytes()),
         'measure.py': sha((Path(__file__).resolve().parent / 'measure.py').read_bytes()),
@@ -319,17 +375,13 @@ def compute_targeted_fingerprint(sources, inputs, pipeline_files, packages, lib_
         'inventory': sha(inventory_binary().read_bytes()),
         'ast/Cargo.lock': sha((Path(__file__).resolve().parent / 'ast/Cargo.lock').read_bytes()),
     }
-    normalized_tools = {}
-    for k, v in sorted(tools.items()):
-        if isinstance(v, dict):
-            normalized_tools[k] = {tk: tv for tk, tv in v.items() if tk != 'path'}
-        else:
-            normalized_tools[k] = v
+    normalized_tools = _normalized_tools(tools)
     payload = {
         'schema': CACHE_SCHEMA,
         'sources': sources,
         'inputs': inputs,
         'pipeline_files': pipeline_files,
+        'cache_inputs': cache_inputs,
         'packages': sorted(set(packages)),
         'lib_packages': sorted(set(lib_packages)),
         'tests': sorted(set(tests)),
@@ -348,7 +400,8 @@ def _normalized_tools(tools):
     return out
 
 
-def load_verified_cache(entry_dir, fingerprint, sources, inputs, pipeline_files, tools, raw_dest):
+def load_verified_cache(entry_dir, fingerprint, sources, inputs, pipeline_files,
+                        cache_inputs, tools, raw_dest):
     if entry_dir.is_symlink() or not entry_dir.is_dir():
         raise ValueError('cache verification failed: invalid cache entry directory')
     meta_path = entry_dir / 'cache-entry.json'
@@ -361,7 +414,8 @@ def load_verified_cache(entry_dir, fingerprint, sources, inputs, pipeline_files,
     if entry.get('schema') != CACHE_SCHEMA or entry.get('fingerprint') != fingerprint:
         raise ValueError('cache verification failed: fingerprint or schema mismatch')
     if (entry.get('sources') != sources or entry.get('inputs', {}) != inputs
-            or entry.get('pipeline_files') != pipeline_files):
+            or entry.get('pipeline_files') != pipeline_files
+            or entry.get('cache_inputs') != cache_inputs):
         raise ValueError('cache verification failed: source or pipeline digest mismatch')
     if _normalized_tools(entry.get('tools', {})) != _normalized_tools(tools):
         raise ValueError('cache verification failed: toolchain identity mismatch')
@@ -371,8 +425,9 @@ def load_verified_cache(entry_dir, fingerprint, sources, inputs, pipeline_files,
     if (not isinstance(objects, list) or not isinstance(profiles, list)
             or not isinstance(raw_map, dict) or not objects or not profiles
             or len(set(objects)) != len(objects) or len(set(profiles)) != len(profiles)
+            or (set(objects) & set(profiles))
             or set(objects + profiles) != set(raw_map)):
-        raise ValueError('cache verification failed: incomplete raw inventory')
+        raise ValueError('cache verification failed: incomplete or overlapping raw inventory')
     cache_raw = entry_dir / 'raw'
     if cache_raw.is_symlink() or not cache_raw.is_dir():
         raise ValueError('cache verification failed: missing raw directory')
@@ -389,7 +444,7 @@ def load_verified_cache(entry_dir, fingerprint, sources, inputs, pipeline_files,
             raise ValueError('cache verification failed: tampered raw member: ' + name)
         dst_file = raw_dest / rel
         dst_file.write_bytes(data)
-        dst_file.chmod(src_file.stat().st_mode & 0o777)
+        dst_file.chmod(0o600)
         retained[name] = expected_sha
     coverage_root = entry.get('coverage_root')
     if not isinstance(coverage_root, str) or not Path(coverage_root).is_absolute():
@@ -397,8 +452,8 @@ def load_verified_cache(entry_dir, fingerprint, sources, inputs, pipeline_files,
     return retained, {'objects': objects, 'profiles': profiles}, coverage_root
 
 
-def store_cache_entry(cache_dir, fingerprint, sources, inputs, pipeline_files, tools,
-                      retained, groups, raw_dir, coverage_root):
+def store_cache_entry(cache_dir, fingerprint, sources, inputs, pipeline_files, cache_inputs,
+                      tools, retained, groups, raw_dir, coverage_root):
     if cache_dir.is_symlink():
         raise ValueError('cache directory must not be a symlink')
     cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -417,6 +472,7 @@ def store_cache_entry(cache_dir, fingerprint, sources, inputs, pipeline_files, t
             'sources': sources,
             'inputs': inputs,
             'pipeline_files': pipeline_files,
+            'cache_inputs': cache_inputs,
             'tools': _normalized_tools(tools),
             'objects': groups['objects'],
             'profiles': groups['profiles'],
@@ -433,7 +489,7 @@ def store_cache_entry(cache_dir, fingerprint, sources, inputs, pipeline_files, t
         raise
 
 
-def parse_cargo_test_executables(stdout_text):
+def parse_cargo_test_executables(stdout_text, default_cwd):
     executables = []
     seen = set()
     for line in stdout_text.splitlines():
@@ -451,7 +507,9 @@ def parse_cargo_test_executables(stdout_text):
             path = Path(executable).resolve()
             if path.is_file() and str(path) not in seen:
                 seen.add(str(path))
-                executables.append(path)
+                manifest_path = message.get('manifest_path')
+                manifest_dir = Path(manifest_path).resolve().parent if manifest_path else default_cwd
+                executables.append((path, manifest_dir))
     return executables
 
 
@@ -468,18 +526,21 @@ def run_targeted_capture(args, repo, out, changed_spans):
         inputs = {}
         evidence_root = out / 'evidence'
     evidence_root.mkdir(parents=True, exist_ok=True)
+    manifest_file = _validate_manifest_path(root, args.manifest)
     target_triple = args.target or host_target(root)
     target_cfg = compiler_configuration(target_triple, root)
     sources = inventory({'workspace_root': str(root),
                          'parameters': {'source_roots': args.source_root}})
     treesitter_inventories(root, list(sources), inventory_binary(), target_cfg)
-    crates, pkg_manifests, lib_packages_found = resolve_target_crates(
+    crates, pkg_manifests, lib_packages_found, closure_manifests = resolve_target_crates(
         root, args.manifest, args.package, args.lib_package, args.source_root
     )
     if args.input:
         config = {p: h for p, h in inputs.items() if p.endswith(('Cargo.toml', 'Cargo.lock')) or p.startswith('.cargo/')}
+        cache_inputs = inputs
     else:
         config = collect_pipeline_files(root, args.manifest, pkg_manifests)
+        cache_inputs = collect_cache_inputs(root, args.manifest, closure_manifests)
     tools = {}
     for name in ('llvm-cov', 'llvm-profdata'):
         p = locate_llvm_tool(name, root)
@@ -492,7 +553,7 @@ def run_targeted_capture(args, repo, out, changed_spans):
     raw = out / 'raw'
     raw.mkdir()
     fingerprint = compute_targeted_fingerprint(
-        sources, inputs, config, args.package, args.lib_package,
+        sources, inputs, config, cache_inputs, args.package, args.lib_package,
         args.test, args.manifest, target_cfg, tools
     )
     cache_hit = False
@@ -504,7 +565,7 @@ def run_targeted_capture(args, repo, out, changed_spans):
         entry_dir = cache_dir / fingerprint
         if entry_dir.exists() or entry_dir.is_symlink():
             retained, groups, coverage_root = load_verified_cache(
-                entry_dir, fingerprint, sources, inputs, config, tools, raw
+                entry_dir, fingerprint, sources, inputs, config, cache_inputs, tools, raw
             )
             cache_hit = True
     if not cache_hit:
@@ -517,7 +578,7 @@ def run_targeted_capture(args, repo, out, changed_spans):
         )
         if direct_single:
             command = [
-                'cargo', 'rustc', '--manifest-path', str(root / args.manifest),
+                'cargo', 'rustc', '--manifest-path', str(manifest_file),
                 '--locked', '-p', args.package[0], '--lib', '--profile', 'test',
                 '--message-format=json',
             ]
@@ -531,7 +592,7 @@ def run_targeted_capture(args, repo, out, changed_spans):
             env['RUSTC_WORKSPACE_WRAPPER'] = str(wrapper)
             env['GP_INSTRUMENT_CRATES'] = ','.join(crates)
             command = [
-                'cargo', 'test', '--no-run', '--manifest-path', str(root / args.manifest),
+                'cargo', 'test', '--no-run', '--manifest-path', str(manifest_file),
                 '--locked', '--message-format=json',
             ]
             for pkg in args.package:
@@ -545,14 +606,21 @@ def run_targeted_capture(args, repo, out, changed_spans):
         (out / 'capture.stderr').write_text(build.stderr)
         if build.returncode != 0:
             raise ValueError(f'targeted cargo build failed ({build.returncode}):\n{build.stderr[-2000:]}')
-        objects = parse_cargo_test_executables(build.stdout)
-        if not objects:
+        test_targets = parse_cargo_test_executables(build.stdout, root)
+        if not test_targets:
             raise ValueError('targeted capture produced no test executables')
         profraw_dir = out / 'profraw'
         profraw_dir.mkdir()
-        run_env = dict(env, LLVM_PROFILE_FILE=str(profraw_dir / 'targeted-%p-%m.profraw'))
-        for i, exe in enumerate(objects):
-            test_run = subprocess.run([str(exe)], env=run_env, cwd=root, capture_output=True, text=True)
+        objects = []
+        for i, (exe, manifest_dir) in enumerate(test_targets):
+            objects.append(exe)
+            run_env = dict(
+                env,
+                LLVM_PROFILE_FILE=str(profraw_dir / 'targeted-%p-%m.profraw'),
+                CARGO_MANIFEST_DIR=str(manifest_dir),
+            )
+            test_run = subprocess.run([str(exe)], env=run_env, cwd=manifest_dir,
+                                      capture_output=True, text=True)
             (out / f'test-{i}.stdout').write_text(test_run.stdout)
             (out / f'test-{i}.stderr').write_text(test_run.stderr)
             if test_run.returncode != 0:
@@ -571,7 +639,7 @@ def run_targeted_capture(args, repo, out, changed_spans):
                 groups[kind].append(name)
         if args.cache_dir is not None:
             store_cache_entry(args.cache_dir.resolve(), fingerprint, sources, inputs, config,
-                              tools, retained, groups, raw, coverage_root)
+                              cache_inputs, tools, retained, groups, raw, coverage_root)
     revision = git_revision(repo, sources)
     request = {
         'schema': 'harness-collector-request/v1',

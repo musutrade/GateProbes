@@ -23,7 +23,7 @@ HERE = Path(__file__).resolve().parent
 COLLECTOR = {'name': 'rust-source-risk', 'version': '0.3.0'}
 TYPES = {'complexity.cyclomatic': 'count', 'coverage.function': 'ratio',
          'coverage.line': 'ratio', 'coverage.region': 'ratio', 'risk.crap': 'rational'}
-TREESITTER_SERIES = 'rust-treesitter-line-crap/v1'
+TREESITTER_SERIES = 'rust-treesitter-line-crap-v1'
 TREESITTER_RECEIPT_SCHEMA = 'rust-treesitter-capture/v1'
 TREESITTER_TYPES = {'complexity.cyclomatic': 'count', 'coverage.function': 'ratio',
                     'coverage.line': 'ratio', 'risk.crap': 'rational'}
@@ -135,6 +135,11 @@ def series(request):
     if is_treesitter_request(request):
         mode = treesitter_mode(receipt)
         is_cc_only = mode == 'complexity-only/v1'
+        if is_cc_only:
+            caps = (expected_capabilities(request) if 'requested_capabilities' in request
+                    else ['complexity.cyclomatic'])
+        else:
+            caps = sorted(TREESITTER_TYPES)
         value = {'name': TREESITTER_SERIES, 'collector': COLLECTOR,
                  'tool': {'name': 'rust-treesitter-complexity' if is_cc_only else 'rust-llvm-targeted-coverage',
                           'version': sha(canonical(pipeline).encode())},
@@ -143,7 +148,7 @@ def series(request):
                  'target': request['context']['target'],
                  'source_identity': {'name': 'rust-treesitter-ast/v1', 'version': '1'},
                  'normalization': {'name': 'complexity-only/v1' if is_cc_only else 'llvm-json-line-range/v1', 'version': '1'},
-                 'metrics': [{'name': k, 'type': v} for k, v in sorted(TREESITTER_TYPES.items())]}
+                 'metrics': [{'name': k, 'type': TREESITTER_TYPES[k]} for k in caps]}
         return {'id': 'measurement-series/v1:' + sha(canonical(value).encode()), **value}
     value = {'name': 'rust-source-function-risk', 'collector': COLLECTOR,
              'tool': {'name': 'rust-llvm-source-coverage', 'version': sha(canonical(pipeline).encode())},
@@ -233,10 +238,11 @@ def collect(request):
     metric_types = TREESITTER_TYPES if ts_mode else TYPES
     if ts_mode:
         mode = treesitter_mode(request['parameters']['receipt'])
-        expected_capabilities(request)
+        active_caps = expected_capabilities(request)
     else:
         mode = 'llvm-cov'
         require(sorted(request['requested_capabilities']) == sorted(TYPES), 'incomplete measurement series capabilities')
+        active_caps = sorted(TYPES)
     output = Path(request['output_root'])
     require(output.is_absolute() and output.resolve() == output and output.is_dir(), 'invalid artifact root')
     prefix = relative(request['parameters']['artifact_subdir'])
@@ -310,7 +316,7 @@ def collect(request):
                     ),
                     'artifacts': links,
                 }
-                for name in sorted(metric_types)
+                for name in active_caps
             ]
         else:
             capabilities = [{'metric': name, 'state': 'supported' if name in values else 'not_applicable',

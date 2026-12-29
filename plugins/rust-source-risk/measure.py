@@ -354,11 +354,20 @@ def extract_file_line_hits(llvm, inventories, root, native_root):
         data = (root / relative).read_bytes()
         sources_bytes[relative] = data
         line_starts_map[relative] = _line_starts(data)
+    data_units = llvm.get('data')
+    if not isinstance(data_units, list):
+        raise ValueError('invalid LLVM export data')
     per_file_regions = defaultdict(dict)
-    for unit in llvm.get('data', []):
-        for function in unit.get('functions', []):
-            filenames = function.get('filenames', [])
-            for region in function.get('regions', []):
+    for unit in data_units:
+        if not isinstance(unit, dict) or not isinstance(unit.get('functions'), list):
+            raise ValueError('invalid LLVM export unit')
+        for function in unit['functions']:
+            if (not isinstance(function, dict)
+                    or not isinstance(function.get('filenames'), list)
+                    or not isinstance(function.get('regions'), list)):
+                raise ValueError('invalid LLVM function record')
+            filenames = function['filenames']
+            for region in function['regions']:
                 if len(region) != 8 or any(type(v) is not int or v < 0 for v in region):
                     raise ValueError('invalid native region')
                 sl, sc, el, ec, count, file_id, _expanded_id, kind = region

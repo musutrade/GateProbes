@@ -409,15 +409,16 @@ This change does not broaden accepted Rust syntax, change coverage/CRAP formulas
 or lower thresholds. The new version and implementation digest require an
 explicit host binding update; existing signed captures retain their old identity.
 
-## Tree-sitter line-range CRAP (`rust-treesitter-line-crap/v1`)
+## Tree-sitter line-range CRAP (`rust-treesitter-line-crap-v1`)
 
 In addition to the immutable v0.3.0 `rust-source-function-risk` (`syn` /
 `rust-explicit-decisions` / exact-anchor `cargo-llvm-cov`) series, this plugin
-now provides a distinct **`rust-treesitter-line-crap/v1`** measurement series
-designed for large multi-crate Rust workspaces (with proc-macros, `build.rs`,
-arbitrary `#[cfg(...)]`, and diff-scoped incremental checks).
+now provides a distinct **`rust-treesitter-line-crap-v1`** measurement series
+(Core series-name regex `^[a-z][a-z0-9._-]*$`) designed for large multi-crate
+Rust workspaces (with proc-macros, `build.rs`, arbitrary `#[cfg(...)]`, and
+diff-scoped incremental checks).
 
-> **Strict non-interchangeability**: `rust-treesitter-line-crap/v1` uses a
+> **Strict non-interchangeability**: `rust-treesitter-line-crap-v1` uses a
 > separate series name, `rust-treesitter-decisions/v1` complexity rule (nested
 > closures folded into their enclosing function), and LLVM JSON 3.1.0 line-range
 > aggregation (`llvm-json-line-range/v1`). Its numbers and series IDs are **not**
@@ -454,17 +455,20 @@ and adds `--engine treesitter` (compiled statically with `tree-sitter` and
   dependencies uninstrumented), merges `.profraw` via `llvm-profdata`, and
   exports LLVM JSON 3.1.0 via `llvm-cov export -format=text`.
 - `--mode complexity-only`: zero-compile capture skipping Cargo and LLVM
-  completely. Emits `complexity.cyclomatic` as `supported` and reports
-  `coverage.line`, `coverage.function`, and `risk.crap` explicitly as
-  `not_applicable` (`complexity-only capture mode`).
+  completely. Declares and emits `complexity.cyclomatic` (`supported`) aligned
+  with `requested_capabilities` / Core bindings (or reports coverage/CRAP as
+  `not_applicable` with reason `complexity-only capture mode` if all four
+  capabilities are explicitly requested).
 - `--changed-spans <JSON_PATH_OR_OBJECT>`: optional Host/Core-supplied map of
   `{ "relative/path.rs": [[start_line, end_line], ...] }` restricting measured
   functions to those intersecting the changed line spans.
 - `--cache-dir <DIR>`: deterministic fingerprint cache for `--mode targeted`
-  keyed by source, pipeline, target-cfg, tool, and implementation SHA-256s.
-  Every cached object and `.profraw` is SHA-256 re-verified before reuse (tamper,
-  corruption, or symlink entries fail closed) and `llvm-profdata` + `llvm-cov export`
-  are always re-executed on collection.
+  keyed by source, transitive workspace package closure (manifests, `Cargo.lock`,
+  `.cargo/config*`, `build.rs`, `tests/*.rs`, and package `.rs` files),
+  target-cfg, tool, and implementation SHA-256s. Every cached object and
+  `.profraw` is SHA-256 re-verified before reuse (tamper, corruption, overlap,
+  or symlink entries fail closed) and `llvm-profdata` + `llvm-cov export` are
+  always re-executed on collection.
 
 ### Line-range LLVM JSON 3.1.0 & exact rational CRAP
 
