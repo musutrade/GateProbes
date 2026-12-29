@@ -93,3 +93,10 @@ in-process SIGTERM test isolation under `cargo test`. Validation covers the
 source-built Core 0.15.2 candidate and downloaded Core 0.14.1 predecessor
 separately; downloaded Core 0.15.2 acceptance remains pending until Core
 v0.15.2 is published. Historical preset releases remain immutable.
+
+Version 1.0.14 retains all previously declared Core versions and adds exact
+Core 0.16.0 compatibility for the Core 0.16.0 release (including Lean 4
+verified-kernels 0.2.0 and runtime-protocol 0.6.2). Validation covers the
+source-built Core 0.16.0 candidate and downloaded released Core predecessor
+separately; downloaded Core 0.16.0 acceptance remains pending until Core
+v0.16.0 is published. Historical preset releases remain immutable.
