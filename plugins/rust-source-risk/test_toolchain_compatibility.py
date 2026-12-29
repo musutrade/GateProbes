@@ -222,12 +222,6 @@ class Matrix:
             raise RuntimeError('blocked: analyzer dependency lock changed')
         analyzer = root / 'ast-target/debug/harness-gate-rust-source-inventory'
         shutil.copy2(analyzer, self.plugin / 'inventory')
-        measure_plugin = HERE.parent / 'rust-measure'
-        logged_run(root, 'measure-build', ['cargo', 'build', '--locked', '--offline', '--manifest-path',
-                    measure_plugin / 'Cargo.toml'], env=dict(self.env, CARGO_TARGET_DIR=str(root / 'measure-target')))
-        self.measure = root / 'measure-target/debug/harness-gate-rust-measure'
-        if not self.measure.is_file():
-            raise RuntimeError('blocked: measurer build did not produce the analyzer')
         self.env['RUST_SOURCE_INVENTORY'] = str(self.plugin / 'inventory')
         self.identity['inventory'] = {'path': str(self.plugin / 'inventory'), 'sha256': digest(self.plugin / 'inventory'),
                                       'toolchain': toolchain, 'fresh_target': str(root / 'ast-target')}
@@ -420,41 +414,22 @@ def certification_suite(matrix):
                     write(root / 'collector-boundary.json', {'state': 'unsupported', 'core_chain': 'not reached',
                                                             'generated_called': called, 'measurement_boundary': row['earliest_measurement_boundary']})
 
-        def test_cfg_matrix_matches_between_published_paths(self):
-            root = self.root / 'cfg-matrix'
+        def test_cfg_matrix_matches_collector_inventory(self):
+            root = matrix.root / 'cfg-matrix'
             root.mkdir()
             target_file = root / 'target.json'
-            write(target_file, self.target_cfg)
-            for name, (source, expected, accepted, excluded_expected) in CFG_MATRIX.items():
+            write(target_file, matrix.target_cfg)
+            for name, (source, expected, accepted, _excluded_expected) in CFG_MATRIX.items():
                 with self.subTest(case=name):
                     path = root / (name + '.rs')
                     path.write_text(source)
-                    analyzer = logged_run(root, 'analyzer-' + name, [self.measure, path, '--target-cfg'],
-                                          env=self.env, check=False, input=json.dumps(self.target_cfg).encode())
-                    collector = logged_run(root, 'collector-' + name, [self.plugin / 'inventory', path, '--target-cfg'],
-                                           env=self.env, check=False, input=json.dumps(self.target_cfg).encode())
-                    self.assertEqual(analyzer.returncode == 0, accepted, analyzer.stderr.decode())
+                    collector = logged_run(root, 'collector-' + name, [matrix.plugin / 'inventory', path, '--target-cfg'],
+                                           env=matrix.env, check=False, input=json.dumps(matrix.target_cfg).encode())
                     self.assertEqual(collector.returncode == 0, accepted, collector.stderr.decode())
                     if not accepted:
                         continue
-                    analyzer_data = json.loads(analyzer.stdout)
                     collector_data = json.loads(collector.stdout)
-                    self.assertEqual([row['name'] for row in analyzer_data['symbols']], expected)
                     self.assertEqual([row['name'] for row in collector_data], expected)
-                    self.assertEqual(bool(analyzer_data['excluded']), excluded_expected)
-
-        def test_thiserror_metadata_remains_a_separate_blocker(self):
-            root = self.root / 'thiserror'
-            root.mkdir()
-            path = root / 'sample.rs'
-            path.write_text('#[derive(Debug, thiserror::Error)]\npub enum E { #[error("bad")] Bad }\npub fn plain() {}\n')
-            analyzer = logged_run(root, 'analyzer-thiserror', [self.measure, path, '--target-cfg'],
-                                  env=self.env, check=False, input=json.dumps(self.target_cfg).encode())
-            collector = logged_run(root, 'collector-thiserror', [self.plugin / 'inventory', path, '--target-cfg'],
-                                   env=self.env, check=False, input=json.dumps(self.target_cfg).encode())
-            self.assertEqual(analyzer.returncode, 0)
-            self.assertNotEqual(collector.returncode, 0)
-            self.assertIn('unsupported attribute error', collector.stderr.decode())
 
         def test_cfg_feature_diagnostic_variants_do_not_certify_source_ownership(self):
             for enabled in (False, True):

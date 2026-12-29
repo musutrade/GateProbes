@@ -33,7 +33,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def verify_inputs(root, product="docker-runtime"):
+def verify_inputs(root, product):
     lock = json.loads((root / f'plugins/{product}/native/build-inputs.json').read_text())
     if (lock['schema'], lock['target'], lock['toolchain']) != ('gateprobes-runtime-build/v1', TARGET, TOOLCHAIN):
         raise RuntimeError('unsupported runtime build identity')

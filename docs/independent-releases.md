@@ -135,8 +135,8 @@ test harness receives an absolute Istanbul test-tool import. Runtime dependency
 paths must resolve inside the clean consumer, and temporarily removing its
 TypeScript dependency must make the installed CLI fail.
 Rust source risk runs its suite against the extracted program and checks the
-Core metric contract; the measurer checks its extracted identity and the Core
-AST consumer. Rust archives include precompiled programs. Rust, LLVM, Python,
+Core metric contract (historical `rust-measure` source packaging has been
+retired). Rust archives include precompiled programs. Rust, LLVM, Python,
 Node and other external environments are not bundled or silently installed on
 consumer machines. Source-risk measurement series and external toolchain
 requirements remain those documented by the plugin.
@@ -149,12 +149,13 @@ python3 tools/release/package_plugin.py --plugin typescript-risk \
   --core-root /tmp/gateprobes-core-contract --output /tmp/typescript-release-candidate
 ```
 
-Local packaging requires the declared external tools (Node 24 or Rust 1.97.1
-with LLVM tools and Rust documentation, plus Python). It is a candidate check;
-the workflow still performs its own eligibility, packaging and signing gates.
-Routine lightweight tests use only the Python standard library. Full packaging
-runs only for a selected tag and has a 35-minute job limit; native publication
-continues on its existing platform workflow.
+Local packaging requires the declared external tools (Node 24 or Rust 1.99.1 /
+1.97.1 with LLVM tools and Rust documentation, plus Python). It is a candidate
+check; the workflow still performs its own eligibility, packaging and signing
+gates. Routine lightweight tests use only the Python standard library. Full
+packaging runs only for a selected tag and has a 35-minute job limit; the
+historical native collector platform workflow (`native-collector-release.yml`)
+has been retired.
 
 ## Integrity and installation
 
