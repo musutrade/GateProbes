@@ -151,7 +151,17 @@ def collect(request):
         require(subjects == request['parameters']['subjects'], 'incomplete host subject inventory')
         identity = series(request)
         target.mkdir(mode=0o700)
+        # Core's evidence schema requires each artifact entry to carry its owning
+        # source provenance and a distinct path, and full raw LLVM bytes must stay
+        # intact. Precompute payloads/digests once and hard-link subsequent
+        # per-source bindings to avoid O(N^2) disk bloat and repeated hashing.
         coverage = gzip.compress(llvm.read_bytes(), mtime=0)
+        receipt_bytes = canonical(request['parameters']['receipt']).encode()
+        payloads = [
+            ('coverage.json.gz', 'application/gzip', coverage, sha(coverage), len(coverage)),
+            ('receipt.json', 'application/json', receipt_bytes, sha(receipt_bytes), len(receipt_bytes)),
+        ]
+        written = {}
         measured_sources = {row['source'] for row in result['functions']}
         refs_by_source = {}
         all_refs = []
@@ -159,11 +169,20 @@ def collect(request):
             if path not in measured_sources:
                 continue
             refs = []
-            for name, data in [('coverage.json.gz', coverage), ('receipt.json', canonical(request['parameters']['receipt']).encode())]:
+            for name, media_type, data, data_sha, data_len in payloads:
                 artifact_name = sha(path.encode()) + '-' + name
-                (target / artifact_name).write_bytes(data)
-                refs.append({'id': 'rust-source-' + sha((path + name).encode()), 'kind': 'raw', 'media_type': 'application/gzip' if name.endswith('.gz') else 'application/json',
-                             'path': str(prefix / artifact_name), 'sha256': sha(data), 'bytes': len(data), 'context': request['context'],
+                destination = target / artifact_name
+                first = written.get(name)
+                if first is not None:
+                    try:
+                        os.link(first, destination)
+                    except OSError:
+                        destination.write_bytes(data)
+                else:
+                    destination.write_bytes(data)
+                    written[name] = destination
+                refs.append({'id': 'rust-source-' + sha((path + name).encode()), 'kind': 'raw', 'media_type': media_type,
+                             'path': str(prefix / artifact_name), 'sha256': data_sha, 'bytes': data_len, 'context': request['context'],
                              'source': {'path': path, 'sha256': digest}})
             refs_by_source[path] = refs
             all_refs.extend(refs)

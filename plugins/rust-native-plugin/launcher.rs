@@ -5,9 +5,10 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::Write,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     process::{Command, ExitCode},
+    time::{SystemTime, UNIX_EPOCH},
 };
 include!(env!("HARNESS_GATE_NATIVE_PAYLOAD"));
 
@@ -91,6 +92,22 @@ fn verify(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn create_staging_dir(cache: &Path) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    for attempt in 0u64..1024 {
+        let staging = cache.join(format!(".{PAYLOAD_ID}-{pid}-{nanos}-{attempt}"));
+        match fs::create_dir(&staging) {
+            Ok(()) => return Ok(staging),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("cannot stage plugin code: {error}")),
+        }
+    }
+    Err("cannot stage plugin code: exhausted unique staging directory attempts".into())
+}
+
 fn payload() -> Result<PathBuf, String> {
     let cache = if let Some(path) = env::var_os("HARNESS_GATE_NATIVE_CACHE") {
         PathBuf::from(path)
@@ -112,8 +129,7 @@ fn payload() -> Result<PathBuf, String> {
     fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
     let root = cache.join(PAYLOAD_ID);
     if !root.try_exists().map_err(|e| e.to_string())? {
-        let staging = cache.join(format!(".{PAYLOAD_ID}-{}", std::process::id()));
-        fs::create_dir(&staging).map_err(|e| format!("cannot stage plugin code: {e}"))?;
+        let staging = create_staging_dir(&cache)?;
         for (name, bytes, mode) in PAYLOAD {
             let path = staging.join(name);
             fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -129,6 +145,7 @@ fn payload() -> Result<PathBuf, String> {
         verify(&staging)?;
         if let Err(error) = fs::rename(&staging, &root) {
             if !root.exists() {
+                let _ = fs::remove_dir_all(&staging);
                 return Err(format!("cannot activate plugin code: {error}"));
             }
             verify(&root)?;

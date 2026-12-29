@@ -1,5 +1,6 @@
 mod configuration;
 mod error_metadata;
+mod macros;
 mod select;
 
 use configuration::{Configuration, TargetConfiguration};
@@ -190,20 +191,6 @@ fn serde_metadata(attribute: &syn::Attribute) -> syn::Result<()> {
     })
 }
 impl<'ast> Visit<'ast> for Inventory<'_> {
-    fn visit_item_mod(&mut self, n: &'ast syn::ItemMod) {
-        // Exact cfg(test) modules cannot contribute production callables.
-        // All other configuration remains unsupported rather than guessed.
-        if n.attrs.iter().any(|attr| {
-            attr.path().is_ident("cfg")
-                && attr
-                    .parse_args::<syn::Path>()
-                    .is_ok_and(|path| path.is_ident("test"))
-        }) {
-            return;
-        }
-        visit::visit_item_mod(self, n);
-    }
-
     fn visit_attribute(&mut self, n: &'ast syn::Attribute) {
         if self.error_helpers.contains(n) {
             return;
@@ -433,20 +420,8 @@ impl<'ast> Visit<'ast> for Inventory<'_> {
                 }
                 Err(_) => self.unsupported("unparsed matches!", n.span()),
             }
-        } else if [
-            "format",
-            "std::format",
-            "tracing::info",
-            "tracing::warn",
-            "tracing::error",
-            "tracing::debug",
-            "tracing::trace",
-            "sqlx::migrate",
-        ]
-        .contains(&path.as_str())
-        {
-            let parser = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
-            match parser.parse2(n.tokens.clone()) {
+        } else if let Some(parsed) = macros::parse_expression_macro(&path, n.tokens.clone()) {
+            match parsed {
                 Ok(expressions) => {
                     for e in expressions {
                         self.visit_expr(&e);
@@ -665,6 +640,119 @@ fn plain() {}
         assert_eq!(f.len(), 2);
         assert!(f[0].asynchronous);
         assert_eq!(f[0].complexity, 2);
+    }
+
+    #[test]
+    fn tracing_macros_support_fields_directives_and_format_markers() {
+        let source = r#"
+fn f() -> Result<(), ()> {
+    tracing::error!(
+        target: "app",
+        parent: parent(),
+        http.status = 500,
+        value = %if ready() { 1 } else { 0 },
+        error = ?work()?,
+        callback = ?(|| a() && b()),
+        %short,
+        ?dbg_val,
+        "failed {}",
+        other()?
+    );
+    let _span = tracing::info_span!(target: "app", "req", id = %req_id());
+    let _ev = tracing::event!(tracing::Level::INFO, ok = %true, "done");
+    let _sp = tracing::span!(tracing::Level::DEBUG, "work", k = ?v);
+    Ok(())
+}
+"#;
+        let rows = inventory(source).unwrap();
+        // f: base(1) + if(1) + ?(1) + ?(1) = 4; closure: base(1) + &&(1) = 2
+        assert_eq!(
+            rows.iter().map(|r| r.complexity).collect::<Vec<_>>(),
+            vec![4, 2]
+        );
+        for bad in [
+            "fn f() { tracing::error!(value = %); }",
+            "fn f() { tracing::info!(field = ); }",
+            "fn f() { tracing::warn!(a = custom!()); }",
+        ] {
+            assert!(inventory(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn std_anyhow_and_try_join_macros_visit_nested_expressions_and_fail_closed() {
+        let source = r#"
+async fn f() -> Result<(), ()> {
+    let _a = vec![];
+    let _b = vec![if x() { 1 } else { 0 }; if y() { 2 } else { 3 }];
+    let _c = std::vec![a()?, b()?];
+    println!();
+    println!("{}", a && b);
+    eprintln!("err {}", c || d);
+    print!("{}", x);
+    eprint!("{}", y);
+    write!(buf, "{}", x)?;
+    writeln!(buf, "{}", y)?;
+    assert!(a && b);
+    assert_eq!(a, b, "msg {}", c);
+    assert_ne!(a, b);
+    debug_assert!(a);
+    debug_assert_eq!(a, b);
+    debug_assert_ne!(a, b);
+    let _e = env!("CARGO_PKG_NAME");
+    let _o = option_env!("OPT");
+    let _s = concat!("a", "b");
+    let _err = anyhow::anyhow!("failed {}", work().map(|v| v && ready()));
+    let _err2 = anyhow!("plain");
+    if false {
+        anyhow::bail!("bad {}", x);
+    }
+    if false {
+        bail!("bad");
+    }
+    if false {
+        panic!("boom {}", x);
+    }
+    if false {
+        unreachable!();
+    }
+    if false {
+        todo!("later");
+    }
+    let _ = tokio::try_join!(biased; async { work()? }, async { other()? });
+    Ok(())
+}
+"#;
+        let rows = inventory(source).unwrap();
+        // f + closure + 2 async blocks = 4 callables
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1].kind, "closure");
+        assert_eq!(rows[1].complexity, 2); // &&
+        assert_eq!(rows[2].kind, "async-block");
+        assert_eq!(rows[2].complexity, 2); // ?
+        assert_eq!(rows[3].kind, "async-block");
+        assert_eq!(rows[3].complexity, 2); // ?
+        // f decisions: 2*if(vec) + 2*?(std::vec) + &&(println) + ||(eprintln) + 2*?(write/writeln)
+        // + &&(assert) + 5*if = 14 decisions -> complexity 15.
+        assert_eq!(rows[0].complexity, 15);
+
+        for bad in [
+            "fn f() { vec![1;]; }",
+            "fn f() { vec![1; 2, 3]; }",
+            "fn f() { anyhow::anyhow!(); }",
+            "fn f() { anyhow!(); }",
+            "fn f() { anyhow::bail!(); }",
+            "fn f() { bail!(); }",
+            "async fn f() { tokio::try_join!(); }",
+            "async fn f() { tokio::try_join!(biased;); }",
+            "fn f() { assert!(); }",
+            "fn f() { assert_eq!(1); }",
+            "fn f() { env!(); }",
+            "fn f() { unknown!(a(), b()); }",
+            "fn f() { println!(\"{}\", unknown!()); }",
+        ] {
+            assert!(inventory(bad).is_err(), "{bad}");
+        }
     }
 }
 

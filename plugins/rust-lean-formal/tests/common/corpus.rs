@@ -1,7 +1,7 @@
-use crate::cli::VerificationMode;
-use crate::diagnostics::RootCauseCategory;
-use crate::runtime::RuntimeProfile;
 use anyhow::Result;
+use gateprobes_rust_lean::cli::VerificationMode;
+use gateprobes_rust_lean::diagnostics::RootCauseCategory;
+use gateprobes_rust_lean::runtime::RuntimeProfile;
 use serde::Serialize;
 use std::fs;
 use std::path::Path;

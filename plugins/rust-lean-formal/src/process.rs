@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 /// `TMPDIR` are NEVER inherited from the host — they always point to isolated per-run temp dirs.
 const RETAINED_CARGO_ENV_KEYS: &[&str] = &["PATH", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"];
 
+/// Maximum bytes buffered per subprocess output stream (stdout or stderr).
+/// Bytes beyond this cap are drained and discarded so a runaway child cannot OOM the verifier
+/// or block indefinitely on a full OS pipe buffer.
+pub const MAX_STREAM_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct CommandOutput {
     pub exit_code: i32,
@@ -40,7 +45,14 @@ pub fn run_with_timeout(
     env: &BTreeMap<String, String>,
     timeout_secs: u64,
 ) -> Result<CommandOutput> {
-    run_command_impl(program, args, cwd, env, false, timeout_secs)
+    run_command_impl(
+        program,
+        args,
+        cwd,
+        env,
+        false,
+        Duration::from_secs(timeout_secs),
+    )
 }
 
 /// Execute a subprocess after `env_clear()`, injecting ONLY the explicit `env` map.
@@ -54,7 +66,14 @@ pub fn run_with_clean_env_timeout(
     env: &BTreeMap<String, String>,
     timeout_secs: u64,
 ) -> Result<CommandOutput> {
-    run_command_impl(program, args, cwd, env, true, timeout_secs)
+    run_command_impl(
+        program,
+        args,
+        cwd,
+        env,
+        true,
+        Duration::from_secs(timeout_secs),
+    )
 }
 
 /// Return the canonical map of all non-temporary host-derived variables retained for isolated
@@ -224,7 +243,7 @@ fn run_command_impl(
     cwd: Option<&Path>,
     env: &BTreeMap<String, String>,
     clear_env: bool,
-    timeout_secs: u64,
+    timeout: Duration,
 ) -> Result<CommandOutput> {
     let mut cmd = Command::new(program);
     if clear_env {
@@ -240,6 +259,7 @@ fn run_command_impl(
     for (k, v) in env {
         cmd.env(k, v);
     }
+    configure_process_group(&mut cmd);
 
     let mut child = cmd
         .spawn()
@@ -248,7 +268,7 @@ fn run_command_impl(
     let stdout_handle = spawn_reader(child.stdout.take());
     let stderr_handle = spawn_reader(child.stderr.take());
 
-    let (exit_code, timed_out) = wait_with_deadline(&mut child, Duration::from_secs(timeout_secs))?;
+    let (exit_code, timed_out) = wait_with_deadline(&mut child, timeout)?;
     let stdout = join_reader(stdout_handle);
     let stderr = join_reader(stderr_handle);
 
@@ -260,14 +280,71 @@ fn run_command_impl(
     })
 }
 
+#[cfg(unix)]
+fn configure_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_process_group(_cmd: &mut Command) {}
+
+#[cfg(unix)]
+fn kill_process_tree(child: &mut Child) {
+    let pgid = rustix::process::Pid::from_child(child);
+    if !pgid.is_init() {
+        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn kill_process_tree(child: &mut Child) {
+    let _ = child.kill();
+}
+
 fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<String> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut reader) = pipe {
-            let _ = reader.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
+    spawn_reader_with_limit(pipe, MAX_STREAM_CAPTURE_BYTES)
+}
+
+fn spawn_reader_with_limit<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    max_bytes: usize,
+) -> thread::JoinHandle<String> {
+    thread::spawn(move || match pipe {
+        Some(reader) => read_bounded_to_string(reader, max_bytes),
+        None => String::new(),
     })
+}
+
+fn read_bounded_to_string<R: Read>(mut reader: R, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    let _ = reader.by_ref().take(max_bytes as u64).read_to_end(&mut buf);
+    let dropped_bytes = drain_remaining(&mut reader);
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if dropped_bytes > 0 {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!(
+            "[output truncated: exceeded {max_bytes} byte capture limit; discarded {dropped_bytes} additional bytes]"
+        ));
+    }
+    text
+}
+
+fn drain_remaining<R: Read>(reader: &mut R) -> u64 {
+    let mut discard = [0u8; 8192];
+    let mut dropped: u64 = 0;
+    loop {
+        match reader.read(&mut discard) {
+            Ok(0) => break,
+            Ok(n) => dropped = dropped.saturating_add(n as u64),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    dropped
 }
 
 fn join_reader(handle: thread::JoinHandle<String>) -> String {
@@ -281,7 +358,7 @@ fn wait_with_deadline(child: &mut Child, timeout: Duration) -> Result<(i32, bool
             return Ok((status.code().unwrap_or(-1), false));
         }
         if start.elapsed() >= timeout {
-            let _ = child.kill();
+            kill_process_tree(child);
             let _ = child.wait();
             return Ok((-1, true));
         }
@@ -308,4 +385,92 @@ pub fn require_exit_zero(output: &CommandOutput, label: &str) -> Result<()> {
         bail!("{label} exited with code {}", output.exit_code);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn bounded_reader_preserves_output_within_limit() {
+        let exact = "a".repeat(64);
+        let captured = read_bounded_to_string(Cursor::new(exact.as_bytes()), 64);
+        assert_eq!(captured, exact);
+        assert!(!captured.contains("[output truncated:"));
+    }
+
+    #[test]
+    fn bounded_reader_caps_and_drains_oversized_stream() {
+        let prefix = "hello\n";
+        let overflow = "x".repeat(20_000);
+        let payload = format!("{prefix}{overflow}");
+        let limit = 16;
+
+        let handle = spawn_reader_with_limit(Some(Cursor::new(payload.into_bytes())), limit);
+        let captured = join_reader(handle);
+
+        let expected_dropped = prefix.len() + overflow.len() - limit;
+        assert!(captured.starts_with("hello\nxxxxxxxxxx"));
+        assert!(
+            captured.contains(&format!(
+                "[output truncated: exceeded {limit} byte capture limit; discarded {expected_dropped} additional bytes]"
+            )),
+            "captured was: {captured}"
+        );
+        assert!(captured.len() < limit + 160);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_entire_process_group_including_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!(
+            "sleep 60 & echo $! > \"{}.tmp\" && mv \"{}.tmp\" \"{}\" && wait",
+            pid_file.display(),
+            pid_file.display(),
+            pid_file.display()
+        );
+        let args = vec!["-c".to_string(), script];
+        let env = BTreeMap::new();
+
+        let started = Instant::now();
+        let out = run_command_impl(
+            Path::new("/bin/sh"),
+            &args,
+            None,
+            &env,
+            false,
+            Duration::from_millis(400),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(out.timed_out, "expected command to time out");
+        assert_eq!(out.exit_code, -1);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timed-out process tree hung readers for {elapsed:?}"
+        );
+
+        let raw_pid: i32 = fs::read_to_string(&pid_file)
+            .expect("grandchild pid file should have been written before timeout")
+            .trim()
+            .parse()
+            .expect("valid grandchild pid");
+        let grandchild_pid = rustix::process::Pid::from_raw(raw_pid).expect("non-zero pid");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if matches!(
+                rustix::process::test_kill_process(grandchild_pid),
+                Err(rustix::io::Errno::SRCH)
+            ) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("grandchild process {raw_pid} survived process-group timeout cleanup");
+    }
 }

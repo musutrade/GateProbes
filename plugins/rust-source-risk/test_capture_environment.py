@@ -134,6 +134,45 @@ class CaptureEnvironmentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'build script'):
                 validate_effective_cfg_sources(repo, snapshot)
 
+    def test_unrelated_repo_build_script_outside_snapshot_does_not_block_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = self.repository(root)
+            unrelated = repo / 'fixtures' / 'other-crate'
+            unrelated.mkdir(parents=True)
+            (unrelated / 'Cargo.toml').write_text(
+                '[package]\nname="other"\nversion="0.1.0"\nedition="2024"\nbuild="custom.rs"\n'
+            )
+            (unrelated / 'build.rs').write_text('fn main() { println!("cargo:rustc-cfg=custom"); }\n')
+            snapshot = root / 'snapshot'
+            (snapshot / 'src').mkdir(parents=True)
+            (snapshot / 'Cargo.toml').write_text((repo / 'Cargo.toml').read_text())
+            (snapshot / 'src/lib.rs').write_text((repo / 'src/lib.rs').read_text())
+            validate_effective_cfg_sources(repo, snapshot)
+
+    def test_custom_project_component_and_artifact_subdir_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = self.repository(root)
+            env, marker = self.marker_environment(root)
+            bad = subprocess.run(
+                [sys.executable, str(CAPTURE), '--repository', str(repo),
+                 '--output', str(root / 'out-bad'), '--target-dir', str(root / 'target'),
+                 '--input', 'Cargo.toml', '--input', 'src', '--source-root', 'src',
+                 '--project', 'demo', '--component', 'api', '--artifact-subdir', 'nested/dir'],
+                env=env, text=True, capture_output=True,
+            )
+            self.assert_rejected(bad, 'artifact subdirectory must be one component')
+            self.assertFalse(marker.exists())
+            ok = subprocess.run(
+                [sys.executable, str(CAPTURE), '--repository', str(repo),
+                 '--output', str(root / 'out-ok'), '--target-dir', str(root / 'target'),
+                 '--input', 'Cargo.toml', '--input', 'src', '--source-root', 'src',
+                 '--project', 'demo', '--component', 'api', '--artifact-subdir', 'api-source'],
+                env=env, text=True, capture_output=True,
+            )
+            self.assertTrue(marker.exists(), ok.stderr)
+
     def test_different_snapshot_toolchain_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

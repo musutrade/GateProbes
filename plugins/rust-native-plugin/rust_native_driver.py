@@ -358,14 +358,15 @@ def certify(directory, anchor):
     # Re-merge and re-export in a fresh workspace directory; never execute an
     # archived binary. This checks counts independently of the saved JSON.
     import tempfile
-    replay = Path(tempfile.mkdtemp(prefix='native-replay-', dir=directory.parent))
-    for name in capture['binaries'] + capture['profiles']:
-        require(name in manifest['artifacts'], 'unsealed native artifact')
-        target = replay / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        os.link(directory / name, target)
-    raw = export_native(replay, capture['binaries'], capture['tools'], capture['profiles'])
-    llvm = json.loads(raw.read_text())
+    with tempfile.TemporaryDirectory(prefix='native-replay-', dir=directory.parent) as replay_dir:
+        replay = Path(replay_dir)
+        for name in capture['binaries'] + capture['profiles']:
+            require(name in manifest['artifacts'], 'unsealed native artifact')
+            target = replay / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.link(directory / name, target)
+        raw = export_native(replay, capture['binaries'], capture['tools'], capture['profiles'])
+        llvm = json.loads(raw.read_text())
     require(llvm == json.loads((directory / 'native-export.stdout').read_text()), 'saved export differs from native artifacts')
     report = map_native(units, llvm, capture['production_sources'], capture['dependency_exclusions'])
     report.update({'scope': capture['scope'], 'tools': {k: {a: b for a, b in v.items() if a != 'path'} for k, v in capture['tools'].items()},

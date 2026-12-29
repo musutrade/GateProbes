@@ -1,5 +1,6 @@
 """Source-owned Rust complexity and LLVM source coverage; no gate verdicts."""
 import argparse
+from bisect import bisect_right
 from collections import defaultdict
 from fractions import Fraction
 import hashlib
@@ -43,12 +44,22 @@ def point_offset(source, point):
     prefix.decode('utf-8')  # LLVM columns must lie at character boundaries.
     return sum(map(len, lines[:line-1])) + column - 1
 
-def line_coverage(source, regions, excluded):
+def _line_starts(source):
+    starts = [0]
+    pos = source.find(b'\n')
+    while pos != -1:
+        starts.append(pos + 1)
+        pos = source.find(b'\n', pos + 1)
+    return starts
+
+def line_coverage(source, regions, excluded, line_starts=None):
     """Sweep half-open code ranges, choosing innermost ranges over outer counts.
 
     Counts are merged across monomorphizations before this operation. Nested
     callable ranges are removed from their parent. Gaps never create code lines.
     """
+    if line_starts is None:
+        line_starts = _line_starts(source)
     boundaries = sorted({p for r in regions for p in r[:2]} | {p for r in excluded for p in r})
     lines = {}
     for start, end in zip(boundaries, boundaries[1:]):
@@ -65,7 +76,7 @@ def line_coverage(source, regions, excluded):
         for fragment in source[start:end].splitlines(keepends=True):
             # Whitespace between regions cannot manufacture line coverage.
             if fragment.strip():
-                line = source[:cursor].count(b'\n') + 1
+                line = bisect_right(line_starts, cursor)
                 lines[line] = lines.get(line, False) or covered
             cursor += len(fragment)
     return sum(lines.values()), len(lines)
@@ -145,8 +156,11 @@ def measure(source_root, production_files, llvm_path, ast_binary, target_cfg, co
             relative = paths.get(filename)
             if relative is None:
                 # Dependencies are outside the signed production inventory.
-                if Path(filename).is_relative_to(native_root) and '/tests/' not in filename:
-                    mapping_errors.append(f'uninventoried project function: {filename}:{first[:2]}')
+                file_path = Path(filename)
+                if file_path.is_relative_to(native_root):
+                    rel_parts = file_path.relative_to(native_root).parts
+                    if not (rel_parts and rel_parts[0] == 'tests'):
+                        mapping_errors.append(f'uninventoried project function: {filename}:{first[:2]}')
                 continue
             key = (filename, function['name'])
             if key in names:
@@ -172,6 +186,7 @@ def measure(source_root, production_files, llvm_path, ast_binary, target_cfg, co
     results = []
     for relative, functions in inventories.items():
         source = (root / relative).read_bytes()
+        line_starts = _line_starts(source)
         spans = [(point_offset(source, f['start']), point_offset(source, f['end'])) for f in functions]
         for index, f in enumerate(functions):
             records = native[relative, index]
@@ -202,7 +217,7 @@ def measure(source_root, production_files, llvm_path, ast_binary, target_cfg, co
             if not execution:
                 raise ValueError('async execution body has no native counter')
             normalized = [(a, b, count) for (a, b), count in regions.items()]
-            covered, total = line_coverage(source, normalized, excluded)
+            covered, total = line_coverage(source, normalized, excluded, line_starts=line_starts)
             results.append({
                 'source': relative, 'source_sha256': hashlib.sha256(source).hexdigest(),
                 **f, 'native_instances': len(records),

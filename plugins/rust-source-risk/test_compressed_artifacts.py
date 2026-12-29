@@ -22,6 +22,12 @@ class CompressedArtifacts(unittest.TestCase):
                 result = collect(request)
             self.assertEqual(len(result['artifacts']), 4)
             self.assertEqual(len({a['path'] for a in result['artifacts']}), 4)
+            cov_inodes = {
+                (Path(tmp) / a['path']).stat().st_ino
+                for a in result['artifacts']
+                if a['media_type'] == 'application/gzip'
+            }
+            self.assertEqual(len(cov_inodes), 1)
             for artifact in result['artifacts']:
                 content = (Path(tmp) / artifact['path']).read_bytes()
                 self.assertEqual(sha(content), artifact['sha256'])

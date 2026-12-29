@@ -222,8 +222,7 @@ impl Configuration {
     }
 
     pub fn apply(&mut self, file: &mut syn::File) {
-        self.items(&mut file.items);
-        visit_mut::visit_file_mut(self, file);
+        self.visit_file_mut(file);
     }
 }
 

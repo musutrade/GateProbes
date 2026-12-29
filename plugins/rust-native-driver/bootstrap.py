@@ -10,7 +10,7 @@ import subprocess
 import tarfile
 import urllib.request
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[2]
 COMMIT = '8bab26f4f68e0e26f0bb7960be334d5b520ea452'
 DIST = 'rustc-dev-1.97.1-x86_64-unknown-linux-gnu'
 URL = 'https://static.rust-lang.org/dist/2026-07-16/' + DIST + '.tar.xz'

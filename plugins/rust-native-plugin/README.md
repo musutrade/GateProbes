@@ -1,5 +1,11 @@
 # Standalone native collector
 
+> **Status: Frozen / diagnostic MIR-series plugin.**
+> `rust-collector-v0.1.0` is published and frozen on compiler-private rustc
+> 1.97.1 (`rust-native-production-mir-block/1`). For new Rust CRAP adoption,
+> use [`rust-source-risk`](../rust-source-risk/README.md), which runs on
+> standard `cargo llvm-cov` without `rustc-dev` / `RUSTC_BOOTSTRAP=1`.
+
 Retains `rust-native-production-mir-block/1` and the existing native driver,
 normalizer, re-export verification and Core policy bridge. The Rust launcher
 embeds our precompiled driver, adapter sources, schemas and license notices.
@@ -23,8 +29,8 @@ Build with external prerequisites already installed:
 
 ```sh
 RUSTC_BOOTSTRAP=1 CARGO_TARGET_DIR="$PWD/target/native-driver" \
-  cargo +1.97.1 build --manifest-path tools/quality/rust-native-driver/Cargo.toml --release --locked
-python3 tools/quality/rust-native-plugin/build.py \
+  cargo +1.97.1 build --manifest-path plugins/rust-native-driver/Cargo.toml --release --locked
+python3 plugins/rust-native-plugin/build.py \
   --driver target/native-driver/release/harness-gate-rust-native-driver \
   --rustc "$(rustup which --toolchain 1.97.1 rustc)" \
   --output target/native-package
@@ -52,7 +58,7 @@ NATIVE_PLUGIN_BINARY="$PWD/target/native-package/harness-gate-rust-collector-lin
 NATIVE_DRIVER="$PWD/target/native-driver/release/harness-gate-rust-native-driver" \
 NATIVE_DRIVER_SYSROOT="$(rustc +1.97.1 --print sysroot)" \
 HARNESS_GATE_NATIVE_POLICY_BINARY="$(command -v harness-gate)" \
-  python3 tools/quality/rust-native-plugin/accept.py
+  python3 plugins/rust-native-plugin/accept.py
 ```
 
 Use a fresh package output. `Cargo.toml` declares the independently released
@@ -61,13 +67,13 @@ has its own unchanged Cargo manifest/lockfile. An arbitrary `--driver` supplied
 to a local build is not release provenance: the hosted release always builds it
 from the selected commit before packaging and testing those exact bytes.
 
-## Version 0.1.0 release acceptance
+## Version 0.1.0 release status
 
-This source prepares stable 0.1.0; it is not published until the existing release
-gates and independent downloaded-binary acceptance pass. Collector capabilities,
-compiler-private driver toolchain and runtime measurement semantics are unchanged.
-The Core binary and compatibility modules must both use the v0.6.0 contract's
-repository/source commit; historical extraction provenance is not a runtime pin.
+`rust-collector-v0.1.0` is published and frozen as a diagnostic MIR-series
+collector. Collector capabilities, the compiler-private rustc 1.97.1 driver
+toolchain, and runtime measurement semantics remain unchanged. The Core binary
+and compatibility modules use the v0.6.0 contract's repository/source commit;
+historical extraction provenance is not a runtime pin.
 
 Use the GateProbes installer, which requires an exact version and trusts only
 GateProbes/native-collector-release.yml at that tag. Its existing RC8 manifest

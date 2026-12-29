@@ -1,5 +1,12 @@
 # Pinned native production measurement
 
+> **Status: Frozen / diagnostic MIR-series driver.**
+> Packaged by the published `rust-collector-v0.1.0` release and frozen on
+> compiler-private rustc 1.97.1 (`rust-native-production-mir-block/1`). For new
+> Rust CRAP adoption, use [`rust-source-risk`](../rust-source-risk/README.md),
+> which uses standard `cargo llvm-cov` without `rustc-dev` or
+> `RUSTC_BOOTSTRAP=1`.
+
 The [standalone native plugin](../rust-native-plugin/README.md) packages this
 unchanged engine with external dependencies. `rustc-dev` is needed to build the
 driver; running its binary needs the matching compiler libraries/sysroot and
@@ -18,11 +25,11 @@ Generic Core remains language independent; the released Rust CLI evaluates polic
 From this repository, with that Rust toolchain already available:
 
 ```sh
-python3 tools/quality/rust-native-driver/bootstrap.py \
+python3 plugins/rust-native-driver/bootstrap.py \
   --sysroot "$(rustc --print sysroot)" --output target/native-driver
 export NATIVE_DRIVER="$PWD/target/native-driver/build/debug/harness-gate-rust-native-driver"
 export NATIVE_DRIVER_SYSROOT="$(rustc --print sysroot)"
-python3 tools/quality/rust_native_driver.py cargo \
+python3 plugins/rust-native-plugin/rust_native_driver.py cargo \
   --source target/arc-admin/backend/Cargo.toml --output target/native-backend \
   --driver "$NATIVE_DRIVER" --sysroot "$NATIVE_DRIVER_SYSROOT" \
   --sample openapi_contract --sample permission_template_contract
@@ -39,7 +46,7 @@ from the evidence. Certification re-merges the original profiles and re-exports
 LLVM data from the original binaries; it does not execute archived programs:
 
 ```sh
-python3 tools/quality/rust_native_driver.py certify \
+python3 plugins/rust-native-plugin/rust_native_driver.py certify \
   --evidence target/native-backend/raw --anchor REVIEWED_SHA \
   --output target/native-backend/report.json
 ```
@@ -97,7 +104,7 @@ hashes, Cargo manifests/lockfile, collector and projection rules partition histo
 
 ## Policy and tests
 
-`../rust_native_policy.py --help` accepts two separately anchored captures,
+`../rust-native-plugin/rust_native_policy.py --help` accepts two separately anchored captures,
 reviewed base/head contexts, explicit hotspot selections, `--repository-root`,
 `--policy-binding` and a released
 `harness-gate` binary. It emits generic typed evidence and calls `quality evaluate`.
@@ -111,10 +118,8 @@ renames/splits/merges require reviewed `--mappings`, validated by Generic Core.
 No permissive name heuristic or automatic baseline acceptance is provided.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/native-validation"
-export HARNESS_GATE_NATIVE_POLICY_BINARY="$PWD/target/native-validation/debug/harness-gate"
-cargo build --locked --manifest-path tools/harness-gate/Cargo.toml
-python3 -m unittest discover -s tools/quality/tests -p test_rust_native_driver.py -v
+export HARNESS_GATE_NATIVE_POLICY_BINARY="$(command -v harness-gate)"
+python3 -m unittest discover -s plugins/rust-native-plugin/tests -p test_rust_native_driver.py -v
 ```
 
 The real tests require the two `NATIVE_DRIVER*` variables above; without them they
@@ -125,7 +130,7 @@ in [GH-220 evidence](https://github.com/musutrade/Harness-Gate/blob/main/docs/qu
 
 ## File classification
 
-`../rust_native_classify.py` projects a complete native mapping onto **every**
+`../rust-native-plugin/rust_native_classify.py` projects a complete native mapping onto **every**
 production source. `--evidence RAW --anchor REVIEWED_SHA --output REPORT` performs
 native certification before classification. Runtime owners retain real counts;
 zero hits require positive measured denominators. Loaded declaration/CTFE-only
