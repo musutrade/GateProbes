@@ -14,7 +14,7 @@ import importer_core_podman
 
 
 class PodmanInputs(unittest.TestCase):
-    def test_exact_published_pins_select_podman_without_changing_v1(self):
+    def test_exact_published_pins_select_podman(self):
         core = importer_core_podman.contract(ROOT)
         runtime, _ = importer_core_podman.runtime_contract(ROOT)
         self.assertEqual(core['version'], '0.14.1')
@@ -23,8 +23,6 @@ class PodmanInputs(unittest.TestCase):
         self.assertEqual(runtime['tag'], 'podman-lifecycle-v0.3.0')
         self.assertEqual(runtime['source_commit'], 'c802fffaee9fdbea1ce9d4642ac14cb998882b20')
         self.assertEqual(runtime['archive_sha256'], '044a1e9d6d7be82ca8e83b8f810ce6c266825a793d77f418d14efd13a69d69a0')
-        old = json.loads((ROOT / 'tools/runtime_import/release-pin.json').read_text())
-        self.assertEqual(old['tag'], 'docker-runtime-v0.1.1')
 
     def test_historical_0_6_pins_remain_verifiable(self):
         historical = ROOT / 'tools/runtime_import/tests/fixtures/0.6.0'
@@ -35,12 +33,12 @@ class PodmanInputs(unittest.TestCase):
         self.assertEqual(core['sha256'], '1800325ea2f541dd9b011c03dc93c3dac341e839ece6289ebe778275dcaacf75')
         self.assertEqual(runtime, importer_core_podman.RUNTIME_0_3)
 
-    def test_v2_pin_cannot_select_podman_inputs(self):
+    def test_lifecycle_pin_cannot_select_podman_inputs(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             directory = root / 'tools/runtime_import'; directory.mkdir(parents=True)
             shutil.copyfile(ROOT / 'tools/runtime_import/preflight.py', directory / 'preflight.py')
-            shutil.copyfile(ROOT / 'tools/runtime_import/release-pin.json', directory / 'release-pin-podman.json')
+            shutil.copyfile(ROOT / 'tools/runtime_import/release-pin-lifecycle.json', directory / 'release-pin-podman.json')
             for version in ('0.6.0', '0.7.0'):
                 with self.subTest(version=version), self.assertRaises(ValueError):
                     importer_core_podman.runtime_contract(root, version=version)

@@ -19,7 +19,6 @@ import tempfile
 import tomllib
 
 import pinned_core
-import readiness_core
 import lifecycle_core
 import package_lifecycle
 import plugin_release
@@ -28,10 +27,7 @@ import package_consumer
 import package_actions
 import package_operator
 import package_onboarding
-import package_runtime
 import package_importer
-import importer_core
-import importer_core_v3
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -93,10 +89,6 @@ def reject_missing_typescript(executable: Path, consumer: Path, env: dict) -> No
         withheld.rename(dependency)
 
 
-def measurer_archive_name(version: str) -> str:
-    return "harness-gate-rust-measure-" + version + "-linux-amd64.tar.gz"
-
-
 def measurer_identity(source: Path) -> dict:
     manifest = tomllib.loads((source / "Cargo.toml").read_text())
     identity = json.loads((source / "plugin.json").read_text())
@@ -105,72 +97,6 @@ def measurer_identity(source: Path) -> dict:
     if manifest["package"]["version"] != identity["version"]:
         raise RuntimeError("measurer plugin identity version mismatch")
     return identity
-
-
-def check_measurer_identity(binary: Path, source: Path, identity: dict) -> None:
-    result = subprocess.run([str(binary), str(source), "--target-cfg"],
-                            input=json.dumps({"target": "packaged", "cfg": []}),
-                            capture_output=True, text=True, check=True)
-    report = json.loads(result.stdout)
-    if (report.get("analyzer"), report.get("version"), report.get("rule")) != (
-            identity["analyzer"], identity["version"], identity["rule"]):
-        raise RuntimeError("packaged measurer identity mismatch")
-
-
-def rust_measure_package(output: Path, core: Path) -> None:
-    source = ROOT / "plugins/rust-measure"
-    manifest = source / "Cargo.toml"
-    identity = measurer_identity(source)
-    version = identity["version"]
-    with tempfile.TemporaryDirectory(prefix="rust-measure-package-") as tmp:
-        stage = Path(tmp)
-        env = dict(os.environ, CARGO_TARGET_DIR=str(stage / "target"))
-        run("cargo", "test", "--locked", "--manifest-path", str(manifest), env=env)
-        run("cargo", "build", "--locked", "--release", "--manifest-path", str(manifest), env=env)
-        binary = stage / "target/release" / identity["executable"]
-        name = "harness-gate-rust-measure-" + version + "-linux-amd64"
-        package = stage / name
-        package.mkdir()
-        for filename in ("plugin.json", "Cargo.toml", "Cargo.lock", "README.md"):
-            shutil.copy2(source / filename, package / filename)
-        shutil.copy2(ROOT / "LICENSE", package / "LICENSE")
-        shutil.copy2(binary, package / identity["executable"])
-        smoke = stage / "smoke.rs"
-        smoke.write_text("fn packaged_measure(x: bool) { if x {} }\n")
-        check_measurer_identity(package / identity["executable"], smoke, identity)
-        archive = output / measurer_archive_name(version)
-        with tarfile.open(archive, "w:gz") as stream:
-            stream.add(package, arcname=name)
-        # Extracting the archive catches omitted files before publication.
-        consumer = stage / "consumer"
-        consumer.mkdir()
-        with tarfile.open(archive) as stream:
-            stream.extractall(consumer, filter="data")
-        installed = consumer / name
-        for filename in ("plugin.json", "Cargo.toml", "Cargo.lock", "README.md",
-                         "LICENSE", identity["executable"]):
-            if not (installed / filename).is_file():
-                raise RuntimeError("incomplete measurer archive: " + filename)
-        check_measurer_identity(installed / identity["executable"], smoke, identity)
-        if version == "0.3.1":
-            run("python3", str(source / "contract.py"),
-                "--binary", str(installed / identity["executable"]),
-                "--core-root", str(core / "tools/quality"), cwd=consumer)
-        elif version == "0.4.0":
-            # Packaging builds a new artifact. The current-production contract
-            # is the separate CI route against the immutable downloaded release.
-            run("python3", str(source / "candidate_contract.py"),
-                "--binary", str(installed / identity["executable"]),
-                "--plugin-dir", str(installed),
-                "--core-root", str(core / "tools/quality"), cwd=consumer)
-        else:
-            raise RuntimeError("unsupported rust-measure contract route: " + version)
-        metadata = stage / "cargo-metadata.json"
-        metadata.write_text(run("cargo", "metadata", "--locked", "--format-version", "1",
-                                "--manifest-path", str(manifest), env=env, echo=False))
-        run("python3", str(core / "tools/release/generate-sbom.py"), "--metadata", str(metadata),
-            "--lockfile", str(source / "Cargo.lock"),
-            "--output", str(output / (measurer_archive_name(version) + ".sbom.cdx.json")))
 
 
 def require_service_contract(core_binary: Path) -> None:
@@ -373,7 +299,7 @@ def rust_package(output: Path, core: Path, candidate_core: Path, evidence: Path)
         metadata.write_text(run("cargo", "metadata", "--locked", "--format-version", "1",
                                 "--manifest-path", str(manifest), env=env, echo=False))
         spec = importlib.util.spec_from_file_location(
-            "locked_notices", ROOT / "plugins/rust-native-plugin/locked_notices.py")
+            "locked_notices", ROOT / "tools/release/locked_notices.py")
         verifier = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(verifier)
         lock = {(p["name"], p["version"], p.get("source")): p for p in
@@ -489,15 +415,6 @@ def main() -> None:
         if {path.name for path in output.iterdir()} != expected:
             raise RuntimeError("lifecycle packaged assets differ")
         return
-    if args.plugin == "docker-readiness":
-        readiness_core.verify(core)
-        output = args.output.resolve()
-        output.mkdir(parents=True, exist_ok=False)
-        package_runtime.package(ROOT, output, core, "docker-readiness")
-        expected = {row["archive"], row["archive"] + ".sbom.cdx.json"}
-        if {path.name for path in output.iterdir()} != expected:
-            raise RuntimeError("readiness packaged assets differ")
-        return
     if args.plugin == "runtime-importer":
         if row['version'] in ('0.4.0', '0.5.0', '0.6.0', '0.7.0'):
             from importer_core_podman import verify
@@ -505,10 +422,8 @@ def main() -> None:
         elif row['version'] == '0.3.0':
             from importer_core_lifecycle import verify
             verify(core)
-        elif row['version'] == '0.2.0':
-            importer_core_v3.verify(core)
         else:
-            importer_core.verify(core)
+            raise SystemExit(f"unsupported runtime-importer version: {row['version']}")
         output = args.output.resolve()
         output.mkdir(parents=True, exist_ok=False)
         assets = core / "runtime-assets"
@@ -523,9 +438,7 @@ def main() -> None:
     os.environ["PYTHONPATH"] = str(core / "tools/quality")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    if args.plugin == "docker-runtime":
-        package_runtime.package(ROOT, output, core)
-    elif args.plugin == "gatehouse-linux-test":
+    if args.plugin == "gatehouse-linux-test":
         package_workload.package(ROOT, output, Path(os.environ["HARNESS_GATE_BINARY"]))
     elif args.plugin == "onboarding-presets":
         package_onboarding.package(ROOT, output, Path(os.environ["HARNESS_GATE_BINARY"]))
@@ -541,8 +454,6 @@ def main() -> None:
         rust_package(output, core, args.source_risk_core.resolve(), args.source_risk_evidence.resolve())
     elif args.plugin == "postgres-service":
         postgres_package(output, core, Path(os.environ["HARNESS_GATE_BINARY"]))
-    elif args.plugin == "rust-measure":
-        rust_measure_package(output, core)
     else:
         raise SystemExit(f"unsupported plugin for packaging: {args.plugin}")
     expected = {row["archive"], row["archive"] + ".sbom.cdx.json"}

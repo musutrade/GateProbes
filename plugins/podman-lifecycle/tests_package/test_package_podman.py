@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[3]
 HISTORICAL = Path(__file__).resolve().parent / 'fixtures/0.2.0'
 sys.path.insert(0, str(ROOT / 'tools/release'))
 import package_podman as package
-import package_runtime
+import runtime_build
 import verify_podman_acceptance as verifier
 
 PREFIX = 'gateprobes-podman-lifecycle-0.3.0-linux-amd64'
@@ -22,7 +22,7 @@ PREFIX = 'gateprobes-podman-lifecycle-0.3.0-linux-amd64'
 
 class PackageTests(unittest.TestCase):
     def archive(self, mutate=None):
-        data = package_runtime.archive_bytes(PREFIX, {n: b'fixture' for n in package.MEMBERS}, package.BINARY)
+        data = runtime_build.archive_bytes(PREFIX, {n: b'fixture' for n in package.MEMBERS}, package.BINARY)
         if mutate is None:
             return data
         out = io.BytesIO()

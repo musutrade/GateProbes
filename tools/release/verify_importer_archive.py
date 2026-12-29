@@ -9,31 +9,23 @@ import re
 import tarfile
 
 LIMIT = 4 * 1024 * 1024
-PREFIX = 'gateprobes-runtime-importer-0.1.0'
-NAMES = frozenset(('LICENSE', 'plugins/runtime-importer/README.md',
-    'plugins/runtime-importer/plugin.json', 'plugins/runtime-importer/core-pin.json',
+PREFIX = 'gateprobes-runtime-importer-0.7.0'
+BASE_NAMES = frozenset(('LICENSE', 'plugins/runtime-importer/README.md',
+    'plugins/runtime-importer/plugin.json',
     'tools/runtime_import/install.py', 'tools/runtime_import/preflight.py',
-    'tools/runtime_import/README.md', 'tools/runtime_import/release-pin.json'))
+    'tools/runtime_import/README.md'))
+NAMES = BASE_NAMES | frozenset((
+    'plugins/runtime-importer/core-pin-podman.json',
+    'tools/runtime_import/release-pin-podman.json'))
 
 
 def profile(version):
     # The trusted caller selects the version before any archive bytes are parsed.
-    if version == '0.1.0':
-        return PREFIX, NAMES
-    if version == '0.2.0':
-        names = (NAMES - {'plugins/runtime-importer/core-pin.json',
-                          'tools/runtime_import/release-pin.json'}) | {
-            'plugins/runtime-importer/core-pin-v3.json',
-            'tools/runtime_import/release-pin-v3.json'}
-        return 'gateprobes-runtime-importer-0.2.0', names
     if version == '0.3.0':
-        return 'gateprobes-runtime-importer-0.3.0', (NAMES - {
-            'plugins/runtime-importer/core-pin.json', 'tools/runtime_import/release-pin.json'}) | {
+        return 'gateprobes-runtime-importer-0.3.0', BASE_NAMES | {
             'plugins/runtime-importer/core-pin-lifecycle.json', 'tools/runtime_import/release-pin-lifecycle.json'}
     if version in ('0.4.0', '0.5.0', '0.6.0', '0.7.0'):
-        return 'gateprobes-runtime-importer-' + version, (NAMES - {
-            'plugins/runtime-importer/core-pin.json', 'tools/runtime_import/release-pin.json'}) | {
-            'plugins/runtime-importer/core-pin-podman.json', 'tools/runtime_import/release-pin-podman.json'}
+        return 'gateprobes-runtime-importer-' + version, NAMES
     raise ValueError('unsupported importer distribution version')
 
 
@@ -46,7 +38,7 @@ def pairs(rows):
     return result
 
 
-def validate(archive, sbom, archive_sha256, sbom_sha256, version="0.1.0"):
+def validate(archive, sbom, archive_sha256, sbom_sha256, version="0.7.0"):
     prefix, names = profile(version)
     for data, expected in ((archive, archive_sha256), (sbom, sbom_sha256)):
         if not re.fullmatch('[0-9a-f]{64}', expected) or len(data) > LIMIT or hashlib.sha256(data).hexdigest() != expected:
@@ -88,7 +80,7 @@ def validate(archive, sbom, archive_sha256, sbom_sha256, version="0.1.0"):
     return files
 
 
-def extract(archive, sbom, archive_sha256, sbom_sha256, destination, version="0.1.0"):
+def extract(archive, sbom, archive_sha256, sbom_sha256, destination, version="0.7.0"):
     prefix, _ = profile(version)
     files = validate(archive, sbom, archive_sha256, sbom_sha256, version)
     # Exclusive new directory; never unpack over pre-existing user files/symlinks.
@@ -113,7 +105,7 @@ if __name__ == '__main__':
     parser.add_argument('--archive-sha256', required=True)
     parser.add_argument('--sbom-sha256', required=True)
     parser.add_argument('--destination', required=True, type=Path)
-    parser.add_argument('--version', choices=['0.1.0', '0.2.0', '0.3.0', '0.4.0', '0.5.0', '0.6.0', '0.7.0'], default='0.1.0')
+    parser.add_argument('--version', choices=['0.3.0', '0.4.0', '0.5.0', '0.6.0', '0.7.0'], default='0.7.0')
     args = parser.parse_args()
     def read(path):
         with path.open('rb') as stream:

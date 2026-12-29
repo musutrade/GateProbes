@@ -20,7 +20,7 @@ from measure import (
 )
 
 HERE = Path(__file__).resolve().parent
-COLLECTOR = {'name': 'rust-source-risk', 'version': '0.3.0'}
+COLLECTOR = {'name': 'rust-source-risk', 'version': '0.4.0'}
 TYPES = {'complexity.cyclomatic': 'count', 'coverage.function': 'ratio',
          'coverage.line': 'ratio', 'coverage.region': 'ratio', 'risk.crap': 'rational'}
 TREESITTER_SERIES = 'rust-treesitter-line-crap-v1'

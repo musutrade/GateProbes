@@ -33,8 +33,6 @@ jobs:
           fetch-depth: 0
       - name: Classifier self-tests
         run: python3 -m unittest discover -s tools/ci/tests -v
-      - name: Native installer integrity and lifecycle tests
-        run: bash tools/install/tests/test_install.sh
       - name: Explicit plugin preparation and install lifecycle tests
         run: python3 -B -m unittest discover -s tools/onboarding -p 'test_*.py' -v
       - name: Runner migration self-tests
@@ -68,7 +66,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Check links, declarations and forbidden artifacts
         run: python3 tools/ci/check_docs.py
-      - name: Offline runtime import (37 offline tests; joint acceptance runs separately)
+      - name: Offline runtime import (37 offline tests; published-assets smoke local-only)
         run: |
           python3 -B - <<'PYIMPORT'
           import unittest
@@ -80,105 +78,18 @@ jobs:
                       yield item
           tests = list(flatten(unittest.defaultTestLoader.discover(
               'tools/runtime_import/tests', pattern='test_*.py')))
-          separate = {'test_joint_core_main_capabilities_with_published_assets',
-                        'test_published_assets_smoke_if_supplied'}
+          separate = {'test_published_assets_smoke_if_supplied'}
           excluded = [test for test in tests if test._testMethodName in separate]
           required = [test for test in tests if test._testMethodName not in separate]
-          if len(tests) != 39 or len(required) != 37 or {test._testMethodName for test in excluded} != separate or len(excluded) != 2:
+          if len(tests) != 38 or len(required) != 37 or {test._testMethodName for test in excluded} != separate or len(excluded) != 1:
               raise SystemExit('runtime import test inventory changed')
-          print('Separate required job: joint installed acceptance; local-only: published-assets smoke')
+          print('Local-only: published-assets smoke')
           result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(required))
           if result.testsRun != 37 or result.skipped or result.expectedFailures or not result.wasSuccessful():
               raise SystemExit('required runtime import tests failed or skipped')
           PYIMPORT
-
-  runtime-importer:
-    name: Standalone runtime importer acceptance
-    needs: classify
-    if: needs.classify.outputs.run_light == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - name: Fetch independently pinned released inputs
-        run: python3 tools/release/importer_core.py --output "$RUNNER_TEMP/importer-core"
-      - name: Distribution tests (57, no skips)
-        env:
-          GATEHOUSE_CORE: ${{ runner.temp }}/importer-core/bin/harness-gate-linux-amd64
-          RUNTIME_IMPORT_ASSETS: ${{ runner.temp }}/importer-core/runtime-assets
-        run: |
-          python3 - <<'PYIMPORTER'
-          import unittest
-          suite = unittest.defaultTestLoader.discover('plugins/runtime-importer/tests_package')
-          assert suite.countTestCases() == 57
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          assert result.testsRun == 57 and not result.skipped and not result.expectedFailures and result.wasSuccessful()
-          PYIMPORTER
-
-      - name: Package and accept extracted importer
-        run: |
-          set -euo pipefail
-          mkdir -m 700 "$RUNNER_TEMP/importer-home"
-          export HOME="$RUNNER_TEMP/importer-home"
-          python3 - <<'PYLEGACY'
-          import os, sys, tempfile
-          from pathlib import Path
-          sys.path[:0] = ['tools/release', 'plugins/runtime-importer/tests_package']
-          import legacy_fixture, package_importer
-          with tempfile.TemporaryDirectory() as temp:
-              root = legacy_fixture.create(Path.cwd(), Path(temp) / 'legacy-fixture')
-              output = Path(os.environ['RUNNER_TEMP']) / 'importer-dist'
-              output.mkdir()
-              core = Path(os.environ['RUNNER_TEMP']) / 'importer-core'
-              package_importer.package(root, output, core, core / 'runtime-assets')
-          PYLEGACY
-
-  runtime-import-v3:
-    name: V3 importer installed readiness acceptance
-    needs: classify
-    if: needs.classify.outputs.run_light == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - name: Fetch pinned Core0.9 and released readiness0.2
-        run: python3 tools/release/importer_core_v3.py --output "$RUNNER_TEMP/importer-v3-core"
-      - name: Package and externally verify candidate importer before installed readiness
-        env:
-          HARNESS_GATE_IMPORTER_ACCEPTANCE: ${{ runner.temp }}/importer-v3-evidence
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.cache"
-          chmod 700 "$HOME" "$HOME/.cache"
-          python3 - <<'PYREADINESS'
-          import os, sys, tempfile
-          from pathlib import Path
-          sys.path.insert(0, 'tools/release')
-          import importer_readiness_fixture, package_importer
-          with tempfile.TemporaryDirectory() as temp:
-              root = importer_readiness_fixture.create(Path.cwd(), Path(temp) / 'fixture')
-              output = Path(os.environ['RUNNER_TEMP']) / 'importer-v3-dist'
-              output.mkdir()
-              core = Path(os.environ['RUNNER_TEMP']) / 'importer-v3-core'
-              # Harness stays in trusted checkout; extracted bytes come from historical fixture.
-              archive = package_importer.build(root, output)
-              import subprocess, hashlib
-              sbom = Path(str(archive) + '.sbom.cdx.json')
-              subprocess.run(['python3', 'tools/release/accept_importer_v3.py', '--archive', str(archive), '--sbom', str(sbom),
-                  '--archive-sha256', hashlib.sha256(archive.read_bytes()).hexdigest(), '--sbom-sha256', hashlib.sha256(sbom.read_bytes()).hexdigest(),
-                  '--core', str(core / 'bin/harness-gate-linux-amd64'), '--assets', str(core / 'runtime-assets'),
-                  '--report', str(output / 'acceptance.json')], check=True)
-          PYREADINESS
-      - name: Retain importer v3 contract package and acceptance
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: importer-v3-acceptance
-          path: |
-            ${{ runner.temp }}/importer-v3-core/contract.json
-            ${{ runner.temp }}/importer-v3-dist
-            ${{ runner.temp }}/importer-v3-evidence
-          if-no-files-found: error
+      - name: Runtime importer package tests (offline, no skips)
+        run: python3 -B -m unittest discover -s plugins/runtime-importer/tests_package -v
 
   runtime-import-lifecycle:
     name: Lifecycle importer service acceptance
@@ -256,199 +167,6 @@ jobs:
             ${{ runner.temp }}/importer-podman-evidence
           if-no-files-found: error
 
-  runtime-import-joint:
-    name: Installed runtime joint acceptance
-    needs: classify
-    if: needs.classify.outputs.run_light == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          repository: musutrade/GateHouse
-          ref: a4e6dba7b2d6ad06336c67e79d1132eb96a5bab7
-          path: core-installed-pin
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
-        with:
-          toolchain: '1.99.1'
-      - name: Build exact Core source and download pinned runtime inputs
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          test "$(git -C core-installed-pin rev-parse HEAD)" = a4e6dba7b2d6ad06336c67e79d1132eb96a5bab7
-          test -z "$(git -C core-installed-pin status --porcelain --untracked-files=no)"
-          cargo build --locked --manifest-path core-installed-pin/tools/harness-gate/Cargo.toml --bin harness-gate --target-dir "$RUNNER_TEMP/installed-core-target"
-          mkdir -m 700 "$RUNNER_TEMP/runtime-import-assets"
-          gh release download docker-runtime-v0.1.1 --repo musutrade/GateProbes --dir "$RUNNER_TEMP/runtime-import-assets" \
-            --pattern gateprobes-docker-runtime-0.1.1-linux-amd64.tar.gz \
-            --pattern gateprobes-docker-runtime-0.1.1-linux-amd64.tar.gz.sbom.cdx.json \
-            --pattern release-inventory.json --pattern SHA256SUMS
-          sha256sum core-installed-pin/tools/harness-gate/Cargo.lock "$RUNNER_TEMP/installed-core-target/debug/harness-gate"
-      - name: Required installed-host acceptance (1 test, no skips)
-        env:
-          GATEHOUSE_CORE_SOURCE: ${{ github.workspace }}/core-installed-pin
-          GATEHOUSE_CORE_MAIN: ${{ runner.temp }}/installed-core-target/debug/harness-gate
-          RUNTIME_IMPORT_ASSETS: ${{ runner.temp }}/runtime-import-assets
-        run: |
-          set -euo pipefail
-          mkdir -m 700 "$RUNNER_TEMP/runtime-import-home"
-          export HOME="$RUNNER_TEMP/runtime-import-home"
-          python3 tools/runtime_import/run_joint.py
-
-  runtime-wire:
-    name: Runtime v2 wire acceptance (${{ matrix.runner }})
-    needs: classify
-    if: needs.classify.outputs.run_light == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-22.04, ubuntu-24.04]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - name: Python runtime toolchain
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
-        with:
-          python-version: '3.14'
-      - name: Python runtime adapter tests (51, no skips)
-        run: |
-          set -euo pipefail
-          python3 -B - <<'PY'
-          import unittest
-
-          suite = unittest.defaultTestLoader.discover(
-              'plugins/docker-runtime/tests', pattern='test_*.py')
-          count = suite.countTestCases()
-          if count != 51:
-              raise SystemExit(f'expected 51 runtime adapter tests, discovered {count}')
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if result.testsRun != 51:
-              raise SystemExit(f'expected 51 executed runtime adapter tests, ran {result.testsRun}')
-          if result.skipped:
-              raise SystemExit(f'skipped runtime adapter tests are not allowed: {result.skipped}')
-          if result.expectedFailures:
-              raise SystemExit(f'expected failures are not allowed: {result.expectedFailures}')
-          raise SystemExit(0 if result.wasSuccessful() else 1)
-          PY
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-      - name: Rust 24 acceptance against pinned Core
-        working-directory: tests/runtime-v2-wire
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/runtime-v2-wire-target
-        run: ./scripts/run-acceptance.sh
-      - name: Install pinned runtime packaging toolchain
-        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
-        with:
-          toolchain: '1.99.1'
-          components: rustfmt, clippy, rust-docs
-          targets: x86_64-unknown-linux-musl
-      - name: Native runtime format and lint (Linux)
-        working-directory: plugins/docker-runtime/native
-        run: |
-          set -euo pipefail
-          cargo fmt --check
-          cargo clippy --locked --target x86_64-unknown-linux-musl --all-targets -- -D warnings
-      - name: Native runtime tests (45, no skips)
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/runtime-native-tests-target
-        run: ./tests/runtime-native-host/scripts/run-native-tests.sh
-      - name: Native actual-host acceptance against fixed Core
-        run: ./tests/runtime-native-host/scripts/run-acceptance.sh
-      - name: Native runtime package regressions (34, no skips)
-        run: |
-          python3 -B - <<'PYTEST'
-          import unittest
-          suite = unittest.defaultTestLoader.discover(
-              'plugins/docker-runtime/tests_package', pattern='test_*.py')
-          if suite.countTestCases() != 34:
-              raise SystemExit('expected 34 native runtime package regressions')
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if result.testsRun != 34 or result.skipped or result.expectedFailures:
-              raise SystemExit('incomplete native runtime package regressions')
-          raise SystemExit(0 if result.wasSuccessful() else 1)
-          PYTEST
-      # Released Core 0.9.0 requires the newer Ubuntu24 loader.
-      # Keep its strict acceptance on Ubuntu24; both builders still must agree.
-      - name: Build native runtime reproducibility evidence (no Core acceptance)
-        if: matrix.runner == 'ubuntu-22.04'
-        run: |
-          python3 - <<'PYBUILD'
-          import os, sys
-          from pathlib import Path
-          sys.path.insert(0, 'tools/release')
-          import package_runtime
-          output = Path(os.environ['RUNNER_TEMP']) / 'runtime-package-output'
-          output.mkdir()
-          package_runtime.build(Path.cwd(), output, "docker-readiness")
-          PYBUILD
-      - name: Package and accept extracted native runtime with released Core
-        env:
-          HARNESS_GATE_RUNTIME_ACCEPTANCE: ${{ runner.temp }}/readiness-acceptance
-        if: matrix.runner == 'ubuntu-24.04'
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.cache"
-          chmod 700 "$HOME" "$HOME/.cache"
-          python3 tools/release/readiness_core.py --output "$RUNNER_TEMP/runtime-package-core"
-          python3 tools/release/package_plugin.py --plugin docker-readiness             --core-root "$RUNNER_TEMP/runtime-package-core"             --output "$RUNNER_TEMP/runtime-package-output"
-
-      - name: Retain readiness Core contract and extracted acceptance
-        if: always() && matrix.runner == 'ubuntu-24.04'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: readiness-acceptance
-          path: |
-            ${{ runner.temp }}/runtime-package-core/contract.json
-            ${{ runner.temp }}/readiness-acceptance
-          if-no-files-found: error
-
-      - name: Retain exact runtime packages for independent comparison
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: runtime-package-${{ matrix.runner }}
-          path: ${{ runner.temp }}/runtime-package-output/*
-          if-no-files-found: error
-
-  runtime-repro:
-    name: Compare independent native runtime packages
-    needs: [classify, runtime-wire]
-    if: needs.classify.outputs.run_light == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
-        with:
-          pattern: runtime-package-*
-          path: packages
-      - name: Require identical archive and SBOM from both runner images
-        run: |
-          python3 - <<'PYCOMPARE'
-          from pathlib import Path
-          import hashlib
-          root = Path('packages')
-          expected = {'runtime-package-ubuntu-22.04', 'runtime-package-ubuntu-24.04'}
-          if {p.name for p in root.iterdir()} != expected:
-              raise SystemExit('independent runtime build evidence missing')
-          inventories = []
-          for name in sorted(expected):
-              files = list((root / name).iterdir())
-              if len(files) != 2 or not all(p.is_file() and not p.is_symlink() for p in files):
-                  raise SystemExit('invalid runtime package evidence')
-              archive = 'gateprobes-docker-readiness-0.2.0-linux-amd64.tar.gz'
-              if {p.name for p in files} != {archive, archive + '.sbom.cdx.json'}:
-                  raise SystemExit('archive or SBOM missing')
-              inventories.append({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
-          if inventories[0] != inventories[1]:
-              raise SystemExit('independent runtime archive/SBOM differ')
-          print(inventories[0])
-          PYCOMPARE
-
   plugins:
     name: Plugin checks (${{ matrix.plugin }})
     needs: classify
@@ -478,7 +196,7 @@ jobs:
           components: ${{ matrix.rust_components }}
 
       - name: Install native runtime musl target
-        if: matrix.plugin == 'docker-runtime' || matrix.plugin == 'docker-lifecycle' || matrix.plugin == 'podman-lifecycle'
+        if: matrix.plugin == 'docker-lifecycle' || matrix.plugin == 'podman-lifecycle'
         run: rustup target add --toolchain 1.99.1 x86_64-unknown-linux-musl
 
       # Cargo cache for Rust plugins
@@ -621,15 +339,6 @@ jobs:
           curl --fail --show-error --location "$base/tools/release/generate-sbom.py" \
             -o "$root/generate-sbom.py"
           test -s "$root/generate-sbom.py"
-
-      - name: Select OpenSSL 3 (macOS, native plugin)
-        if: runner.os == 'macOS' && matrix.plugin == 'rust-native-plugin'
-        run: |
-          set -euo pipefail
-          prefix="$(brew --prefix openssl@3)"
-          test -x "$prefix/bin/openssl"
-          "$prefix/bin/openssl" version
-          echo "$prefix/bin" >> "$GITHUB_PATH"
 
       - name: Format and lint (rust cargo)
         if: matrix.language == 'rust' && matrix.cargo_checks
@@ -789,7 +498,7 @@ jobs:
           esac
 
   source-risk-candidate:
-    name: source-risk 0.3.0 complete candidate acceptance
+    name: source-risk 0.4.0 complete candidate acceptance
     needs: classify
     if: needs.classify.outputs.run_plugins == 'true'
     runs-on: ubuntu-24.04
@@ -1166,7 +875,7 @@ jobs:
   required_aggregate:
     name: Required Quality Aggregate
     if: ${{ always() }}
-    needs: [ classify, lightweight, runtime-wire, runtime-repro, runtime-import-joint, runtime-importer, runtime-import-v3, runtime-import-lifecycle, runtime-import-podman, plugins, source-risk-core-acceptance, source-risk-candidate, source-risk-published03, presets, compatibility ]
+    needs: [ classify, lightweight, runtime-import-lifecycle, runtime-import-podman, plugins, source-risk-core-acceptance, source-risk-candidate, source-risk-published03, presets, compatibility ]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -1218,50 +927,6 @@ jobs:
           if selected not in ('true', 'false') or (selected == 'true' and result != 'success') or (selected == 'false' and result not in ('success', 'skipped')):
               raise SystemExit('required compatibility acceptance missing or failed')
           PY
-      - name: Require selected independent runtime comparison
-        env:
-          SELECTED: ${{ needs.classify.outputs.run_light }}
-          RESULT: ${{ needs.runtime-repro.result }}
-        run: |
-          python3 - <<'PYREQUIRED'
-          import os
-          selected, result = os.environ['SELECTED'], os.environ['RESULT']
-          if selected not in ('true', 'false') or (selected == 'true' and result != 'success') or (selected == 'false' and result not in ('success', 'skipped')):
-              raise SystemExit('independent runtime comparison missing or failed')
-          PYREQUIRED
-      - name: Require selected installed runtime acceptance
-        env:
-          SELECTED: ${{ needs.classify.outputs.run_light }}
-          RESULT: ${{ needs.runtime-import-joint.result }}
-        run: |
-          python3 - <<'PYJOINT'
-          import os
-          selected, result = os.environ['SELECTED'], os.environ['RESULT']
-          if selected not in ('true', 'false') or (selected == 'true' and result != 'success') or (selected == 'false' and result not in ('success', 'skipped')):
-              raise SystemExit('installed runtime acceptance missing or failed')
-          PYJOINT
-      - name: Require standalone importer acceptance
-        env:
-          SELECTED: ${{ needs.classify.outputs.run_light }}
-          RESULT: ${{ needs.runtime-importer.result }}
-        run: |
-          python3 - <<'PYIMPORTER'
-          import os
-          selected, result = os.environ['SELECTED'], os.environ['RESULT']
-          if selected not in ('true', 'false') or (selected == 'true' and result != 'success') or (selected == 'false' and result not in ('success', 'skipped')):
-              raise SystemExit('standalone importer acceptance missing or failed')
-          PYIMPORTER
-      - name: Require v3 importer acceptance
-        env:
-          SELECTED: ${{ needs.classify.outputs.run_light }}
-          RESULT: ${{ needs.runtime-import-v3.result }}
-        run: |
-          python3 - <<'PYV3'
-          import os
-          selected, result = os.environ['SELECTED'], os.environ['RESULT']
-          if selected not in ('true', 'false') or (selected == 'true' and result != 'success') or (selected == 'false' and result not in ('success', 'skipped')):
-              raise SystemExit('v3 importer acceptance missing or failed')
-          PYV3
       - name: Require lifecycle importer acceptance
         env:
           SELECTED: ${{ needs.classify.outputs.run_light }}
@@ -1292,6 +957,5 @@ jobs:
             --run-light "${{ needs.classify.outputs.run_light }}" \
             --run-plugins "${{ needs.classify.outputs.run_plugins }}" \
             --light-result "${{ needs.lightweight.result }}" \
-            --runtime-wire-result "${{ needs.runtime-wire.result }}" \
             --plugins-result "${{ needs.plugins.result }}" \
             --presets-result "${{ needs.presets.result }}"

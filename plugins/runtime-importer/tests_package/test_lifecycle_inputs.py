@@ -14,20 +14,18 @@ import importer_core_lifecycle
 
 
 class LifecycleInputs(unittest.TestCase):
-    def test_exact_published_pins_select_v3_without_changing_v1(self):
+    def test_exact_published_pins_select_lifecycle(self):
         core = importer_core_lifecycle.contract(ROOT)
         runtime, _ = importer_core_lifecycle.runtime_contract(ROOT)
         self.assertEqual(core['version'], '0.10.0')
         self.assertEqual(runtime['tag'], 'docker-lifecycle-v0.1.0')
-        old = json.loads((ROOT / 'tools/runtime_import/release-pin.json').read_text())
-        self.assertEqual(old['tag'], 'docker-runtime-v0.1.1')
 
-    def test_v2_pin_cannot_select_importer_v3_inputs(self):
+    def test_podman_pin_cannot_select_lifecycle_inputs(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             directory = root / 'tools/runtime_import'; directory.mkdir(parents=True)
             shutil.copyfile(ROOT / 'tools/runtime_import/preflight.py', directory / 'preflight.py')
-            shutil.copyfile(ROOT / 'tools/runtime_import/release-pin.json', directory / 'release-pin-lifecycle.json')
+            shutil.copyfile(ROOT / 'tools/runtime_import/release-pin-podman.json', directory / 'release-pin-lifecycle.json')
             with self.assertRaises(ValueError): importer_core_lifecycle.runtime_contract(root)
 
     def test_wrong_download_digest_never_executes(self):

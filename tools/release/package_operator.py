@@ -45,7 +45,7 @@ def package(root: Path, output: Path, core: Path):
         metadata = stage / 'metadata.json'
         metadata.write_text(run('cargo', 'metadata', '--locked', '--format-version', '1',
                                 '--manifest-path', str(manifest), env=env, echo=False))
-        spec = importlib.util.spec_from_file_location('notices', root / 'plugins/rust-native-plugin/locked_notices.py')
+        spec = importlib.util.spec_from_file_location('notices', root / 'tools/release/locked_notices.py')
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         lock = {(p['name'], p['version'], p.get('source')): p for p in

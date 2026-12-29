@@ -1,8 +1,11 @@
 # Independent plugin releases
 
-The four collectors below publish through
-`.github/workflows/collector-release.yml`. Native Rust continues to use
-`native-collector-release.yml`. The relevant Harness-Gate engineering-policy
+All active GateProbes plugins publish through
+`.github/workflows/collector-release.yml`. Historical retired release lines
+(`rust-native-plugin`/`rust-native-driver`, `rust-measure`, `docker-runtime`,
+`docker-readiness`) have had their source trees and workflows removed from this
+repository; their already published immutable GitHub Releases remain untouched.
+The relevant Harness-Gate engineering-policy
 semantics are unchanged: collectors measure; Core owns protocol validation,
 thresholds, requiredness, baseline/ratchet rules and final decisions. Moving
 publication does not certify new measurement capabilities or reset a series.
@@ -75,7 +78,15 @@ or additional platform certification.
 
 ## Remaining runtime boundary
 
-All currently registered production plugins have published releases (`rust-lean-formal` remains an unpublished candidate, and `docker-runtime`/`docker-readiness` are archived historical releases superseded by `podman-lifecycle`/`docker-lifecycle`). This does not mean
+The repository now maintains 12 active plugins (`rust-source-risk`,
+`typescript-risk`, `http-json-contract`, `postgres-service`, `github-check`,
+`github-actions`, `onboarding-presets`, `operator-lifecycle`,
+`podman-lifecycle`, `docker-lifecycle`, `runtime-importer`, and
+`rust-lean-formal`, where `rust-lean-formal` remains an unpublished candidate).
+Historical `rust-native-plugin`, `rust-native-driver`, `rust-measure`,
+`docker-runtime`, and `docker-readiness` source trees have been retired and
+removed; their already-published immutable GitHub Releases remain untouched.
+This does not mean
 that every externalizable Core implementation has moved: Docker/Podman service
 lifecycle remains in Core. The Core #62 design and fake-runtime experiment are
 not a released runtime adapter. `operator-lifecycle` manages Git hooks and canary
@@ -213,8 +224,6 @@ commit before the unchanged exact-main eligibility check. A mismatched remote
 commit still blocks. Existing tags/assets are never force-updated. Version 0.1.1
 contains this workflow correction; Postgres check semantics and Core pin are unchanged.
 
-Native installation is owned here; use the [fixed, verified standalone entry](native-installation.md) for install/upgrade/rollback. The Core installer has retired plugin execution.
-
 ## Onboarding preset distribution
 
 `onboarding-presets-v1.0.0` packages both existing rust-minimal and python-minimal products, installer, and acceptance CLI. Published through the normal release gates as run [39225207743](https://github.com/musutrade/GateProbes/actions/runs/39225207743); the downloaded bundle ran the 29-step onboarding acceptance against fixed released Core v0.6.0. Linux x86_64 is the acceptance platform; declarations for other targets are not new certification. Distribution provenance and operator installation signing remain separate.
@@ -263,7 +272,7 @@ artifact or Core's installation gate. See the
 Both entries cover Linux x86_64 rootless Podman 5.7.0 normal lifecycle only; no
 daemon restart, additional platforms or fleet migration is certified.
 
-## Published Rust source-risk 0.3.0 (2026-10-25)
+## Published Rust source-risk 0.3.0 (2026-10-25) and 0.4.0 candidate
 
 `rust-source-risk-v0.3.0` is immutable and independently downloaded-byte verified;
 see the [public receipt](releases/rust-source-risk-0.3.0-acceptance.md). Its packaged
@@ -271,7 +280,14 @@ candidate wording is immutable preparation history, not current unpublished stat
 The separate published03 consumer gate fixes public bytes and crypto identities,
 then runs fresh four-record signed Core0.14.1 acceptance, ten specific negatives
 and a real policy failure. The original published0.2 regression and new-build
-candidate gate remain independent. This does not upgrade Core's distinct
-rust-measure0.4 analyzer, provision a real project's trust/series, reopen #107 or
-certify full Core-project capture. Linux x86_64 only; documented config/build.rs
-and unsupported-macro boundaries remain.
+candidate gate remain independent.
+
+`rust-source-risk` `0.4.0` (release notes:
+[rust-source-risk-v0.4.0.zh-CN.md](releases/rust-source-risk-v0.4.0.zh-CN.md))
+preserves the `rust-source-function-risk` (`syn` / `cargo-llvm-cov`) series and
+adds the new `rust-treesitter-line-crap-v1` measurement series with static
+`tree-sitter-rust` complexity (`--engine treesitter`), targeted
+`-C instrument-coverage` capture (`--mode targeted`), zero-compile
+`--mode complexity-only`, diff-scoped `--changed-spans`, and SHA-256-verified
+`--cache-dir` caching. Linux x86_64 only; historical 0.2.0 / 0.3.0 baselines are
+never relabeled.

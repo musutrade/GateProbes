@@ -1,8 +1,16 @@
-# Rust source-risk collector
+# Rust source-risk collector (`0.4.0`)
 
-This is an independent Harness-Gate collector plugin. It does not modify Core,
-change a policy threshold, sign its own requests, or replace the MIR measurement
-series. The original MIR collector remains useful for generated-code diagnostics.
+This is the primary independent Harness-Gate Rust complexity, coverage, and CRAP
+collector plugin (`rust-source-risk` `0.4.0`). It does not modify Core, change a
+policy threshold, or sign its own requests.
+
+Version `0.4.0` preserves the existing `rust-source-function-risk` (`syn` /
+`rust-explicit-decisions` / exact-anchor `cargo-llvm-cov`) series and adds the
+new **`rust-treesitter-line-crap-v1`** series with static `tree-sitter-rust`
+complexity (`--engine treesitter`), targeted `-C instrument-coverage` capture
+(`--mode targeted`), zero-compile `--mode complexity-only`, diff-scoped
+`--changed-spans`, and SHA-256-verified `--cache-dir` caching. See
+[release notes (zh-CN)](../../docs/releases/rust-source-risk-v0.4.0.zh-CN.md).
 
 ## Published 0.3.0 and independent consumer regression
 
@@ -107,21 +115,23 @@ missing locked crates, notices or tool prerequisites fail rather than skip.
 
 Packaging runs source AST/native/preflight tests, compiles the inventory, checks
 all dependency source/notices against locked .crate archives, adds Rust library
-notices, and creates the complete nine-member 0.3.0 archive plus CycloneDX SBOM.
+notices, and creates the complete nine-member `0.4.0` archive plus CycloneDX SBOM.
 It clean-extracts that archive and runs the native/preflight tests again with
 zero skips and the static contract. The SBOM binds product version, source
 commit and Cargo.lock digest. The mandatory candidate stage then derives exact
 manifest hashes from those actual package/SBOM bytes, captures from the extracted
-0.3.0 runtime and requires signed published-Core collect/evaluate, all ten
+`0.4.0` runtime and requires signed published-Core collect/evaluate, all ten
 reason-specific negatives, and real fixture CRAP policy failure. `dist` contains
 only archive/SBOM; manifests, test evidence and receipts live outside it.
 
-CI requires `source-risk-candidate` independently of the unchanged published-0.2
-consumer job. The tag release workflow uses the same mandatory package gate and
-fixed prerequisites before staging assets. No successful old-0.2 job substitutes
-for a new-0.3 candidate result. Changing the inventory, COLLECTOR version and root
-lock entry changes the series under its existing identity mechanism. Old reports
-and baselines are never relabeled.
+CI requires `source-risk-candidate` (`0.4.0`) independently of the unchanged
+published `0.3.0` (`source-risk-published03`) and `0.2.0`
+(`source-risk-core-acceptance`) consumer jobs. The tag release workflow uses the
+same mandatory package gate and fixed prerequisites before staging assets. No
+successful historical consumer job substitutes for a new candidate result.
+Changing the inventory, COLLECTOR version and root lock entry changes the series
+under its existing identity mechanism. Old reports and baselines are never
+relabeled.
 
 The normal release workflow's package candidate gate precedes upload. Actual
 0.3 publication then passed downloaded-byte hashes, exact-tag cosign/provenance,
@@ -409,11 +419,11 @@ This change does not broaden accepted Rust syntax, change coverage/CRAP formulas
 or lower thresholds. The new version and implementation digest require an
 explicit host binding update; existing signed captures retain their old identity.
 
-## Tree-sitter line-range CRAP (`rust-treesitter-line-crap-v1`)
+## Tree-sitter line-range CRAP (`rust-treesitter-line-crap-v1`, new in 0.4.0)
 
-In addition to the immutable v0.3.0 `rust-source-function-risk` (`syn` /
-`rust-explicit-decisions` / exact-anchor `cargo-llvm-cov`) series, this plugin
-now provides a distinct **`rust-treesitter-line-crap-v1`** measurement series
+In addition to the preserved `rust-source-function-risk` (`syn` /
+`rust-explicit-decisions` / exact-anchor `cargo-llvm-cov`) series, `0.4.0`
+provides a distinct **`rust-treesitter-line-crap-v1`** measurement series
 (Core series-name regex `^[a-z][a-z0-9._-]*$`) designed for large multi-crate
 Rust workspaces (with proc-macros, `build.rs`, arbitrary `#[cfg(...)]`, and
 diff-scoped incremental checks).

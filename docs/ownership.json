@@ -6,11 +6,8 @@
     "tools/quality/typescript-risk/": "plugins/typescript-risk/",
     "schema/collector-protocol.schema.json": "protocol/collector-protocol.schema.json",
     "LICENSE": "LICENSE",
-    "tools/quality/rust-measure/": "plugins/rust-measure/",
     "tools/quality/http-json-contract/": "plugins/http-json-contract/",
-    "tools/quality/rust-source-risk/": "plugins/rust-source-risk/",
-    "tools/quality/rust-native-plugin/": "plugins/rust-native-plugin/",
-    "tools/quality/rust-native-driver/": "plugins/rust-native-driver/"
+    "tools/quality/rust-source-risk/": "plugins/rust-source-risk/"
   },
   "generated_copies": {
     "tools/release/release_policy.py": {
@@ -69,13 +66,6 @@
       "authority": "measurement-only",
       "contract_test": "plugins/typescript-risk/test-core.cjs"
     },
-    "rust-measure": {
-      "paths": [
-        "plugins/rust-measure"
-      ],
-      "authority": "measurement-only",
-      "contract_test": "plugins/rust-measure/production_contract.py"
-    },
     "http-json-contract": {
       "paths": [
         "plugins/http-json-contract"
@@ -89,13 +79,6 @@
       ],
       "authority": "measurement-only",
       "contract_test": "plugins/rust-source-risk/contract.py"
-    },
-    "rust-native-plugin": {
-      "paths": [
-        "plugins/rust-native-plugin"
-      ],
-      "authority": "measurement-only",
-      "contract_test": "plugins/rust-native-plugin/accept.py"
     },
     "postgres-service": {
       "paths": [
@@ -161,21 +144,6 @@
       "authority": "explicit-host-integration-only",
       "contract_test": "plugins/operator-lifecycle/accept.py"
     },
-    "docker-runtime": {
-      "paths": [
-        "plugins/docker-runtime/native"
-      ],
-      "authority": "read-only-runtime-facts",
-      "contract_test": "plugins/docker-runtime/accept.py",
-      "status": "archived-published",
-      "published_version": "0.1.1",
-      "published_release": "https://github.com/musutrade/GateProbes/releases/tag/docker-runtime-v0.1.1",
-      "superseded_by": [
-        "docker-lifecycle",
-        "podman-lifecycle"
-      ],
-      "historical_boundary": "Immutable historical docker-runtime 0.1.1 release; current-source packaging is retired."
-    },
     "runtime-importer": {
       "paths": [
         "plugins/runtime-importer"
@@ -192,20 +160,6 @@
       ],
       "compatibility_receipt": "docs/releases/runtime-importer-0.7.0-acceptance.md",
       "historical_boundary": "Importer 0.1 through 0.6 artifacts, pins and tags are unchanged; the 0.6 archive keeps its own acceptance script."
-    },
-    "docker-readiness": {
-      "paths": [
-        "plugins/docker-readiness"
-      ],
-      "authority": "read-only-runtime-facts",
-      "contract_test": "plugins/docker-readiness/accept.py",
-      "status": "archived-published",
-      "published_version": "0.2.0",
-      "published_release": "https://github.com/musutrade/GateProbes/releases/tag/docker-readiness-v0.2.0",
-      "superseded_by": [
-        "docker-lifecycle",
-        "podman-lifecycle"
-      ]
     },
     "docker-lifecycle": {
       "paths": [
@@ -248,41 +202,18 @@
     "plugins/typescript-risk/plugin.json",
     "plugins/registry.json",
     "plugins/releases.json",
-    "plugins/rust-measure/Cargo.lock",
     "plugins/http-json-contract/npm-shrinkwrap.json",
     "plugins/rust-source-risk/ast/Cargo.lock",
-    "plugins/rust-native-driver/Cargo.lock",
     "plugins/postgres-service/plugin.json",
     "plugins/postgres-service/Cargo.lock",
     "plugins/github-check/plugin.json",
     "plugins/onboarding-presets/plugin.json",
     "plugins/github-actions/plugin.json",
     "plugins/operator-lifecycle/plugin.json",
-    "plugins/docker-runtime/plugin.json",
     "plugins/runtime-importer/plugin.json",
-    "plugins/docker-readiness/plugin.json",
     "plugins/docker-lifecycle/plugin.json",
     "plugins/podman-lifecycle/plugin.json",
     "plugins/rust-lean-formal/plugin.json",
     "protocol/service-check.schema.json"
-  ],
-  "companions": [
-    "plugins/rust-native-driver"
-  ],
-  "native_installation": {
-    "owner": "GateProbes",
-    "entry": "tools/install/install-native.sh",
-    "version_selection": "explicit exact SemVer; no default/environment override",
-    "repository": "musutrade/GateProbes",
-    "workflow": "native-collector-release.yml",
-    "oidc_issuer": "https://token.actions.githubusercontent.com",
-    "certificate_identity": "https://github.com/musutrade/GateProbes/.github/workflows/native-collector-release.yml@refs/tags/rust-collector-v<version>",
-    "core_compatibility": "diagnostic stubs only; no plugin execution; historical tagged installers frozen",
-    "tests": "tools/install/tests/test_install.sh",
-    "public_installer_commit": "1507805205944229950e0fe57d4fe1f17fc3e130",
-    "public_installer_sha256": "317e7f98e3863d44d32640106091596e227be0795463dd81adcd26ef6797bce6",
-    "legacy_rc8_manifest_sha256": "d8f2302dc56108b6db8d971bed18c7d3bf0265506768663de8fb91d27011444b",
-    "system_dependencies": "diagnose only; no provisioning",
-    "policy_authority": "Core retains requiredness, thresholds, baseline/debt/ratchet, final decision and release authority"
-  }
+  ]
 }
