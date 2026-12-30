@@ -100,3 +100,10 @@ verified-kernels 0.2.0 and runtime-protocol 0.6.2). Validation covers the
 source-built Core 0.16.0 candidate and downloaded released Core predecessor
 separately; downloaded Core 0.16.0 acceptance remains pending until Core
 v0.16.0 is published. Historical preset releases remain immutable.
+
+Version 1.0.15 retains all previously declared Core versions and adds exact
+Core 0.17.0 compatibility for the Core 0.17.0 release (adding opt-in Linux
+x86-64 Rattle Authority across all 9 verified kernels). Validation covers the
+source-built Core 0.17.0 candidate and published Core 0.16.0 predecessor
+separately; downloaded Core 0.17.0 acceptance remains pending until Core
+v0.17.0 is published. Historical preset releases remain immutable.

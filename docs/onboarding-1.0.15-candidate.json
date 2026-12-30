@@ -1,0 +1,34 @@
+{
+  "schema": "gateprobes-onboarding-compatibility-candidate/v1",
+  "date": "2026-12-30",
+  "product": "onboarding-presets",
+  "version": "1.0.15",
+  "status": "candidate; unpublished",
+  "base_commit": "bc1dac82b6859ca24a69034c0e5e5d4e17759a0e",
+  "platform": "linux-x86_64",
+  "archive_sha256": "2c1c024f45eefcf292beebb2c96cef036fd48109aac52960eb3b7c7eb6674a57",
+  "checks": [
+    {
+      "core_version": "0.16.0",
+      "core_sha256": "1370aa3f29f468290e645ffd59fb9879901b64d1e1fd6b43955ba099d997efe9",
+      "origin": "published Core v0.16.0",
+      "steps": 29,
+      "passed": true
+    },
+    {
+      "core_version": "0.17.0",
+      "core_sha256": "d097af13083a70536c993498c4932588210324a962e0e4748016815e641ee6d5",
+      "origin": "source-built candidate from GateHouse 4b803ff + release/core-0.17.0 prep",
+      "steps": 29,
+      "passed": true
+    }
+  ],
+  "package_contract_tests": 4,
+  "manager_tests": 8,
+  "extracted_archive_acceptance": "29 real steps with both published 0.16.0 and 0.17.0 candidate; packaging and source-independent package test pass",
+  "scope": "only execution preset exact Core compatibility; original 1.0.14 and all pins immutable",
+  "pending": [
+    "public release and signature/provenance verification",
+    "downloaded Core 0.17.0 acceptance after publication"
+  ]
+}
